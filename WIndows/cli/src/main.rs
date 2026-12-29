@@ -168,8 +168,12 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
     if forget {
         session.lock();
     } else {
-        if let Some(pw) = ctx.password.get() {
-            session.password = Some(pw.clone());
+        // only a password that opened the vault: a mistyped one must not be
+        // reused by every later command (and by the next try at the start)
+        match ctx.password.get() {
+            Some(pw) if ctx.keys.get().is_some() => session.password = Some(pw.clone()),
+            Some(_) if result.is_err() => session.password = None,
+            _ => {}
         }
         if !ctx.remote
             && let Some(k) = ctx.keys.get()
