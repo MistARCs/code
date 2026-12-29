@@ -76,7 +76,8 @@ pub(crate) enum Cmd {
         /// default the MistARCs app
         #[arg(long)]
         client_id: Option<String>,
-        /// env file to write (default: <home>/secrets.env)
+        /// Write the tokens in plain text into this env file instead of the
+        /// encrypted vault (default: the vault)
         #[arg(long)]
         env_file: Option<PathBuf>,
         /// prefix of the variable names (default: MISTARCS_GDRIVE, MISTARCS_ONEDRIVE, MISTARCS_DROPBOX)
@@ -492,6 +493,14 @@ pub(crate) enum AccountCmd {
         auth_url: Option<String>,
         #[arg(long, hide = true)]
         token_url: Option<String>,
+    },
+    /// Move secrets that lie in plain text (values in config.toml, or env:
+    /// variables from the env file) into the encrypted vault; config.toml
+    /// then refers to them, and they are removed from the env file
+    Secure {
+        /// Do not ask first
+        #[arg(short, long)]
+        force: bool,
     },
     /// Remove an account: the node and its secrets in the vault
     Remove {

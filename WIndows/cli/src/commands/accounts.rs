@@ -160,6 +160,90 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             Ok(0)
         }
 
+        Cmd::Account(AccountCmd::Secure { force }) => {
+            let found = ctx.plain_secrets();
+            if found.is_empty() {
+                ctx.out(json!({ "moved": 0 }), || "no secrets in plain text".into());
+                return Ok(0);
+            }
+            if ctx.remote {
+                bail!("remote mode keeps no local secrets.vault: give these secrets as ask: instead");
+            }
+            if !ctx.vault_path().exists() {
+                bail!("no vault yet: run `mistarcs init` first (the secrets are kept encrypted with it)");
+            }
+            let env_file = mistarcs_backends::secrets::loaded_file();
+            let describe = |p: &accounts::PlainSecret| match &p.plain {
+                accounts::Plain::Config => format!("{}.{} (config.toml)", p.node, p.option),
+                accounts::Plain::EnvFile(var) => format!("{}.{} (env:{var} from {})", p.node, p.option, env_file.map(|f| f.display().to_string()).unwrap_or_default()),
+            };
+            if !ctx.json {
+                eprintln!("secrets in plain text:");
+                for p in &found {
+                    eprintln!("  {}", describe(p));
+                }
+            }
+            let go = force || {
+                use std::io::IsTerminal;
+                ensure!(!ctx.json && std::io::stdin().is_terminal(), "move {} secrets into the vault: confirmation needed, add -f", found.len());
+                accounts::confirm("Move them into the vault and remove them from config.toml and the env file?", true)?
+            };
+            if !go {
+                ctx.out(json!({ "moved": 0 }), || "nothing changed".into());
+                return Ok(0);
+            }
+            // vault first, then the references in config.toml, then the env file:
+            // an interruption leaves a secret in two places, never in none
+            let mut store = ctx.secret_store()?;
+            let mut by_node: BTreeMap<String, config::NodeConfig> = BTreeMap::new();
+            let mut vars = Vec::new();
+            for p in &found {
+                let nc = match by_node.get_mut(&p.node) {
+                    Some(nc) => nc,
+                    None => by_node.entry(p.node.clone()).or_insert(ctx.config.node(&p.node)?),
+                };
+                let Some(current) = nc.options.get(&p.option).cloned() else { continue };
+                let value = match &p.plain {
+                    accounts::Plain::Config => current,
+                    accounts::Plain::EnvFile(var) => {
+                        vars.push(var.clone());
+                        mistarcs_backends::secrets::file_only(var).with_context(|| format!("{var} is no longer in the env file"))?
+                    }
+                };
+                let key = format!("{}/{}", p.node, p.option);
+                store.set(&key, &value);
+                nc.options.insert(p.option.clone(), format!("{}{key}", accounts::PREFIX));
+            }
+            store.save()?;
+            for (node, nc) in &by_node {
+                let opts: Vec<(String, String)> = nc.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                config::write_node(&config_path, node, &nc.kind, &opts)?;
+            }
+            // variables nothing refers to any more leave the env file
+            let still_used = |var: &str| {
+                let reference = format!("env:{var}");
+                ctx.config.nodes.keys().any(|n| {
+                    let opts = by_node.get(n).map(|nc| nc.options.clone()).or_else(|| ctx.config.node(n).ok().map(|nc| nc.options));
+                    opts.is_some_and(|o| o.values().any(|v| *v == reference))
+                })
+            };
+            vars.sort();
+            vars.dedup();
+            let unused: Vec<String> = vars.into_iter().filter(|v| !still_used(v)).collect();
+            let removed = match (env_file, unused.is_empty()) {
+                (Some(f), false) if f.exists() => mistarcs_backends::secrets::remove(f, &unused)?,
+                _ => 0,
+            };
+            ctx.out(json!({ "moved": found.len(), "env_file_lines_removed": removed }), || {
+                let mut s = format!("{} moved into {} (config.toml refers to them)", count(found.len(), "secret", "secrets"), ctx.secrets_path().display());
+                if removed > 0 {
+                    s.push_str(&format!("\n{} removed from {}", count(removed, "variable", "variables"), env_file.map(|f| f.display().to_string()).unwrap_or_default()));
+                }
+                s
+            });
+            Ok(0)
+        }
+
         Cmd::Account(AccountCmd::Remove { name, force }) => {
             let nc = ctx.config.node(&name)?;
             let refs = nc.options.values().any(|v| v.starts_with(accounts::PREFIX));
@@ -204,8 +288,21 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 oauth::Service::OneDrive => None,
                 _ => Some(read_secret("Client secret (app secret): ", "MISTARCS_OAUTH_CLIENT_SECRET")?),
             };
-            let env_file = env_file.unwrap_or_else(|| ctx.home.join("secrets.env"));
-            let hint = oauth::run(oauth::Request {
+            // the vault unless an env file is asked for; unlock it before the
+            // sign-in, so a wrong password does not cost a whole sign-in
+            let mut store = match &env_file {
+                Some(_) => None,
+                None => {
+                    if ctx.remote {
+                        bail!("remote mode keeps no local secrets.vault: use `account add` with ask: or env: values, or --env-file");
+                    }
+                    if !ctx.vault_path().exists() {
+                        bail!("no vault yet: run `mistarcs init` first (the tokens are kept encrypted with it), or give --env-file for plain text");
+                    }
+                    Some(ctx.secret_store()?)
+                }
+            };
+            let request = oauth::Request {
                 service,
                 client_id: &client_id,
                 client_secret,
@@ -214,12 +311,16 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 open_browser: !no_browser,
                 auth_url,
                 token_url,
-                env_file: &env_file,
                 prefix,
                 proxy: ctx.proxy(),
-            })
-            .await?;
-            ctx.out(json!({ "env_file": env_file }), || hint.clone());
+            };
+            let keep = match (&mut store, &env_file) {
+                (Some(store), _) => oauth::Keep::Vault(store),
+                (None, Some(path)) => oauth::Keep::EnvFile(path),
+                (None, None) => unreachable!("one of them is set above"),
+            };
+            let hint = oauth::run(request, keep).await?;
+            ctx.out(json!({ "env_file": env_file, "vault": store.is_some() }), || hint.clone());
             Ok(0)
         }
         _ => unreachable!("not a accounts command"),

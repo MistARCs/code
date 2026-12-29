@@ -73,3 +73,6 @@ happened before, in short:
 - Deletion queue: removed fragments stay in the database until their storage
   confirmed the deletion; `pending` shows and works through the queue
 - IMAP moves from experimental to consumer storage after the live tests
+- Secrets hardened: no plain-text secrets in config.toml any more, `oauth`
+  writes into the vault, `account secure` moves older plain-text secrets
+  into the vault

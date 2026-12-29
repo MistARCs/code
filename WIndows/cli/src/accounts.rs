@@ -97,6 +97,56 @@ impl SecretStore {
 }
 
 // ---------------------------------------------------------------------------
+// secrets in plain text
+
+/// A value that only refers to a secret kept elsewhere: the vault, an
+/// environment variable, or a question at runtime.
+pub fn is_reference(value: &str) -> bool {
+    value.starts_with(PREFIX) || value.starts_with("env:") || value == "ask" || value.starts_with("ask:")
+}
+
+/// Where a secret lies in plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plain {
+    /// the value itself in config.toml
+    Config,
+    /// `env:VARIABLE`, and the variable comes from the env file (not from the
+    /// environment)
+    EnvFile(String),
+}
+
+/// A secret option of a node whose value lies in plain text on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainSecret {
+    pub node: String,
+    pub option: String,
+    pub plain: Plain,
+}
+
+/// The secret options of the nodes (as their plugins' manifests mark them)
+/// whose values lie in plain text: in config.toml, or in the env file.
+/// Nodes whose plugin is missing are left out (their secrets are unknown).
+pub fn plain_secrets<'a>(
+    nodes: impl IntoIterator<Item = (&'a str, &'a str, &'a BTreeMap<String, String>)>,
+    manifest: impl Fn(&str) -> Option<&'a Manifest>,
+) -> Vec<PlainSecret> {
+    let mut out = Vec::new();
+    for (node, kind, options) in nodes {
+        let Some(m) = manifest(kind) else { continue };
+        for opt in m.options.iter().filter(|o| o.secret) {
+            let Some(value) = options.get(&opt.name).filter(|v| !v.is_empty()) else { continue };
+            let plain = match value.strip_prefix("env:") {
+                Some(var) if mistarcs_backends::secrets::file_only(var).is_some() => Plain::EnvFile(var.to_string()),
+                _ if !is_reference(value) => Plain::Config,
+                _ => continue,
+            };
+            out.push(PlainSecret { node: node.to_string(), option: opt.name.clone(), plain });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // questions
 
 fn read_line() -> Result<String> {
@@ -255,6 +305,13 @@ pub async fn assistant(
         }
     }
 
+    // secrets given with --opt go into the vault too, never into config.toml
+    for opt in m.options.iter().filter(|o| o.secret) {
+        if let Some(v) = option(&acc, &opt.name).filter(|v| !v.is_empty() && !is_reference(v)) {
+            keep_secret(&mut acc, &opt.name, v);
+        }
+    }
+
     // disguise
     if !given(&acc, "transform")
         && confirm("Store the fragments as videos (transform = video; for storage that keeps files unchanged)?", false)?
@@ -400,5 +457,27 @@ mod tests {
         assert!(SecretStore::open(&path, &other).is_err());
         assert!(valid_name("gd-1_x") && !valid_name("a b") && !valid_name(""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_secrets_are_found() {
+        let m = Manifest::new("demo", "Demo", "1", mistarcs_plugin_host::Class::Consumer)
+            .option("host", &["identity"], "server")
+            .option("password", &["secret"], "password")
+            .option("token", &["secret"], "token");
+        let opts = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
+        let a = opts(&[("host", "plain-host"), ("password", "hunter2"), ("token", "vault:a/token")]);
+        let b = opts(&[("password", "ask"), ("token", "env:MISTARCS_TEST_SURELY_UNSET_VAR")]);
+        let c = opts(&[("password", "ask:Mail password"), ("token", "")]);
+        let unknown = opts(&[("password", "plain")]);
+        let found = plain_secrets(
+            [("a", "demo", &a), ("b", "demo", &b), ("c", "demo", &c), ("x", "missing-plugin", &unknown)],
+            |k| (k == "demo").then_some(&m),
+        );
+        // only the plain password of a: references, empty values, non-secret
+        // options and nodes without a plugin are not reported
+        assert_eq!(found, vec![PlainSecret { node: "a".into(), option: "password".into(), plain: Plain::Config }]);
+        assert!(is_reference("vault:x/y") && is_reference("env:X") && is_reference("ask") && is_reference("ask:Label"));
+        assert!(!is_reference("asking") && !is_reference("hunter2"));
     }
 }

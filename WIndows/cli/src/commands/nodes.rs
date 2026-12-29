@@ -21,11 +21,39 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 bail!("{}{hint}", ctx.connectors.missing(&kind));
             }
             ctx.check_storage_class(&name, &kind)?;
+            // secret options given in plain text go into the vault, never into config.toml
+            let secret: Vec<String> =
+                ctx.connectors.manifest(&kind).map(|m| m.options.iter().filter(|o| o.secret).map(|o| o.name.clone()).collect()).unwrap_or_default();
+            let plain: Vec<String> =
+                options.iter().filter(|(k, v)| secret.contains(k) && !v.is_empty() && !accounts::is_reference(v)).map(|(k, _)| k.clone()).collect();
+            if !plain.is_empty() && (ctx.remote || !ctx.vault_path().exists()) {
+                bail!(
+                    "{} would be stored in plain text in config.toml: give it as ask (asked when needed) or env:VARIABLE{}",
+                    plain.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
+                    if ctx.remote { "" } else { ", or create the vault first (`mistarcs init`) so it is kept encrypted" }
+                );
+            }
             // validate before writing (env: values must be resolvable)
             let resolved = ctx.resolve_asks(&name, &options.iter().cloned().collect())?;
             ctx.connectors.build(&kind, &resolved, &ctx.proxy()).context("invalid node options")?;
+            let mut options = options;
+            if !plain.is_empty() {
+                let mut store = ctx.secret_store()?;
+                for (k, v) in options.iter_mut().filter(|(k, _)| plain.contains(k)) {
+                    let key = format!("{name}/{k}");
+                    store.set(&key, v);
+                    *v = format!("{}{key}", accounts::PREFIX);
+                }
+                store.save()?;
+            }
             config::write_node(&config_path, &name, &kind, &options)?;
-            ctx.out(json!({ "added": name }), || format!("node '{name}' saved to {}", config_path.display()));
+            ctx.out(json!({ "added": name, "secrets_in_vault": plain }), || {
+                let mut s = format!("node '{name}' saved to {}", config_path.display());
+                if !plain.is_empty() {
+                    s.push_str(&format!("\n{} kept encrypted in {} (config.toml refers to it)", plain.join(", "), ctx.secrets_path().display()));
+                }
+                s
+            });
             // offline hint if the jurisdiction can be guessed but was not set
             let given: BTreeMap<String, String> = options.iter().cloned().collect();
             if !ctx.json
