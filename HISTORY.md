@@ -66,6 +66,8 @@ happened before, in short:
 - Node option `site`: storages that fail together
 - Build info (`version`: branch, commit, build date)
 - ALPHA.md (what is tested, where the limits are), ROADMAP, command reference
+- IMAP sign-in with OAuth (XOAUTH2) for Outlook.com and Microsoft 365;
+  account assistant with providers (presets such as `outlook`)
 
 ## 2026-12-30
 - Deletion queue: removed fragments stay in the database until their storage

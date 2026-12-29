@@ -11,3 +11,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde.workspace = true
+serde_json.workspace = true

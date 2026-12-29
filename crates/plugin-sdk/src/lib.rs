@@ -189,6 +189,21 @@ pub enum Auth {
     },
 }
 
+/// A well-known service behind a generic plugin (e.g. Outlook.com behind
+/// IMAP): the account assistant offers it, presets its options and signs in
+/// its way. The node keeps `provider = <name>`, so a new sign-in later
+/// (`account reauth`) knows which one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provider {
+    pub name: String,
+    pub label: String,
+    /// options set for this provider (not asked)
+    #[serde(default)]
+    pub options: Vec<(String, String)>,
+    #[serde(default)]
+    pub auth: Auth,
+}
+
 /// Describes a plugin to the host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
@@ -221,6 +236,9 @@ pub struct Manifest {
     /// `delete_hinted` and `delete_many`, so no lookup is needed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hints: bool,
+    /// Presets for well-known services (see [`Provider`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<Provider>,
 }
 
 impl Manifest {
@@ -239,7 +257,24 @@ impl Manifest {
             factor: None,
             batch_delete: false,
             hints: false,
+            providers: Vec::new(),
         }
+    }
+
+    /// Adds a preset for a well-known service (see [`Provider`]).
+    pub fn provider(mut self, name: &str, label: &str, options: &[(&str, &str)], auth: Auth) -> Self {
+        self.providers.push(Provider {
+            name: name.into(),
+            label: label.into(),
+            options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            auth,
+        });
+        self
+    }
+
+    /// How a node of this plugin signs in: its provider's way, if it has one.
+    pub fn auth_for(&self, provider: Option<&str>) -> &Auth {
+        provider.and_then(|p| self.providers.iter().find(|x| x.name == p)).map_or(&self.auth, |p| &p.auth)
     }
 
     /// Declares that the plugin returns and uses hints (see [`Manifest::hints`]).

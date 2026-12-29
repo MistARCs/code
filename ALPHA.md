@@ -58,8 +58,9 @@ operation, very large data sets.
 - **Cloud app registrations.** OneDrive uses the MistARCs app registration;
   publisher verification with Microsoft is open. Google and Dropbox have no
   verified MistARCs app yet: you need your own developer app, and providers
-  restrict apps in testing mode. Outlook.com and Microsoft 365 mailboxes need
-  OAuth for IMAP (XOAUTH2), which is not built yet.
+  restrict apps in testing mode. Outlook.com and Microsoft 365 mailboxes sign
+  in with OAuth (XOAUTH2, provider `outlook`), tested live with an
+  Outlook.com mailbox; Microsoft 365 business mailboxes are not tested yet.
 
 ## Reliability limits
 
