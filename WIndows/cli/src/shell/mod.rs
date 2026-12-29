@@ -19,6 +19,48 @@ pub(crate) struct Session {
     pub(crate) active: bool,
     /// the file system as the last command left it, for completion
     pub(crate) tree: Option<mistarcs_core::Tree>,
+    /// deletions `rm` left running in the background
+    pub(crate) background: Vec<Background>,
+    /// background deletions that finished, not yet in the catalog (home, result)
+    pub(crate) finished: Vec<(PathBuf, mistarcs_core::PurgeOutcome)>,
+}
+
+/// A deletion running in the background while the shell takes the next
+/// command; its result goes into the catalog before a later command runs.
+pub(crate) struct Background {
+    pub(crate) home: PathBuf,
+    /// the fragments it deletes (node, locator)
+    pub(crate) targets: Vec<(String, String)>,
+    pub(crate) handle: tokio::task::JoinHandle<mistarcs_core::PurgeOutcome>,
+}
+
+impl Session {
+    /// Takes the background deletions that finished; returns the fragments
+    /// the others are still deleting for `home`.
+    pub(crate) async fn collect_background(&mut self, home: &Path) -> HashSet<(String, String)> {
+        let (done, running): (Vec<Background>, Vec<Background>) = std::mem::take(&mut self.background).into_iter().partition(|b| b.handle.is_finished());
+        for b in done {
+            if let Ok(outcome) = b.handle.await {
+                self.finished.push((b.home, outcome));
+            }
+        }
+        self.background = running;
+        self.background.iter().filter(|b| b.home == home).flat_map(|b| b.targets.iter().cloned()).collect()
+    }
+
+    /// Waits for every background deletion (when the shell ends).
+    pub(crate) async fn wait_for_background(&mut self) {
+        let n: usize = self.background.iter().map(|b| b.targets.len()).sum();
+        if n == 0 {
+            return;
+        }
+        eprintln!("waiting for the background deletion of {n} fragments...");
+        for b in std::mem::take(&mut self.background) {
+            if let Ok(outcome) = b.handle.await {
+                self.finished.push((b.home, outcome));
+            }
+        }
+    }
 }
 
 impl Session {
@@ -230,6 +272,19 @@ pub(crate) async fn shell(json: bool, home: Option<PathBuf>) -> u8 {
         last = error_code(command_json, run(cli, &mut session).await);
         if last != 0 && !command_json {
             eprintln!("(exit {last})");
+        }
+    }
+    // finish what still deletes in the background and put it into the
+    // catalog (needs the vault unlocked; otherwise it stays queued)
+    session.wait_for_background().await;
+    if !session.finished.is_empty() {
+        let mut args = prefix.clone();
+        args.push("finish-background".into());
+        if let Ok(cli) = Cli::try_parse_from(args) {
+            let _ = error_code(json, run(cli, &mut session).await);
+        }
+        if !session.finished.is_empty() {
+            eprintln!("the shell is locked: the background deletions stay in the deletion queue and are tried again later");
         }
     }
     session.lock();

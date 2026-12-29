@@ -19,7 +19,7 @@ mod live;
 mod output;
 mod shell;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -76,6 +76,47 @@ async fn async_main() -> ExitCode {
     report(json, run(cli, &mut Session::default()).await)
 }
 
+/// Puts finished background deletions of `home` into its catalog: what was
+/// deleted leaves the deletion queue. On a failure they are kept for later.
+fn finish_background(ctx: &Ctx, finished: &mut Vec<(PathBuf, mistarcs_core::PurgeOutcome)>, home: &Path) {
+    let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(finished).into_iter().partition(|(h, _)| h == home);
+    *finished = others;
+    if mine.is_empty() {
+        return;
+    }
+    let result = ctx.catalog().and_then(|mut catalog| {
+        let mut by_node: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (node, locator) in mine.iter().flat_map(|(_, o)| o.deleted.iter()) {
+            by_node.entry(node.clone()).or_default().push(locator.clone());
+        }
+        for (node, locators) in &by_node {
+            catalog.tree_mut().strike_pending(node, locators);
+        }
+        catalog.save()?;
+        Ok(catalog.tree().pending_count())
+    });
+    match result {
+        Ok(left) => {
+            if !ctx.json && !ctx.quiet {
+                let deleted: usize = mine.iter().map(|(_, o)| o.deleted.len()).sum();
+                let failed: usize = mine.iter().map(|(_, o)| o.failed.len()).sum();
+                let mut s = format!("background deletion finished: {} deleted", count(deleted, "fragment", "fragments"));
+                if failed > 0 {
+                    s.push_str(&format!(", {failed} failed"));
+                }
+                if left > 0 {
+                    s.push_str(&format!("; {} in the deletion queue (pending shows them)", count(left, "fragment", "fragments")));
+                }
+                eprintln!("{s}");
+            }
+        }
+        Err(e) => {
+            eprintln!("warning: the background deletion could not be recorded yet ({e:#}); it is tried again with the next command");
+            finished.extend(mine);
+        }
+    }
+}
+
 /// Prints an error the way every command does; returns the exit code.
 fn report(json: bool, r: Result<u8>) -> ExitCode {
     ExitCode::from(error_code(json, r))
@@ -118,6 +159,8 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
     let mode = resolve_mode(&config, &policy)?;
     let remote = cli.remote || config.db.remote.unwrap_or(false) || mode.remote_only();
     let plugin_key = format!("{}|{mode:?}|{:?}|{:?}", home.display(), config.plugins.activated, config.plugins.dir);
+    // a shell's background deletions: take the finished ones
+    let busy = if session.active { session.collect_background(&home).await } else { HashSet::new() };
     let connectors = match &session.connectors {
         Some((key, c)) if *key == plugin_key => c.clone(),
         _ => {
@@ -147,6 +190,8 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         prev_cwd: std::sync::Mutex::new(session.prev_cwd.clone()),
         in_shell: session.active,
         seeded_down: Default::default(),
+        started: Default::default(),
+        busy,
     };
     // what a shell session kept
     if let Some(pw) = session.password.clone() {
@@ -159,12 +204,18 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         let _ = ctx.keys.set(k.clone());
     }
     ctx.asked.lock().unwrap_or_else(|e| e.into_inner()).extend(session.asked.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // finished background deletions go into the catalog before the command
+    // reads it (only with the vault unlocked: this never asks for anything)
+    if !session.finished.is_empty() && !ctx.remote && ctx.keys.get().is_some() {
+        finish_background(&ctx, &mut session.finished, &home);
+    }
     // these change what the secrets open: forget them afterwards
     let forget = matches!(cli.cmd, Cmd::Init { .. } | Cmd::Vault(_) | Cmd::Db(DbCmd::Factor { .. } | DbCmd::Unlock { .. }));
     let result = commands::exec(cli, &ctx, home.clone(), config_path).await;
     // kept for the next command of a shell (a lock below forgets it)
     session.cwd = Some(ctx.cwd());
     session.prev_cwd = ctx.prev_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    session.background.extend(ctx.started.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
     if forget {
         session.lock();
     } else {

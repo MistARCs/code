@@ -284,6 +284,16 @@ fragments stay where they are). Deleting a fragment twice is harmless, so a
 queue that could not be shortened in the remote database is simply tried
 again. `orphans` does not count queued fragments.
 
+**In the background (shell).** In `mistarcs shell` (local mode) `rm` records
+the removal and its fragments in the queue and gives the prompt back at once;
+the deletion runs in the background while you go on working. Its result goes
+into the catalog before the next command reads it ("background deletion
+finished: …"); a second `rm` meanwhile starts its own job and leaves out what
+the first one is deleting. `pending` shows what is being deleted in the
+background. `exit` waits for running deletions and records them; a locked
+shell leaves them in the queue for later. Outside the shell, and in remote
+mode, `rm` waits as before and shows the live table.
+
 ### Keeping data healthy
 
 - **Read-repair:** `get --repair` heals exactly the fragments this download

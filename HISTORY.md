@@ -76,3 +76,4 @@ happened before, in short:
 - Secrets hardened: no plain-text secrets in config.toml any more, `oauth`
   writes into the vault, `account secure` moves older plain-text secrets
   into the vault
+- Shell: `rm` gives the prompt back at once and deletes in the background

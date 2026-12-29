@@ -1089,18 +1089,30 @@ impl Engine {
     /// or only of `only`, and takes each out of the queue once its node
     /// confirmed it. Changes the catalog in memory; the caller saves it.
     pub async fn purge(&mut self, skip: &HashSet<String>, only: Option<&str>) -> PurgeReport {
+        let job = self.purge_job(skip, only, &HashSet::new());
+        let skipped = job.skipped.clone();
+        let outcome = job.run(self.progress.clone()).await;
+        let mut report = self.apply_purge(&outcome);
+        report.skipped = skipped;
+        report
+    }
+
+    /// The work of [`Engine::purge`] without the catalog, to run elsewhere
+    /// (e.g. in the background while the shell takes the next command):
+    /// the queued fragments of the nodes not in `skip` (or only of `only`),
+    /// leaving out those in `busy` (already being deleted by another job).
+    pub fn purge_job(&self, skip: &HashSet<String>, only: Option<&str>, busy: &HashSet<(String, String)>) -> PurgeJob {
         let mut shards = Vec::new();
         let mut skipped = BTreeMap::new();
         for (node, queue) in self.catalog.tree().pending() {
-            let wanted = only.is_none_or(|o| o == node);
-            if !wanted {
+            if only.is_some_and(|o| o != node) {
                 continue;
             }
             if skip.contains(node) || !self.nodes.contains_key(node) {
                 skipped.insert(node.clone(), queue.len());
                 continue;
             }
-            shards.extend(queue.iter().map(|(locator, p)| ShardInfo {
+            shards.extend(queue.iter().filter(|(locator, _)| !busy.contains(&(node.clone(), (*locator).clone()))).map(|(locator, p)| ShardInfo {
                 index: 0,
                 node: node.clone(),
                 locator: locator.clone(),
@@ -1108,18 +1120,20 @@ impl Engine {
                 hint: p.hint.clone(),
             }));
         }
-        let mut tried: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for sh in &shards {
-            tried.entry(sh.node.clone()).or_default().push(sh.locator.clone());
+        PurgeJob { nodes: self.nodes.clone(), shards, skipped }
+    }
+
+    /// Takes what a [`PurgeJob`] deleted out of the queue (in memory; the
+    /// caller saves the catalog).
+    pub fn apply_purge(&mut self, outcome: &PurgeOutcome) -> PurgeReport {
+        let mut by_node: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (node, locator) in &outcome.deleted {
+            by_node.entry(node.as_str()).or_default().push(locator.clone());
         }
-        let live = DeleteLive::new(self.progress.clone(), &self.nodes, &shards);
-        let failed = delete_shards_detailed(&self.nodes, shards, Some(&live)).await;
-        let failed_set: HashSet<(&str, &str)> = failed.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
-        for (node, locators) in &tried {
-            let done: Vec<String> = locators.iter().filter(|l| !failed_set.contains(&(node.as_str(), l.as_str()))).cloned().collect();
-            self.catalog.tree_mut().strike_pending(node, &done);
+        for (node, locators) in by_node {
+            self.catalog.tree_mut().strike_pending(node, &locators);
         }
-        PurgeReport { delete: live.report(failed.len()), left: self.catalog.tree().pending_count(), skipped }
+        PurgeReport { delete: outcome.report.clone(), left: self.catalog.tree().pending_count(), skipped: BTreeMap::new() }
     }
 
     /// Deletes all fragments of a file without touching the catalog
@@ -1708,6 +1722,51 @@ async fn delete_shards_detailed(nodes: &NodeMap, shards: Vec<ShardInfo>, live: O
     failed.into_iter().flatten().collect()
 }
 
+/// Queued fragments to delete, detached from the catalog (see
+/// [`Engine::purge_job`]); `run` needs only the nodes.
+pub struct PurgeJob {
+    nodes: NodeMap,
+    shards: Vec<ShardInfo>,
+    /// queued fragments of nodes left out (down or not configured), per node
+    pub skipped: BTreeMap<String, usize>,
+}
+
+impl PurgeJob {
+    pub fn is_empty(&self) -> bool {
+        self.shards.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// The fragments this job deletes (node, locator).
+    pub fn targets(&self) -> Vec<(String, String)> {
+        self.shards.iter().map(|s| (s.node.clone(), s.locator.clone())).collect()
+    }
+
+    /// Deletes the fragments; `progress` gets the live table (none in the
+    /// background).
+    pub async fn run(self, progress: Option<ProgressFn>) -> PurgeOutcome {
+        let tried = self.targets();
+        let live = DeleteLive::new(progress, &self.nodes, &self.shards);
+        let failed = delete_shards_detailed(&self.nodes, self.shards, Some(&live)).await;
+        let failed_set: HashSet<&(String, String)> = failed.iter().collect();
+        let deleted = tried.iter().filter(|t| !failed_set.contains(t)).cloned().collect();
+        PurgeOutcome { deleted, failed: failed.clone(), report: live.report(failed.len()) }
+    }
+}
+
+/// What a [`PurgeJob`] did.
+#[derive(Debug, Default, Clone)]
+pub struct PurgeOutcome {
+    /// deleted and confirmed: these leave the queue
+    pub deleted: Vec<(String, String)>,
+    /// not deleted: these stay queued
+    pub failed: Vec<(String, String)>,
+    pub report: DeleteReport,
+}
+
 /// What working through the deletion queue did.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct PurgeReport {
@@ -2283,6 +2342,36 @@ mod tests {
         assert_eq!((r.left, r.skipped.get("gone").copied()), (2, Some(2)));
         assert_eq!(e.catalog.tree_mut().drop_pending("gone"), 2);
         assert_eq!(e.catalog.tree().pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_background_job_runs_while_the_catalog_moves_on() {
+        let up = Arc::new(Switchable { off: std::sync::atomic::AtomicBool::new(false), deleted: Mutex::default() });
+        let mut catalog = Catalog::memory(random_key(), Default::default());
+        catalog.put(manifest_on("up", "/a", 2)).unwrap();
+        let mut e = Engine::new(vec![("up".into(), up.clone() as Arc<dyn Backend>)], catalog, EngineOptions::default());
+        // rm /a: queued, the job leaves with its fragments
+        let a = e.catalog.unlink("/a").unwrap().manifest;
+        e.catalog.tree_mut().queue_delete(&[a]);
+        let job = e.purge_job(&HashSet::new(), None, &HashSet::new());
+        let busy: HashSet<(String, String)> = job.targets().into_iter().collect();
+        assert_eq!(busy.len(), 2);
+        // meanwhile another rm queues more; a second job leaves out what the first one does
+        let mut b = manifest_on("up", "/b", 2);
+        for seg in &mut b.segments {
+            seg.shards[0].locator = format!("b{}", seg.index);
+        }
+        e.catalog.tree_mut().queue_delete(&[b]);
+        let second = e.purge_job(&HashSet::new(), None, &busy);
+        assert_eq!(second.targets(), vec![("up".to_string(), "b0".to_string()), ("up".to_string(), "b1".to_string())]);
+        // the first job finishes in the background; its result goes into the catalog as it is now
+        let outcome = tokio::spawn(job.run(None)).await.unwrap();
+        assert_eq!((outcome.deleted.len(), outcome.failed.len()), (2, 0));
+        let r = e.apply_purge(&outcome);
+        assert_eq!(r.left, 2, "the second rm's fragments are still queued");
+        let r = e.apply_purge(&second.run(None).await);
+        assert_eq!(r.left, 0);
+        assert_eq!(up.deleted.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]

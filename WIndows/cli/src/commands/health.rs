@@ -319,13 +319,16 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 })
                 .collect();
             let total: usize = rows.iter().filter_map(|r| r["fragments"].as_u64()).sum::<u64>() as usize;
-            ctx.out(json!({ "pending": rows, "total": total, "run": report }), || {
+            ctx.out(json!({ "pending": rows, "total": total, "run": report, "in_background": ctx.busy.len() }), || {
                 let mut s = String::new();
                 if let Some(r) = &report
                     && !r.delete.nodes.is_empty()
                 {
                     s.push_str(&describe_delete(&r.delete));
                     s.push('\n');
+                }
+                if !ctx.busy.is_empty() {
+                    s.push_str(&format!("{} being deleted in the background\n", count(ctx.busy.len(), "fragment", "fragments")));
                 }
                 if total == 0 {
                     s.push_str("the deletion queue is empty");

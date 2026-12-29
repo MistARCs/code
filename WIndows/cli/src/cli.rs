@@ -320,6 +320,10 @@ pub(crate) enum Cmd {
         #[arg(short, long, requires = "delete")]
         force: bool,
     },
+    /// Internal: lets a shell put finished background deletions into the
+    /// catalog before it ends
+    #[command(hide = true)]
+    FinishBackground,
     /// The deletion queue: fragments of removed files that are not deleted
     /// yet, because their storage did not answer. `rm` works through it; a
     /// fragment leaves it only once its storage confirmed the deletion.
