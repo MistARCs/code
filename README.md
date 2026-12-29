@@ -690,6 +690,18 @@ nothing.
   every data command).
 - Not in remote mode yet (`--remote` keeps no local files): use `ask:` or
   `env:` there.
+- **No secrets in plain text.** Options a plugin marks as secret (passwords,
+  keys, tokens) never land in `config.toml` as they are: `node add` and
+  `account add` keep a value given with `--opt` encrypted in the vault and
+  write only the `vault:` reference; without a vault (remote mode, or before
+  `init`) such a value is refused and `ask` or `env:` is asked for instead.
+  `ask`, `ask:Label`, `env:VARIABLE` and `vault:` stay as they are.
+- **Older setups:** `mistarcs account secure` finds secrets that still lie in
+  plain text, as values in `config.toml` or as `env:` variables that come from
+  the env file (not from the environment), moves them into the vault, points
+  `config.toml` at them and removes the variables nothing uses any more from
+  the env file (a file with only comments left is deleted). Until then every
+  run warns once which nodes are affected.
 - IMAP: `tls = starttls` or `tls = none` for servers on port 143; `none`
   sends the password unencrypted and belongs only on networks you trust.
 - **IMAP with OAuth (Outlook.com, Hotmail, Microsoft 365):** these mailboxes
@@ -714,10 +726,12 @@ nothing.
 ## Signing in to cloud services (`mistarcs oauth`)
 
 Without the assistant: Google Drive, OneDrive and Dropbox nodes need a refresh
-token. `mistarcs oauth` gets it once and writes it into `<home>/secrets.env` (or
-`--env-file`); the token is never shown. mistarcs loads that file at start
-(`--env-file` / `MISTARCS_ENV_FILE` for another one), so node options can
-refer to it with `env:` (the real environment wins).
+token. `mistarcs oauth` gets it once and keeps it encrypted in the vault
+(`secrets.vault`, as `oauth/<VARIABLE>`); the token is never shown. Only with
+`--env-file <file>` does it go into that env file instead, in plain text.
+mistarcs loads `<home>/secrets.env` at start (`--env-file` /
+`MISTARCS_ENV_FILE` for another one), so node options can refer to it with
+`env:` (the real environment wins).
 
 ```bash
 mistarcs oauth google   --client-id <id>   # asks for the client secret; device code (--browser: sign-in here, redirect to 127.0.0.1)
@@ -726,8 +740,9 @@ mistarcs oauth dropbox  --client-id <key>  # asks for the app secret; paste the 
 ```
 
 It prints the matching `node add` command, e.g.
-`--opt client_id=<id> --opt client_secret=env:MISTARCS_GDRIVE_CLIENT_SECRET
---opt refresh_token=env:MISTARCS_GDRIVE_REFRESH_TOKEN`.
+`--opt client_id=<id> --opt client_secret=vault:oauth/MISTARCS_GDRIVE_CLIENT_SECRET
+--opt refresh_token=vault:oauth/MISTARCS_GDRIVE_REFRESH_TOKEN`. Simpler:
+`mistarcs account add gdrive` signs in and adds the node in one step.
 
 - You need your own app registration: Google: an OAuth client of type
   "TVs and Limited Input devices" (with `--browser`: "desktop app") with the
@@ -738,8 +753,9 @@ It prints the matching `node add` command, e.g.
   `--full-access` is given.
 - The requests go through the configured proxy (Tor) like everything else.
   `--no-browser` only prints the address (e.g. for Tor Browser).
-- `secrets.env` holds the tokens in plain text (owner-only on Unix). Keep it
-  out of backups you share; `--prefix` gives a second account its own names.
+- With `--env-file` the tokens lie in plain text in that file (owner-only on
+  Unix); `mistarcs account secure` moves them into the vault later.
+  `--prefix` gives a second account its own names.
 
 ## Transform: fragments as videos (experimental)
 

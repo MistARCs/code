@@ -6,16 +6,32 @@
 //! environment first, then the file.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 
 static FILE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+/// The env file that was loaded (if one was).
+static PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// A variable: from the environment, else from the loaded env file.
 pub fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().or_else(|| FILE.get()?.get(name).cloned())
+}
+
+/// A variable only if it comes from the loaded env file, i.e. lies in plain
+/// text on disk (the real environment wins, as in [`var`]).
+pub fn file_only(name: &str) -> Option<String> {
+    if std::env::var_os(name).is_some() {
+        return None;
+    }
+    FILE.get()?.get(name).cloned()
+}
+
+/// The env file that was loaded at start, if there was one.
+pub fn loaded_file() -> Option<&'static Path> {
+    PATH.get().map(PathBuf::as_path)
 }
 
 /// Parses `KEY=VALUE` lines (`#` comments, optional quotes around the value).
@@ -47,7 +63,31 @@ pub fn load(path: &Path, required: bool) -> Result<usize> {
     let vars = parse(&text);
     let n = vars.len();
     let _ = FILE.set(vars);
+    let _ = PATH.set(path.to_path_buf());
     Ok(n)
+}
+
+/// Removes variables from an env file; the other lines stay. A file with
+/// nothing but comments and blank lines left is deleted. Returns how many
+/// lines were removed.
+pub fn remove(path: &Path, names: &[String]) -> Result<usize> {
+    let old = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut removed = 0;
+    let kept: Vec<&str> = old
+        .lines()
+        .filter(|line| {
+            let key = line.trim().strip_prefix("export ").unwrap_or(line.trim()).split_once('=').map(|(k, _)| k.trim());
+            let gone = key.is_some_and(|k| names.iter().any(|n| n == k));
+            removed += usize::from(gone);
+            !gone
+        })
+        .collect();
+    if kept.iter().all(|l| l.trim().is_empty() || l.trim().starts_with('#')) {
+        std::fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))?;
+    } else {
+        std::fs::write(path, kept.join("\n") + "\n").with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(removed)
 }
 
 /// Sets `name` in an env file: replaces its line or appends one; other lines
@@ -104,6 +144,12 @@ mod tests {
         assert!(text.contains("# keep me"));
         assert_eq!(text.matches("A_TOKEN=").count(), 1);
         assert!(store(&path, "BAD NAME", "x").is_err());
+        // removing: other lines stay; nothing but comments left: the file goes
+        assert_eq!(remove(&path, &["A_TOKEN".to_string()]).unwrap(), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("A_TOKEN") && text.contains("B=") && text.contains("# keep me"));
+        assert_eq!(remove(&path, &["B".to_string()]).unwrap(), 1);
+        assert!(!path.exists(), "only a comment was left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,6 +30,21 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         if ctx.team_edition() && ctx.dev_any_storage() {
             eprintln!("DEV OVERRIDE: consumer and experimental storage allowed in {} mode (not for production)", ctx.mode.as_str());
         }
+        // once per run (a shell warns at its first command)
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let skip = matches!(cli.cmd, Cmd::Init { .. } | Cmd::Version | Cmd::Plugins(_) | Cmd::Account(AccountCmd::Secure { .. }));
+        if !ctx.quiet && !skip && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let plain = ctx.plain_secrets();
+            if !plain.is_empty() {
+                let mut nodes: Vec<&str> = plain.iter().map(|p| p.node.as_str()).collect();
+                nodes.dedup();
+                eprintln!(
+                    "warning: {} of {} in plain text (config.toml or the env file): `mistarcs account secure` moves them into the encrypted vault",
+                    count(plain.len(), "secret", "secrets"),
+                    nodes.join(", ")
+                );
+            }
+        }
     }
     // team edition: every configured node must be allowed, except for the
     // commands needed to look at and remove offending nodes

@@ -1,5 +1,5 @@
 //! `mistarcs oauth`: sign in to a cloud service once and keep its refresh
-//! token for the node options (`refresh_token = "env:NAME"`).
+//! token for the node options (`refresh_token = "vault:oauth/NAME"`).
 //!
 //! - Google Drive and OneDrive: the device code flow (open a page on any
 //!   device, enter a code); Google with `--browser`: the authorization code
@@ -9,9 +9,11 @@
 //! - Dropbox: the code flow without a redirect: Dropbox shows a code, which is
 //!   pasted into the terminal.
 //!
-//! The token is never shown: it goes straight into an env file (by default
-//! `<home>/secrets.env`, which mistarcs loads at start). All requests go
-//! through the configured proxy (Tor) with the transport's TLS settings.
+//! The token is never shown: it goes straight into the vault
+//! (`secrets.vault`, encrypted with a key from the master key), or, only
+//! when `--env-file` is given, in plain text into that env file. All
+//! requests go through the configured proxy (Tor) with the transport's TLS
+//! settings.
 
 use std::path::Path;
 use std::time::Duration;
@@ -77,16 +79,27 @@ pub struct Request<'a> {
     pub open_browser: bool,
     pub auth_url: Option<String>,
     pub token_url: Option<String>,
-    pub env_file: &'a Path,
     /// variable prefix, e.g. MISTARCS_GDRIVE
     pub prefix: Option<String>,
     pub proxy: ProxyConfig,
 }
 
-/// Runs the sign-in and stores the refresh token. Returns the hint for `node add`.
-pub async fn run(r: Request<'_>) -> Result<String> {
+/// Where the tokens of a sign-in go.
+pub enum Keep<'a> {
+    /// encrypted in the vault (`secrets.vault`), as `oauth/<VARIABLE>`
+    Vault(&'a mut crate::accounts::SecretStore),
+    /// plain text in an env file (only when asked for)
+    EnvFile(&'a Path),
+}
+
+/// Runs the sign-in and keeps the refresh token (and the client secret, if
+/// any). Returns the hint for `node add`.
+pub async fn run(r: Request<'_>, keep: Keep<'_>) -> Result<String> {
     let (kind, default_prefix) = r.service.kind();
     let prefix = r.prefix.clone().unwrap_or_else(|| default_prefix.to_string());
+    if !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!("invalid prefix '{prefix}' (letters, digits and _)");
+    }
     let (auth_default, token_default) = r.service.endpoints(r.browser);
     let auth = r.auth_url.clone().unwrap_or_else(|| auth_default.to_string());
     let token = r.token_url.clone().unwrap_or_else(|| token_default.to_string());
@@ -103,18 +116,37 @@ pub async fn run(r: Request<'_>) -> Result<String> {
         }
     };
     let token_var = format!("{prefix}_REFRESH_TOKEN");
-    mistarcs_backends::secrets::store(r.env_file, &token_var, &refresh)?;
-    let mut opts = format!("--opt client_id={} --opt refresh_token=env:{token_var}", r.client_id);
+    let secret_var = format!("{prefix}_CLIENT_SECRET");
+    let mut kept = vec![(token_var.clone(), "refresh_token", Zeroizing::new(refresh))];
     if let Some(secret) = &r.client_secret {
-        let secret_var = format!("{prefix}_CLIENT_SECRET");
-        mistarcs_backends::secrets::store(r.env_file, &secret_var, secret)?;
-        opts.push_str(&format!(" --opt client_secret=env:{secret_var}"));
+        kept.push((secret_var, "client_secret", secret.clone()));
     }
+    let mut opts = format!("--opt client_id={}", r.client_id);
+    let place = match keep {
+        Keep::Vault(store) => {
+            for (var, option, value) in &kept {
+                let key = format!("{OAUTH_KEYS}{var}");
+                store.set(&key, value);
+                opts.push_str(&format!(" --opt {option}={}{key}", crate::accounts::PREFIX));
+            }
+            store.save()?;
+            "encrypted in the vault (secrets.vault)".to_string()
+        }
+        Keep::EnvFile(path) => {
+            for (var, option, value) in &kept {
+                mistarcs_backends::secrets::store(path, var, value)?;
+                opts.push_str(&format!(" --opt {option}=env:{var}"));
+            }
+            format!("in plain text in {} (better: leave out --env-file, then it goes into the vault)", path.display())
+        }
+    };
     Ok(format!(
-        "refresh token saved in {} as {token_var}\nnext: mistarcs node add <name> --kind {kind} {opts}",
-        r.env_file.display()
+        "refresh token kept {place}\nnext: mistarcs node add <name> --kind {kind} {opts}\n(or in one step: mistarcs account add {kind})"
     ))
 }
+
+/// Vault entries `mistarcs oauth` writes (not tied to a node name yet).
+pub const OAUTH_KEYS: &str = "oauth/";
 
 fn google_scope(full: bool) -> &'static str {
     if full { "https://www.googleapis.com/auth/drive" } else { "https://www.googleapis.com/auth/drive.file" }

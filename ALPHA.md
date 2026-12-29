@@ -53,8 +53,11 @@ operation, very large data sets.
 - **Second factor on Linux.** The YubiKey works on Windows and macOS; on Linux
   and in the static Tails build only its backup secret works so far.
 - **Credentials.** Storage credentials are kept in the encrypted vault
-  (`account add`) or referenced from environment variables; an encrypted node
-  file that never touches the disk (privacy edition) is still to come.
+  (`account add`, `node add`, `oauth`) or referenced from environment
+  variables or `ask`; plain-text secrets in config.toml are refused, and
+  `account secure` moves older ones into the vault. The node list itself
+  (providers, hosts, user names) is still readable in config.toml; an
+  encrypted node file is still to come.
 - **Cloud app registrations.** OneDrive uses the MistARCs app registration;
   publisher verification with Microsoft is open. Google and Dropbox have no
   verified MistARCs app yet: you need your own developer app, and providers

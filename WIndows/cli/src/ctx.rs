@@ -186,6 +186,14 @@ impl Ctx {
         self.home.join("secrets.vault")
     }
 
+    /// Secret node options whose values lie in plain text (config.toml or the
+    /// env file).
+    pub(crate) fn plain_secrets(&self) -> Vec<accounts::PlainSecret> {
+        let nodes: Vec<(String, config::NodeConfig)> =
+            self.config.nodes.keys().filter_map(|n| self.config.node(n).ok().map(|c| (n.clone(), c))).collect();
+        accounts::plain_secrets(nodes.iter().map(|(n, c)| (n.as_str(), c.kind.as_str(), &c.options)), |k| self.connectors.manifest(k))
+    }
+
     /// The encrypted account credentials (`vault:` option values).
     pub(crate) fn secret_store(&self) -> Result<accounts::SecretStore> {
         if self.remote && self.keys.get().is_none() {
