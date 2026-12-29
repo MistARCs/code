@@ -1,0 +1,18 @@
+[package]
+name = "mistarcs-plugin-sftp"
+description = "MistARCs storage plugin: SFTP (russh, pure Rust) over a TCP connection from the host (through the transport layer, so also through Tor)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "storage_sftp"
+crate-type = ["cdylib", "rlib"]
+
+# As WASM, build for wasm32-wasip1: the SSH library needs clocks and random
+# numbers, which the host offers through its small WASI subset.
+[dependencies]
+mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", default-features = false, features = ["rt", "time", "io-util", "sync", "macros"] }

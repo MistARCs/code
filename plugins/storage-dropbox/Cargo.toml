@@ -1,0 +1,15 @@
+[package]
+name = "mistarcs-plugin-dropbox"
+description = "MistARCs storage plugin: fragments as files in a Dropbox folder, via the Dropbox API v2 over the host's HTTP (through the transport layer, so also through Tor)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "storage_dropbox"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde.workspace = true
+serde_json.workspace = true

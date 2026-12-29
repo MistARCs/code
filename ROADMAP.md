@@ -1,0 +1,208 @@
+# MistARCs — concepts & backlog
+
+Reconciliation of everything discussed so far. **Done** = in the code today;
+everything below "Not built yet" is an idea or a plan, grouped by theme, so
+nothing falls through the cracks. Status: `planned` (agreed direction) or
+`idea` (raised, not yet decided).
+
+## Done (today)
+- Erasure coding (Reed-Solomon k-of-n), segmenting, self-healing `repair`, `move-fragments`
+- Dynamic download scheduler: speed test, speed chart, hedging (k+1), RAM window, skip slow nodes
+- Encryption: per-file XChaCha20-Poly1305; Argon2id vault; key slots; encrypted catalog; encrypted fragment headers; **maintenance key vs. content key split**
+- Manifest files (catalog-free restore, vault or own password); `export --all` for every file at once (local or remote)
+- Wandering hidden database (password + codeword or YubiKey, moves each write), single-writer check; `db factor` switches the second factor
+- Placement by jurisdiction + measured speed
+- Connectors: local, s3, ftp, sftp, webdav, onedrive, gdrive, dropbox, imap, telegram
+- Modes (privacy/single/team/enterprise) + system policy file; storage classes
+- Tor / SOCKS5 for imap/sftp/telegram — live-tested in Tails 7.19.1: sftp to an onion service, data round-trip byte-identical
+- Static Linux binary runs in Tails (tested in a VM)
+
+## Not built yet
+
+### Network / Tor
+- **OpenDAL connectors over our SOCKS proxy** — done, and since superseded (all connectors are plugins now, OpenDAL left the program) — for s3, webdav, onedrive, gdrive, dropbox: OpenDAL gets our own reqwest client with the SOCKS5 proxy (remote DNS, per-node stream isolation), no direct fallback when the proxy is down. Verified with a logging SOCKS server (one isolation tag per node) and with real Tor.
+- **FTP over SOCKS** — done with the FTP plugin (`plugins/storage-ftp`, FTP + explicit FTPS over the host's TCP/TLS): goes through the proxy with per-node isolation, refused when the proxy is down. The built-in OpenDAL `ftp` (still direct, warned about) goes away once the plugin ships as an official package.
+
+### Security & plausible deniability
+- **Decoy vault** (second password → convincing fake DB) — planned
+- **Chaff / filler fragments** so unreferenced fragments are the norm — planned
+- **Padding / fixed fragment sizes / size tiers** (hide file sizes; DB fragments currently smaller → distinguishable) — planned
+- **Upload-timing obfuscation** (spread uploads over time) — idea
+- **Hardware key for the wandering database** — done: YubiKey OATH entry (HMAC-SHA256, touch) over CCID on Windows and macOS, OTP slot without touch as alternative, backup secret shown once; as the security provider plugin `factor_yubikey` (WASM or native, host API 1.4 smart cards); tested end to end with a YubiKey 5. Open: Linux/Tails device access, OATH password support
+- **TPM unlock aid** — done: `db unlock tpm|off|status`, plugin `factor_tpm`, Windows (Platform Crypto Provider, tested on an Intel PTT TPM) and Linux (TPM 2.0 on `/dev/tpmrm0`, tested against swtpm), resealed on `db factor`, falls back to asking. Open: a test on Linux with a real or virtual (Hyper-V Gen2) TPM device
+- **YubiKey on Linux and in the static Tails build** — to do (required): smart card access for the host on Linux (pcsc-lite; in the static build without linking it, e.g. by speaking pcscd's socket protocol); today only the backup secret works there
+- **OATH password on the YubiKey** — to do (required): VALIDATE with the key derived from the Authenticator password (PBKDF2-HMAC-SHA1 with the device salt), asked once per run
+- **Privacy mode: no TPM unlock aid** — done: `db unlock tpm` refused, an `unlock = "tpm"` left in config.toml ignored (the seized PC itself could unseal the second factor; only the master password would remain)
+- **More security providers** (plugins): PIV/OpenPGP smart cards, FIDO2 PRF, Windows Hello / Touch ID — idea
+
+### Live-test findings (2026-12-28)
+- **Official app registrations** — required: Microsoft done (MistARCs app in tenant extr3m.de, any Entra tenant + personal accounts, public client, client ID shipped in the OneDrive plugin). Open: publisher verification (Microsoft partner account, MPN ID) so users of other companies can consent; Google (Cloud project, out of "testing" with verification, client shipped) and Dropbox
+- **Microsoft private vs. business** — required: one registration serves both, but the assistant/plugin should say which it is (consumers vs. organizations endpoint, admin consent hint for companies)
+- **IMAP with OAuth (XOAUTH2)** — required: Outlook.com (and Microsoft 365) no longer accept passwords or app passwords for IMAP; the MistARCs registration already has IMAP.AccessAsUser.All
+- **Which home, portable home** — done (live test: a new PowerShell window had no MISTARCS_HOME and said only "no vault at …"): the error names the home and where it came from (`--home`, MISTARCS_HOME, portable, default) and the ways out; a folder `home` next to the program is used on its own (`init --portable`); the shell shows its home
+- **Clearer sign-in help** — the assistant's hints for Google/Microsoft too short (console address, app type, tenant requirement)
+- **OneDrive app folder** (`Files.ReadWrite.AppFolder`, like Google's drive.file) — idea, least privilege
+- Done right away: a new secret taken from an environment variable is announced; plugins start in ~50 ms (embedded manifest); `mistarcs shell`; node option `max_file_size` for every storage (host option); progress for check, repair, move and delete, segments repaired in parallel (repair after losing two cloud storages showed nothing for minutes); `health --quick` (one listing per storage instead of one request per fragment); deleting and checking with one queue per storage and batch deletion (`delete_many`, IMAP first); live table per storage during upload and download; uploads with one queue per storage and a work plan (no storage waits for another, encoded segments shared in RAM within `max_ram`, Windows write lock)
+- **Containers in privacy mode** — decided, to do after the live test: in privacy mode every stored segment is a full container (4 MiB, padded; smaller if a storage's `max_file_size` demands, but uniform per storage group) holding pieces of many files, each piece encrypted with its own file's key (deleting a file shreds its piece; manifests reveal nothing about neighbours). Small files are inserted into existing containers (read, add, write as new GUIDs, then delete the old; never overwritten in place; single-writer check as for the database); regular compaction mixes and fills containers; mixed upload order, optional chaff, database written in size classes. Standard mode stays as it is (fragments per file), traffic matters more there
+- **Pack files** — later, optional: several fragments for one storage bundled into one object, only against API limits (containers already solve sizes and unlinkability); range reads; IMAP/Telegram whole-object reads
+- **Hardware key / passkey** (FIDO2 hmac-secret / PRF) as an extra vault slot factor — planned (slot structure ready)
+- **Shamir secret sharing** for recovery / splitting the master key among trusted people — idea
+- **Printed recovery code** for the whole vault (not just a recovery passphrase slot) — idea
+
+### Fast deletion (2026-12-28)
+- **One queue per storage, batch deletion** — done (`feat/fast-delete`): all storages at once, each with its `streams`; fragments in batches of up to 100; `delete_many` in the SDK (a `call` operation, older plugins fall back to single deletes); IMAP deletes with one search per 50 names, one flag command and one EXPUNGE
+- **Honest delete progress** — done (branch `fix/delete-progress`, with a live table per storage for `rm`): plugins declare real batch deletion in their manifest (`batch_delete`); only those get batches, all others delete one fragment at a time per stream as before, so the progress counts every fragment. Live test 2026-12-28: `rm` of 1235 fragments reached 741 (S3, SMB, IMAP done) in about 4 s, then seemed to stand still for about 30 s while Google Drive and OneDrive worked through packages of 62 one by one
+- **Batch deletion in Google Drive and OneDrive** — done (branch `feat/cloud-batch-delete`; lab stand-ins with 15 ms each way, 115 fragments per storage: Google Drive 27 → 489 fragments/s and 353 → 16 round trips, OneDrive 41 → 509 fragments/s and 234 → 16 round trips); planned: Google Drive lists the folder once for all file ids (no search per fragment) and deletes with batch requests (up to 100 calls each); OneDrive with `$batch` (up to 20) [check each limit before building]; these two are now the bottleneck of `rm`
+- **Batch deletion in more plugins** — later: S3 (DeleteObjects), Dropbox (delete_batch) [check each limit before building]
+- **Hints (cloud file ids in the catalog)** — done (branch `feat/locator-hints`): `ShardInfo.hint`, `Backend::put_hinted/get_hinted/exists_hinted/delete_hinted`, manifest flag `hints`; Google Drive returns the file id and uses it (no lookup on upload, download, check, delete). Lab stand-in, 115 fragments: upload 119 → 4 lookups (6.0 → 3.6 s), download 61 → 5 lookups, delete without listing
+- **Throttled batch parts** — later: Graph answers 429/503 per inner request with its own `retry-after`, Drive 403 `rateLimitExceeded`/`userRateLimitExceeded` or 429 per part; today such parts fall back to single deletes with the engine's short retries; better: collect them and send them again after the longest `retry-after` (or exponential backoff), as Microsoft and Google recommend. Graph also prefers traffic with an ISV User-Agent (`ISV|MistARCs|...`)
+- **Trash or permanent delete** — to decide: both plugins move fragments to the trash today (Google Drive empties it after 30 days, OneDrive's recycle bin by its own rules); trashed files still count against the storage quota. Permanent delete would be `files.delete` (Drive, also batchable, `drive.file` scope allows it for the app's own files) and `permanentDelete` per item id (Graph; by path not documented); irreversible, so a user decision, maybe a node option
+- **A subfolder per archive or set of fragments** — idea: deleting a whole folder is one request on Drive and OneDrive (Graph limit `totalAffectedItemCountExceeded` for very large folders), but fragments of many files share one folder today
+- **Deletion queue in the database + background worker** — next: `rm` records the fragments and returns at once; a worker deletes them (in the shell in the background) and strikes each only after it is gone, so an unreachable storage no longer leaves garbage behind; the trash uses the same worker. Single commands outside the shell: wait or leave the queue — decided after a test with large files
+- **Dead storage** — done: a storage that does not answer is marked down in the database, reported once, left out by checks, downloads and uploads, asked again every 5 minutes; `repair` checks with one listing per storage; output grouped per storage
+- **Orphaned objects** — done (`orphans [--delete]`): objects no catalog entry refers to; storages released for the wandering database only after the database itself was found
+- **Sites (failure domains)** — done: node option `site`; placement spreads over sites and warns when one site holds more than `n - k` fragments
+- **Separate upload/download connection limits** — done (`node train` keeps both; `--set-up`/`--set-down`)
+- **Wandering database after the format change** — fixed: `read_version` still demanded format 1, so no database was found after `db push`
+- **Learned connection limits** — done (`node train`, `crates/core/src/train.rs`, kept in the database settings; lab OneDrive stand-in: 1 → 16 connections, 1.2 → 16.5 MiB/s up); was planned as: `node train <name>` raises the parallel connections step by step until the provider throttles or throughput stops growing, and keeps the value in the catalog / database (no local speed.json); `streams` stays the upper limit set by the user
+
+### Virtual file system (decided 2026-12-28)
+- **Real directories** in the catalog — done (`crates/core/src/vfs.rs`, catalog and database format 2; navigation and commands in `WIndows/cli/src/commands/vfs.rs`; still to do: shell comfort, deduplication on `put`, trash) (empty ones too, with times and attributes); old catalogs converted on open (`/test/x` gives the directory `test`). The catalog splits into **entries** (name, directory, attribute, times) pointing to **content** (segments, keys, hash) with a reference count
+- **Shell navigation like Linux:** prompt `mistarcs:/path>`, `cd` (relative, absolute, `.`, `..`, `../..`, `-`), `pwd`; every command takes paths relative to the current directory (outside the shell paths start at `/`)
+- **`ls`** shows only the current directory (directories with `/`); `ls -l` with attribute, size, date (no owner, no x); `-R`, `-t`, `-S`, wildcards
+- **Commands:** `md`/`mkdir [-p]`, `rd`/`rmdir`, `rm [-r] [-f]`, `cp` (new entry on the same content, no upload), `mv` (catalog only, directories too), `attr`, `tree`, `du`, `find`, relative `put`/`get` plus `lcd`/`lpwd`/`lls` for the local side
+- **Attributes:** RW (default); **R** = read-only content (no overwrite; rename, move and delete allowed, delete asks like Linux, `-f` does not ask); **I** = immutable (no overwrite, move or delete, also not by `rm -rf /`: I files and the directories on their path stay, the result says how many were kept), optionally with an expiry date (afterwards the previous attribute applies again). The user can remove I at any time; asking for the master password again is the default, switchable. Directories pass their attribute to new files. Protection against mistakes, not against someone holding the master password (provider-side locks such as S3 Object Lock are a separate topic)
+- **Settings in the database** (travel with it, apply in privacy mode, not switchable through config.toml): I needs the password, trash on/off and retention days
+- **Trash** — optional setting: `rm` moves to `/.trash`, `trash list/restore/empty`, purged after N days; I files never land there
+- **Copy-on-write:** an edit of original or copy uploads new content for that entry; the other keeps the old content; fragments go only when no entry refers to them; health/repair work per content. Same in privacy mode (the second entry exists only in the encrypted database)
+- **Deduplication on `put`** (standard mode): same BLAKE3-256 hash and size gives only a new entry, no upload; only within one catalog (across users it would reveal who has a file; team edition only within a space sharing a key). Not in privacy mode
+- **Versions** — later, standard mode only: content-defined chunking (variable segments up to 16 MiB, about 4 MiB on average; smallest storage limit applies), a new version uploads only changed segments, each version a complete segment list (no diff chains), old segments kept while referenced; needs one key per segment instead of per file (the catalog model is built for it now). Privacy mode: no deduplication, no diff, every change rewrites the file
+- **Shell comfort** — done (`WIndows/cli/src/shell/complete.rs`, rustyline without file history): line editing, completion of commands, subcommands, options, virtual and local paths; history in RAM only, lines with secrets left out; the shell unlocks at its start (`unlock`/`lock`)
+- **Code layout:** file system logic in its own core module (`vfs`); the CLI split into one source file per area (commands, shell, completion); the same principle for every other part of the code
+
+### Integrity & resilience
+- **Scan / scrubbing** — done (`scan`): resumable, budgeted (`--max-files`), least-recently-scanned first (`scan.json`, skipped in remote/privacy), optional `--repair`. (Per-fragment "last checked" and byte/time budgets still planned; currently file-level.)
+- **Read repair** — done (`get --repair`): heals exactly the fragments a download found missing/corrupt, no re-check. Opportunistic (only what the read touched).
+- **Resumable transfers**: resume a download/upload after a crash (currently `.part` + rollback only) — planned
+- **Write quorum / background upload**: file counts as stored after k+1, the rest uploads in the background — idea
+- **Automatic rebalancing** when a node is persistently slow/unreliable — idea
+- **Versioning**: keep old fragment versions until no download needs them — idea
+
+### Placement & performance
+- **Weighted placement** — done (`put --shards N`): a node can hold several fragments by `weight` (or measured speed), capped at `n-k` per node and jurisdiction (durability, enforced) and kept below `k` where possible (independence, warned).
+- **Provider scoring into placement**: feed failure rate into node choice — partially (speed/capacity now weights placement; failure rate not yet tracked)
+- **Jurisdiction auto-detection** — done (offline): guessed from S3 region, data-centre host tokens and country-code TLDs; shown as a hint (`DE?`), manual `jurisdiction` still wins. (Offline geo-IP DB for bare IPs/unknown hosts still open.)
+- **RAM-only assembly** on download (no plaintext `.part` on disk) + **encrypted fragment cache** — idea
+- **Parity at scale** (Team/Enterprise): many clients read their k shards from the fastest providers for them, reconstructing the rest via parity → load spreads across providers automatically (this is the existing download scheduler) — done for a single client
+- **Coordinated load balancing**: a central coordinator spreads clients across providers so the "fastest" one isn't overloaded by everyone (fairness / rate-limit aware) — idea (Enterprise scale)
+
+### Credentials & config
+- **`ask:` credentials** — done (prompt per run, hidden on a terminal, stdin when piped). Password-manager integration still open.
+- **Credentials in the encrypted vault** instead of plaintext/`env:` in config.toml — done: `mistarcs account add` (assistant driven by the plugin manifest, device-code sign-in), `secrets.vault`, `vault:` references. Open: remote mode (no local files there)
+- **Encrypted node file** — to do (after the live test): the nodes with their credentials in one encrypted file instead of `[nodes]` in config.toml + `secrets.vault`. Standard edition: in the home. Privacy edition: nodes entered by hand or the file imported from a secure drive, held in RAM only, never written. Key decided: master password + second factor, as for the database (usable before the database is found). The session exists (`mistarcs shell`: password, vault, locator, plugins in RAM); open: RAM-only nodes held by it
+- **Per-node TLS trust**: option for an explicit CA file or a pinned server certificate, for self-hosted servers and systems whose trust store can't be changed (Tails) — planned (today: system root store, verified in the lab)
+
+### Compression (user-controlled)
+- **Optional, user's choice**, done **in the Rust core** (e.g. zstd) per segment,
+  *before* encryption — not via OS/NTFS compression (that only touches local disk,
+  not the remote fragments, and isn't cross-platform).
+- Surfaced in the virtual filesystem like Windows "compressed folders": mark a
+  folder → files put there are compressed; per-file override.
+- **Trade-off shown to the user:** more CPU time per file, and little/no gain on
+  already-compressed data (media, archives); the client can auto-skip when a
+  quick test shows no benefit.
+- Note: compression-before-encryption can leak size/structure hints; low risk for
+  whole-file storage, but keep it opt-in.
+
+### Connectors not built
+- **SMB** — done: `smb` plugin, SMB 3.1.1 client of its own (NTLMv2, AES-CMAC signing, AES-GCM encryption where demanded or chosen), no mount, runs as WASM and through Tor; user name + password as on Samba, NAS or a Hetzner Storage Box. Team edition, later: Kerberos sign-in / single sign-on with a company domain (AD)
+- **NFS** — not planned as a plugin: AUTH_SYS trusts the client's claimed user id and nothing is encrypted without Kerberos or RPC-over-TLS; on a LAN, mount it and use `local`
+- IPFS pinning, pCloud, MEGA, Yandex/Mail.ru, WebDAV-based (Koofr/kDrive/Box), CalDAV/CardDAV — idea
+- Git providers (GitHub/GitLab/Codeberg), serverless KV/SQL, OCI registries, Matrix, Discord, Slack/Mattermost — idea
+- Media/doc hosts (YouTube/PeerTube, SoundCloud/Internet Archive, Flickr/Imgur, Scribd) — idea (needs transformers; terms-of-use sensitive)
+
+### Transformers (disguise) & plugin system
+- **Transformers** (encode/decode chain): raw-bitmap, WAV/FLAC, base64, container-append (JPEG/MP4/PDF), LSB-stego, zero-width unicode, FSK audio, B/W macroblock video — **proof of concept** (`crates/transform`, test tool `tools/mistarcs-transform`): a video with sound (AVI): Motion-JPEG frames in which every DCT coefficient is a byte of data (colourful noise, 1.5 bytes per pixel), plus a sound track of multi-carrier modem tones that carries data too (decoy samples in between); ~1.6 x the data, ~245 MiB/s decoding on all cores, ~80 on one; for storage that keeps files unchanged (drives, messengers, object storage), not for media platforms that re-encode; node option `transform = "video"` (built in for now, a transformer plugin later)
+- **Remote transformer / transform worker** (Standard edition): offload heavy transforms (e.g. video encoding) to a strong host. Same `encode/decode` interface, just executed remotely. The worker only ever sees **ciphertext** (transforms run after encryption), so it learns nothing about content; a **round-trip checksum** guards integrity; it still sees sizes/timing, so prefer self-hosted/trusted (over Tor if needed). Variants: *transform-as-a-service* (returns bytes, client stores) vs *transform-and-store worker* (does the final upload, returns a locator — saves bandwidth for big expansions like video). Not part of the Max-Security/Tails promise; N/A for Team/Enterprise (professional storage only). — idea
+- **Video-container transform** (provider-agnostic — any of many video hosts): encode ciphertext fragments into a valid video file. Expansion-heavy and slow to read → not for everyday storage, but ideal as a **cold / hide tier**: place **only a recovery shard** there; the scheduler never reads it unless the real providers are gone, so the slow read is a disaster-only fallback and losing one host loses only parity. The stored videos are just encrypted bytes rendered as video — indistinguishable from encrypted/experimental footage. Trade-off: high-capacity-but-obvious (macroblock video) vs truly-hidden-low-capacity (stego in real footage) — user chooses per threat model. Experimental, Standard edition. — idea
+- **Plugin system** — step 1 done (SDK, native loader, host API, example `folder` plugin; official plugins load automatically, own plugins after a one-time activation with a note; `plugins list/activate/deactivate`); FTP plugin done; WASM loader done (sandboxed, runs in the static/Tails build, preferred in privacy mode); every connector is a plugin now (local, ftp, webdav, s3, sftp, onedrive, gdrive, dropbox, imap, telegram; host API 1.1: HTTP + clock; 1.2: read with a time limit; a small WASI subset for the SSH library) and the program contains none, then remove the built-ins. Ideas: plugin submission + review into the official repo, one apt package per plugin, signed plugins / project CA, revocation. Design in [ARCHITECTURE.md](ARCHITECTURE.md): connectors and transformers as separate files next to the binary (install only what you use, build your own). Two loaders by file format: **WASM** (sandboxed; the only one in Tails / privacy mode, so Tor is enforced) and **native .dll/.so** (standard / team, full speed, policy can switch it off). One plugin SDK, one source, two build targets; plugins do I/O only through the host, whose transport layer is the only code with network access. First SDK-pure plugin: FTP (closes the FTP-over-Tor gap).
+  - Note: the site says "open plugin API" — today that is a Rust trait, not a runtime plugin loader. Keep the wording honest until the loaders exist.
+
+### Editions & central management (Team/Enterprise)
+
+**Architecture decision (server-mediated):** one client codebase for all editions;
+the edition only unlocks *more*. Standalone editions (Max Security, Standard)
+talk to a local vault. Team/Enterprise talk to a **MistARCs server** (the same
+core running in server mode) that holds the storage credentials and does the
+encryption + erasure + distribution centrally.
+
+- **Enterprise:** the heavy work runs on a **server / cluster**; end-user
+  machines see a **virtual drive** (our VFS) — the files never actually live on
+  the client, they stream on demand. Users never hold storage credentials.
+  (Rejected: the old "only the DB is central, every client holds all storage
+  creds" plan — a single compromised client could wipe the whole system.)
+- **Team:** a **lightweight self-hosted server** holds config/creds + shared DB
+  and serves the shared drive, so clients still never hold all storage creds.
+- **Security model / mitigations:** RBAC per user & folder; the server mediates
+  all writes and deletes (no direct provider access from clients); soft-delete +
+  retention/versioning so a compromised client can't hard-delete; least-privilege
+  provider tokens (no-delete where supported); audit log; creds only on the
+  hardened server.
+- **Crypto models:**
+  - **Model A (server holds keys):** server encrypts/decrypts; can read plaintext.
+    Fine for **self-hosted** (trusted infra), and the only option for a *dumb*
+    SMB/NFS export to devices without our software.
+  - **Model B (zero-knowledge):** the client holds a shared **group key**,
+    encrypts before upload and decrypts on read; the **server erasure-codes and
+    distributes only ciphertext** and holds the storage credentials. All members
+    read (group key); the server can't read; a compromised client has no storage
+    creds (limited blast radius). Works with the virtual-drive UX because our
+    client decrypts locally. Required for any **SaaS** offering.
+  - The drive is always our **virtual filesystem** (nothing stored on the client;
+    streamed on demand), so Model B is compatible with the drive UX.
+  - Member removal = rotate the group key (past data already seen stays seen).
+  - Transport (TLS / per-client auth) is separate and always on — it does **not**
+    by itself hide content from the server.
+- **Caching server** (holds fetched files, refreshes on write) — planned
+- **Sync** via signed append-only log / CRDTs; member add/remove with re-encryption — planned
+- **Audit log** (who did what) — planned (Enterprise)
+- **Enterprise emergency key** (e.g. Shamir among officers) — idea
+- **Clustering** (Enterprise, paid) — planned
+- **MDM deployment & management** (push client + config to fleets; esp. Enterprise) — planned
+- **Mobile clients against the team/enterprise server** — planned
+- **Central config deployment**: policy file exists; add **GPO/ADMX templates + Windows registry source** and the **Linux equivalent** (managed `/etc` + config-management) — planned (Team/Enterprise)
+
+### Clients & platforms
+- **Windows Explorer integration** (Cloud Files API and/or WinFsp drive) — planned
+- **Linux FUSE mount** — planned
+- **Android** (Kotlin, Storage Access Framework) — planned (grant scope)
+- **iOS** (Swift, File Provider Extension) — planned (grant scope)
+- **macOS** (Finder / File Provider integration) — planned (external Apple expertise)
+- **Fully static Linux build** — done: `x86_64-unknown-linux-musl` links statically (TLS on rustls+ring, no OpenSSL/glibc), verified in WSL; CI workflow builds and uploads it. **Tails packaging** itself still planned.
+- **Reproducible builds + signed releases**; Debian packaging — planned (strip is on; LTO / pinned toolchain not yet)
+
+### Publishing / censorship-resistance (new use case)
+- **Published mode:** instead of keeping a file private, spread it across many public hosts (e.g. video platforms) and publish the **manifest + data key** (our manifest files already do catalog-free restore). Anyone with them reassembles and views it; to censor it, a party must take it down on **n − k + 1** hosts at once. Goal is **availability, not secrecy** (the key is public).
+- **Read-only public locators** in the manifest (public/unlisted video IDs/URLs), so viewers need no account and nobody can delete via the manifest — never publish the storage credentials. — idea
+- **Redundancy tuning:** this mode wants **low k / large n** (e.g. k=1–2 across many hosts) for maximum takedown resistance — the opposite of the efficiency tuning. — idea
+- **Key-release timing (dead-man's switch etc.):** out of scope — users build their own trigger around the published manifest + key.
+- **Author signature** so viewers can verify authenticity + integrity (checksums exist; add signing). — idea
+- Until the key is published, the shards look like random data / encrypted footage on the hosts.
+
+### Watcher / self-defense service
+- **Self-hosted monitoring service** using only the maintenance key: detect missing/altered fragments, auto-migrate to reserve nodes, optional (delayed, confirmed) delete — planned (key split is the groundwork)
+
+### Process / quality
+- **External security/crypto audit** before any high-risk real-world use — planned
+- Live tests still open: SFTP data round-trip over real accounts, the full **Tor path**, and the **cloud connectors** (OneDrive/GDrive/Dropbox/Telegram) with throwaway accounts
+
+## Decisions (this round)
+- **Compression:** optional, user-controlled; zstd in-core before encryption; exposed as a VFS folder/file setting; trade-off surfaced (see above).
+- **Mobile for Team/Enterprise:** yes, against the server; plus MDM deployment (esp. Enterprise).
+- **One client, editions unlock more:** same core everywhere; Team/Enterprise add the server connection. Enterprise's heavy work runs server-side; users get a network drive.
+- **Max Security = Tails:** the anti-forensic promise (Tor by default, OS in RAM, no persistent traces) is made **only for Tails**. Privacy mode runs on other OSes and users may replicate a similar setup themselves, but we give **no security guarantee** there.
+
+- **Crypto model for Team/Enterprise (decided):** **Model B (zero-knowledge, client-side group key)** is the default — it scales better (crypto distributed to clients, server stays lighter) and keeps the zero-knowledge promise. **Model A (server holds keys)** stays as an **opt-in per share**, only for dumb SMB/NFS mounts or server-side processing that needs plaintext.
+
+## Still open
+- Serving a plaintext **SMB/NFS export** from our server (Model A shares) to devices without our client is a new capability, separate from SMB/NFS as *backends*.

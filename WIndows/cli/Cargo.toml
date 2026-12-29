@@ -1,0 +1,38 @@
+[package]
+name = "mistarcs"
+description = "MistARCs command line client: distribute files across many storage nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mistarcs"
+path = "src/main.rs"
+
+[dependencies]
+mistarcs-core = { path = "../../crates/core" }
+mistarcs-backends = { path = "../../crates/backends" }
+mistarcs-plugin-host = { path = "../../crates/plugin-host" }
+mistarcs-transport = { path = "../../crates/transport" }
+# sign-in to cloud services (mistarcs oauth): same TLS and proxy as everything else
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
+getrandom = "0.4"
+sha2 = "0.10"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+clap = { version = "4.6", features = ["derive", "env"] }
+toml = "1.2"
+toml_edit = "0.25"
+dirs = "7"
+# dates in listings and attr --until, in local time
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+rpassword = "7"
+zeroize = "1.9"
+rustyline = { version = "19.0.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# cursor control for the live transfer table in the Windows console
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

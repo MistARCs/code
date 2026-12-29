@@ -1,0 +1,16 @@
+[package]
+name = "mistarcs-backends"
+description = "What the host and the CLI need around storage connectors (options, fingerprints, storage classes, jurisdiction, tuning, proxy configuration); the connectors themselves are plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mistarcs-core = { path = "../core" }
+mistarcs-transport = { path = "../transport" }
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+blake3 = "1.8"
+mistarcs-transform = { path = "../transform" }

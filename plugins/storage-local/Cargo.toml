@@ -1,0 +1,13 @@
+[package]
+name = "mistarcs-plugin-local"
+description = "MistARCs storage plugin: fragments as files in a local directory (kind local), using only the host API; also the template for new plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "storage_local"
+crate-type = ["cdylib"]
+
+[dependencies]
+mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }

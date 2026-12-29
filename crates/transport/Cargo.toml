@@ -1,0 +1,18 @@
+[package]
+name = "mistarcs-transport"
+description = "MistARCs transport layer: the only code that opens network connections (direct or through a SOCKS5 proxy such as Tor) and does TLS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tokio-socks = "0.5"
+# TLS via rustls + ring (one crypto provider, no OpenSSL) so Linux builds can
+# link fully static against musl
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "tls12", "std"] }
+rustls-native-certs = "0.8"
+# only for building a proxied reqwest client (ProxyConfig::reqwest_proxy)
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }

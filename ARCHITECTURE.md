@@ -1,0 +1,325 @@
+# MistARCs architecture: core, plugins, transport
+
+Status: steps 1-4 of the migration are done: every storage connector is a
+plugin, the program contains none (see "Migration").
+
+## Goals
+
+- The **core is pure logic.** It knows no storage service, no network and no
+  provider-specific format.
+- **Everything provider-specific is a plugin**: a separate file next to the
+  binary. Users install only the plugins they actually use (installation
+  hygiene) and can write and add their own.
+- Where the threat model requires it (Tails, privacy mode), the guarantee
+  "**no connection bypasses Tor**" is enforced technically by the host — not
+  promised by each plugin.
+
+## Layers
+
+```
+mistarcs (host binary)
+├── frontend     cli (later: gui, mobile apps)
+├── core         encryption, erasure coding, placement, catalog / manifests,
+│                scan / repair, download scheduler — no I/O of its own
+├── plugin host  native loader (.dll / .so / .dylib)   wasm loader (.wasm)
+└── transport    direct | socks5 | tor — the ONLY code with network access:
+                 remote DNS, per-node stream isolation, TLS, no fallback
+
+plugins/
+├── storage-ftp.wasm     storage-sftp.so     storage-s3.dll   ...
+└── transform-zstd.wasm  transform-disguise.wasm              ...
+```
+
+The core talks to storage only through the `Backend` interface
+(`put / get / exists / delete / list` + capabilities) and to transformers only
+through a `Transformer` interface. Both loaders produce exactly these
+interfaces; the core cannot tell a native plugin from a WASM plugin.
+
+## Two loaders, by file format
+
+Which loader is available depends on the edition and the mode:
+
+| edition / mode | native loader | wasm loader | why |
+|---|---|---|---|
+| **Tails / Max Security** build | not built in | yes | the static binary cannot load native libraries; Tor must be enforced |
+| **privacy mode** (any OS) | official plugins; own plugins only after activation, with a note that they could connect around Tor | yes (preferred) | official plugins count like built-in code; Tor is only *guaranteed* for WASM |
+| **standard / team** (desktop, server) | yes | yes | speed; own and trusted plugins |
+| **enterprise** | per policy, e.g. `[plugins] native = false` | yes | the administrator decides |
+| **mobile** (Android, iOS) | no | yes (interpreter on iOS) | platform rules forbid loading foreign native code |
+
+The Tails build simply does not contain the native loader: it is absent, not
+just switched off.
+
+### Trade-offs (why both)
+
+| | native (.dll/.so) | WASM |
+|---|---|---|
+| speed | full native speed | ~1.2–2× slower for CPU-heavy work (estimate), 128-bit SIMD only; irrelevant for network-bound connectors |
+| one file for all platforms | no — one build per OS × CPU (glibc and musl on Linux) | yes |
+| can bypass the host's network / Tor | **yes** (full process rights) | **no** (sandbox) |
+| can read process memory (keys) | **yes** | no |
+| a crash takes down the tool | yes | no |
+| reuse big Rust crates (reqwest, OpenDAL, russh) | yes | only through the host API |
+| host size / start-up | small | runtime adds roughly 10 MB; modules are compiled at start (no cache on Tails) |
+
+## Plugin SDK: one source, two build targets
+
+- Plugins are written against **`mistarcs-plugin-sdk`** (Rust first; a C header
+  for other languages later).
+- **Rule:** a plugin does I/O only through the **host API**: network (TCP,
+  TLS, HTTP), files (only the directory granted in its configuration), log,
+  clock, randomness. Never its own sockets.
+  - WASM: enforced by the sandbox.
+  - Native: a convention — native plugins run with full process rights.
+- The same source builds as a native library and as a WASM component.
+- **Synchronous calls:** each plugin call blocks until it is done; the host
+  runs calls on worker threads and controls parallelism (streams per node).
+  This avoids async across the plugin boundary (a DLL would otherwise bring its
+  own copy of the async runtime) and fits WASI 0.2.
+- **Native-library plugins** — built on big crates with their own network
+  stack (e.g. OpenDAL, russh) — are allowed in the native world as a fast path.
+  They are native-only, and Tor for them is injected, not enforced. The Tails
+  edition needs an SDK-pure variant of such a connector.
+
+## Storage connector interface (sketch, API v1)
+
+**Manifest** (embedded in the plugin file):
+
+- `name`, `kind` (e.g. `ftp`), plugin version, plugin API version
+- `needs`: subset of `tcp`, `tls`, `http`, `udp`, `fs`
+- `class`: `professional` | `consumer` | `experimental` (storage classes)
+- options schema: name, type, whether **secret**, whether it **identifies the
+  location** (used for node fingerprints), whether it is **advanced** (tuning,
+  not asked by the account assistant), default value, help text
+- `auth`: how a user signs in: `fields` (ask the options), `oauth_device`
+  (device code: endpoints, scope, whether the client needs its secret) or
+  `oauth_code` (a code shown by the service and pasted). `mistarcs account
+  add` follows it generically; what it collects goes into `secrets.vault`
+  (encrypted with a key derived from the master key), and the node options
+  refer to it as `vault:<node>/<option>`.
+
+The manifest is also **embedded in a WASM plugin file** (custom section
+`mistarcs.manifest`, written at build time by `mistarcs plugins embed`): at
+start MistARCs reads only these sections and compiles a plugin when it is
+first used (`plugins list` takes about 50 ms instead of about 3 s with all
+official plugins). On that first use the manifest the plugin reports must
+equal the embedded one, else it is refused. Plugins without the section are
+compiled at start as before.
+
+**Plugin functions:**
+
+```
+open(options)              -> node | error
+capabilities(node)         -> { max_object_size, can_list, streams }
+put(node, key, bytes)      -> locator
+get(node, locator)         -> bytes
+exists(node, locator)      -> bool
+delete(node, locator)      -> ()
+list(node)                 -> [key]
+close(node)
+```
+
+**Host API offered to plugins:**
+
+```
+tcp_connect(host, port)                 -> stream    (through the transport)
+tls_connect(host, port)                 -> stream    (host does TLS: rustls,
+                                                      system roots or per-node
+                                                      CA file / pinned cert)
+stream_read / stream_write / stream_close
+http_request(method, url, headers, body) -> response (through the transport)
+fs_read / fs_write / fs_list / fs_delete              (granted directory only)
+log(level, message), now(), random(bytes)
+card_open(reader filter) / card_transmit(apdu) / card_close  (smart cards, 1.4)
+```
+
+**Security providers** (`role: factor` in the manifest) are plugins too: the
+hardware part of the wandering database's password. They are kept apart
+from the storage kinds and reached through one generic plugin function,
+`call(op, input)`, with the operations `status`, `check_free`, `enroll`,
+`remove`, `respond` (the device's answer to a challenge derived from the
+master password), `respond_soft` (the same answer from the backup secret, no
+device) and `probe`. The protocol lives in the plugin; the host only passes
+APDUs to a smart card (PC/SC), each card held in a transaction from
+`card_open` to `card_close` (one small thread per session owns card and
+transaction). `factor_yubikey` (OATH entry with touch, or an OTP slot) runs as
+WASM: it can reach the card and nothing else, no network. Only the codeword
+stays built into the binary.
+
+Security providers carry **tags** in their manifest, as storage plugins
+carry their class: `usage` (`factor` or `unlock_aid`), `binding`
+(`portable` or `this_computer`) and `privacy` (allowed in privacy mode). The
+CLI decides by them, not by name: `db factor` takes only factors, `db unlock`
+only unlock aids, privacy mode refuses providers without `privacy` (and
+ignores them if configured), other modes show a note that such a provider is
+not available in the privacy edition; `plugins list` shows the tags.
+
+`factor_tpm` is an **unlock aid**, not a factor of its own: it seals the
+second factor's answer (codeword or YubiKey response) with a TPM key on a
+fixed PC (`enroll`), and `respond` unseals it; the database locator is the
+same as without it, so other PCs keep working with the factor itself. The
+CLI tries it first (`[db] unlock = "tpm"`) and falls back to asking. Native
+plugin: on Windows it uses the Microsoft Platform Crypto Provider (NCrypt,
+RSA-2048 OAEP/SHA-256); on Linux it speaks TPM 2.0 on `/dev/tpmrm0`
+(CreatePrimary of an ECC P-256 storage key, derived from the owner seed on
+every call, so nothing stays in the TPM; Create of a sealed data object;
+Load + Unseal), with `tcp:host:port` for a simulator. The sealed file goes
+through the host's `fs` into `<home>/unlock`.
+
+The host does TLS so that the certificate policy (system trust store, a node's
+own CA file or a pinned certificate) is the same for every plugin, and plugins
+do not ship their own TLS stack.
+
+## Transformer interface (sketch)
+
+Proof of concept: `crates/transform` (a video with sound that both carry data) with the test tool
+`tools/mistarcs-transform`, wired into the node pipeline for now as a host
+wrapper (`crates/backends/src/transformed.rs`, node option `transform =
+"video"`); later a transformer plugin. The files
+are lossless containers in disguise for storage that keeps them unchanged;
+uploading them to media platforms that re-encode is out of scope. In the
+intended use a transformer belongs to a node: the engine hands the node's
+connector an encrypted fragment, and the transformer turns it into the kind of
+file that storage expects (a video for a video platform, a photo for an image
+host) and back.
+
+Transformers sit at one of two places in the pipeline:
+
+- **before encryption** (e.g. compression): sees plaintext, so it must be
+  trusted. Note that compressing before encrypting can reveal content through
+  the resulting size.
+- **after erasure coding, per fragment** (e.g. disguising a fragment as an
+  image or video): sees only ciphertext, may come from an untrusted source.
+
+```
+forward(params, bytes) -> bytes
+inverse(params, bytes) -> bytes
+manifest: position (pre-encryption | per-fragment), size-changing, deterministic
+```
+
+Pre-encryption transformers are accepted only from trusted (signed or
+explicitly trusted) sources; in privacy mode only signed ones.
+
+## Transport (host)
+
+- `direct` | `socks5` | `tor` (system Tor today; a built-in Tor via the Rust
+  implementation *arti* is an option for Windows and Android).
+- Per-node stream isolation (SOCKS username = node tag), names resolved by the
+  proxy, **no fallback** to a direct connection when the proxy is down.
+- The plugin's `needs` are checked at load time: with Tor active, a plugin that
+  needs `udp` (e.g. QUIC) is refused.
+
+## Trust and distribution
+
+Kept deliberately simple, so that nobody — least of all a Tails user — spends
+time on plugin trust:
+
+- **Official plugins** are installed with MistARCs (one package per plugin from
+  the MistARCs apt source; the installer on Windows) into an official plugin
+  directory (`plugins` next to the binary, `/usr/lib/mistarcs/plugins`). They
+  **load automatically**. Their authenticity comes from the package source:
+  apt checks the repository signature.
+- **Own plugins** go into the user's plugin folder (`plugins` in the MistARCs
+  home, or `[plugins] dir`). The user **activates** one once
+  (`mistarcs plugins activate <file>`) and gets a single note: *not an
+  official plugin, use it at your own risk, only from a source you trust.*
+  After that it loads like an official one. An inactive file is never loaded,
+  because loading a native library already runs its code.
+- An official plugin wins over an own plugin of the same kind. Plugins of the
+  kinds that used to be built in keep their node fingerprints, so nodes and
+  manifests from before stay valid.
+- Plugin API versioning: the host refuses plugins built for an incompatible
+  API version, with a clear message.
+
+For Tails this means: the user enters the storage configuration and the
+password and gets to the files — official plugins are simply there.
+
+### Ideas for later (concept, not built)
+
+- **Submission and review:** anyone may submit a plugin. The project checks
+  that it really only connects a storage (manifest needs, no other I/O, code
+  review) and then adopts it into the official repository and the apt source.
+- **One apt package per plugin** (`mistarcs-plugin-<kind>`), so users install
+  exactly the connectors they use.
+- **Signed plugins / project CA:** an offline Ed25519 root key in the binary
+  that signs official plugins or certifies publisher keys; plugins signed by a
+  certified publisher load automatically, independent of how they were
+  installed. Verification is offline (fits Tails).
+- **Pinning activated plugins:** remember the file hash at activation and ask
+  again if the file changes.
+- **Revocation:** a list of withdrawn plugin versions / minimum versions per
+  kind, shipped with updates.
+- **Policy:** `policy.toml` may forbid own plugins, or native plugins entirely.
+- **WASM** makes own plugins safe by construction (sandbox: no I/O except
+  through the host), which removes most of the reason for the note above.
+
+## Migration (the tool keeps working throughout)
+
+1. **SDK crate, plugin API v1, native loader.** The existing built-in
+   connectors are registered behind the same registry, so the core sees no
+   difference. — **done**: `crates/transport` (the only network code),
+   `crates/plugin-sdk` (ABI v1 in `abi.rs`, `StorageConnector`,
+   `export_storage_plugin!`), `crates/plugin-host` (native loader, host API,
+   `Connectors` registry), `plugins/storage-local` (example), CLI
+   `plugins list / activate / deactivate`. Host API v1: log, TCP, TLS, STARTTLS, files in the
+   granted directory; `http_request` follows with the first HTTP plugin.
+2. **FTP as the first SDK-pure plugin.** It uses the host's TCP, so it goes
+   through Tor like everything else — this closes today's only gap. —
+   **done**: `plugins/storage-ftp` (FTP and explicit FTPS, kind `ftp`,
+   replaces the built-in; options and fingerprint compatible). Verified in the
+   lab through a logging SOCKS proxy. The host closes plugin connections with a
+   lingering close (see the lab README).
+3. **WASM loader.** The same FTP plugin built as `.wasm`, run in Tails. —
+   **done**: `crates/plugin-host/src/wasm.rs` (wasmtime; core module, no
+   WASI except the small subset described in step 4; interface in `crates/plugin-sdk/src/wasm_abi.rs`). The plugin SDK
+   builds the same source as a native library or as `wasm32-unknown-unknown`.
+   Both loaders call the same host functions (`HostCtx`), so the rules are
+   identical. Per instance: 512 MB memory limit; a trapping instance is
+   dropped; a pool of instances serves parallel streams. In privacy mode a WASM
+   plugin wins over a native one of the same kind. The static musl binary
+   (34 MB with the runtime) runs the `.wasm` plugins — verified with plugins
+   built on Windows, FTP through the SOCKS proxy from inside the sandbox.
+4. **Port further connectors**; a built-in connector is removed once its
+   plugin exists. — **done**: the program contains no connectors any more
+   (`crates/backends` keeps options, fingerprints, storage classes,
+   jurisdiction detection and the tuning wrapper; OpenDAL, async-imap and
+   the SSH libraries left the program). On the way: host API 1.1 adds `http_request` (through
+   the transport, with the transport's TLS configuration, no redirects) and
+   `now_ms` (WASM has no clock). Done as plugins (native and WASM): `local`,
+   `ftp`, `webdav`, `s3` (SigV4 in the plugin), `imap` (own small IMAP
+   client over the host's TLS), `telegram` (Bot API over the host's HTTP).
+   Options, data layout and node fingerprints match the built-ins, so a
+   plugin replaces its built-in without moving data (the IMAP plugin also
+   finds the folder the built-in created with quotes in its name).
+   `sftp`: russh + russh-sftp (the same libraries as the built-in) inside the
+   plugin, each connection on its own small single-threaded runtime, on a TCP
+   stream from the host. For that, host API 1.2 adds `read_timeout` (status
+   `TIMEOUT`, nothing lost), so async protocol code never blocks forever; the
+   WASM build targets `wasm32-wasip1`, and the WASM loader offers a small WASI
+   subset: clocks, random numbers, sleeping (`poll_oneoff` on clocks), an
+   empty environment, `fd_write` to stdout/stderr (stderr to the debug log),
+   `proc_exit`; every other WASI function answers `ENOSYS`, so files and
+   sockets stay out of reach. The two SSH crates treat every `wasm32` target
+   as a browser; `vendor/` holds them with that condition narrowed to the
+   browser target (see `vendor/README.md`). `smb`: an SMB 3.1.1 client of
+   its own on a TCP stream from the host (negotiate with SHA-512
+   pre-authentication integrity, NTLMv2 in SPNEGO, keys per SP800-108,
+   AES-128-CMAC signing; AES-256/128-GCM encryption where the share demands
+   it or with `encrypt = auto`/`required`, off by default because the
+   fragments arrive encrypted; guest sessions refused); host API 1.3 adds `random` for it
+   (the client challenge and session key of NTLM). Options marked `file` (the SSH
+   key) are read by the host, which hands the plugin the contents.
+   `onedrive`, `gdrive`, `dropbox`: OAuth refresh and the REST APIs over the
+   host's HTTP, following OpenDAL's paths, folder handling and upload
+   thresholds (OneDrive upload sessions above 4 MiB, Drive resumable uploads
+   above 4 MiB, Dropbox single uploads up to 150 MiB), so files the built-in
+   connectors wrote are found. Tokens go only to the API hosts, never to
+   pre-authenticated upload or download URLs, and never into messages.
+5. Signatures, policy rules, plugin packaging per platform.
+
+## Open questions
+
+- A per-user plugin directory in addition to the one next to the binary?
+- Built-in Tor (arti) or system Tor only?
+- Plugin API for other languages (C header) — when?
+- The `local` connector: a plugin with a granted directory, or part of the core?

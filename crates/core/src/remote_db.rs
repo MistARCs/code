@@ -1,0 +1,440 @@
+//! The wandering database: catalog + master key, stored erasure coded on the
+//! nodes, findable with nothing but the master password and a codeword.
+//!
+//! ```text
+//! root = Argon2id(password, salt = BLAKE3(second factor))     (no file needed)
+//! second factor: a codeword, or the 20-byte answer of a hardware key
+//! (HMAC-SHA1 challenge-response) to a challenge derived from the password
+//! every write picks a random slot c in 0..1024 and a random set of the
+//! nodes released for the database; fragment i of slot c is named
+//!     UUIDv4(BLAKE3-derive(root, "name", c, i))
+//! and encrypted with keys derived from (root, c).
+//! ```
+//!
+//! - Names are ordinary random-looking v4 UUIDs, like every data fragment.
+//! - Fragments use the normal fragment format; the header is encrypted with a
+//!   slot key, so they are indistinguishable from data fragments.
+//! - Every write moves the database to a new slot and new nodes, then deletes
+//!   the old version: an observer sees ordinary fragment churn, not one file
+//!   that is rewritten again and again.
+//! - To find it, the client lists the released nodes and looks for the 1024 x n
+//!   possible names (local hashing only). If several versions are found (a
+//!   node was unreachable during cleanup), the highest generation wins and the
+//!   others are deleted.
+//! - Nodes released for the database must support listing.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
+use futures::future::join_all;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::codec::{decode_segment, encode_segment, validate_params};
+use crate::crypto::{KEY_LEN, KdfParams, SecretKey, WRAPPED_KEY_LEN, hex, open_blob, random_bytes, seal_blob};
+use crate::engine::Node;
+use crate::format::{FragmentHeader, build_fragment, parse_fragment};
+use crate::manifest::FileManifest;
+use crate::vfs::Tree;
+
+/// Number of possible locations per database.
+pub const SLOTS: u16 = 1024;
+const DB_AAD: &[u8] = b"MistARCs remote db v1";
+
+/// Locates the database: derived from master password and second factor.
+#[derive(Clone)]
+pub struct DbLocator {
+    root: SecretKey,
+}
+
+/// The second part of the database password.
+pub enum SecondFactor<'a> {
+    /// something you know
+    Codeword(&'a str),
+    /// the answer of a hardware key (YubiKey HMAC-SHA1 challenge-response)
+    /// to [`DbLocator::hardware_challenge`]
+    Hardware(&'a [u8]),
+}
+
+impl DbLocator {
+    /// Password + codeword.
+    pub fn derive(password: &[u8], codeword: &str) -> Result<Self> {
+        Self::derive_with(password, SecondFactor::Codeword(codeword))
+    }
+
+    /// The challenge for a hardware key: 64 bytes from the password, so a
+    /// stolen key alone gives nothing (every password guess needs a touch).
+    pub fn hardware_challenge(password: &[u8]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        blake3::Hasher::new_derive_key("MistARCs remote db hardware challenge v1").update(password).finalize_xof().fill(&mut out);
+        out
+    }
+
+    /// Argon2id with fixed parameters (there is no file to store them in).
+    pub fn derive_with(password: &[u8], factor: SecondFactor) -> Result<Self> {
+        ensure!(!password.is_empty(), "the password must not be empty");
+        let salt = match factor {
+            SecondFactor::Codeword(codeword) => {
+                let codeword = codeword.trim();
+                ensure!(!codeword.is_empty(), "the codeword must not be empty");
+                blake3::derive_key("MistARCs remote db salt v1", codeword.as_bytes())
+            }
+            SecondFactor::Hardware(response) => {
+                ensure!(response.len() >= 16, "the hardware key's answer is too short");
+                blake3::derive_key("MistARCs remote db salt hardware v1", response)
+            }
+        };
+        let kdf = KdfParams { algorithm: "argon2id".into(), m_kib: 64 * 1024, t: 3, p: 1, salt: hex(&salt[..16]) };
+        Ok(Self { root: kdf.derive(password)? })
+    }
+
+    fn sub(&self, purpose: &str, slot: u16, extra: u16) -> [u8; 32] {
+        let mut input = Zeroizing::new(Vec::with_capacity(KEY_LEN + 4));
+        input.extend_from_slice(self.root.as_ref());
+        input.extend_from_slice(&slot.to_le_bytes());
+        input.extend_from_slice(&extra.to_le_bytes());
+        blake3::derive_key(&format!("MistARCs remote db v1 {purpose}"), &input)
+    }
+
+    /// Object name of fragment `shard` in `slot`: a valid random-looking UUIDv4.
+    pub fn name(&self, slot: u16, shard: u16) -> String {
+        let d = self.sub("name", slot, shard);
+        uuid::Builder::from_random_bytes(d[..16].try_into().expect("16 bytes")).into_uuid().to_string()
+    }
+
+    fn file_id(&self, slot: u16) -> Uuid {
+        let d = self.sub("file id", slot, 0);
+        uuid::Builder::from_random_bytes(d[..16].try_into().expect("16 bytes")).into_uuid()
+    }
+
+    fn data_key(&self, slot: u16) -> SecretKey {
+        Zeroizing::new(self.sub("data key", slot, 0))
+    }
+
+    fn header_key(&self, slot: u16) -> SecretKey {
+        Zeroizing::new(self.sub("header key", slot, 0))
+    }
+}
+
+/// Contents of the database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDb {
+    pub version: u32,
+    /// increases with every write; the highest version found wins
+    pub generation: u64,
+    pub written_unix: u64,
+    /// master key of the vault, hex
+    pub master_key: String,
+    /// format version 1 only (a flat list path -> manifest); converted into
+    /// `tree` when read. Left out when written, so older programs refuse a
+    /// version 2 database instead of seeing it empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, FileManifest>,
+    /// the virtual file system (format version 2)
+    #[serde(default)]
+    pub tree: Tree,
+    /// what the conversion from version 1 had to change
+    #[serde(skip)]
+    pub notes: Vec<String>,
+}
+
+impl RemoteDb {
+    pub fn new(master_key: &[u8; KEY_LEN], tree: Tree, generation: u64) -> Self {
+        Self {
+            version: 2,
+            generation,
+            written_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            master_key: hex(master_key),
+            files: BTreeMap::new(),
+            tree,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Brings a database just read to the current format.
+    fn upgraded(mut self) -> Result<Self> {
+        ensure!(self.version <= 2, "the database was written by a newer MistARCs (format {}); update the program", self.version);
+        if self.version < 2 {
+            let (tree, notes) = Tree::from_files(std::mem::take(&mut self.files));
+            self.tree = tree;
+            self.notes = notes;
+            self.version = 2;
+        } else {
+            self.tree = std::mem::take(&mut self.tree).reindexed();
+        }
+        Ok(self)
+    }
+}
+
+/// Where a version of the database was found.
+#[derive(Debug, Clone)]
+pub struct DbVersion {
+    pub slot: u16,
+    pub generation: Option<u64>,
+    /// (node name, object name)
+    pub objects: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+pub struct Located {
+    pub db: RemoteDb,
+    pub current: DbVersion,
+    /// older or unreadable versions (to clean up)
+    pub stale: Vec<DbVersion>,
+    /// nodes that could not be listed
+    pub unreachable: Vec<String>,
+}
+
+/// Searches the released nodes for the database.
+pub async fn locate(locator: &DbLocator, nodes: &[Arc<Node>]) -> Result<Option<Located>> {
+    // 1. list all released nodes
+    let listings = join_all(nodes.iter().map(|n| async move { (n.clone(), n.backend.list().await) })).await;
+    let mut unreachable = Vec::new();
+    let mut listed: Vec<(Arc<Node>, HashSet<String>)> = Vec::new();
+    for (node, r) in listings {
+        match r {
+            Ok(names) => listed.push((node, names.into_iter().collect())),
+            Err(_) => unreachable.push(node.name.clone()),
+        }
+    }
+
+    // 2. compute all possible names and look them up (local work only)
+    let max_shards = nodes.len().min(255) as u16;
+    let mut found: BTreeMap<u16, Vec<(Arc<Node>, u16, String)>> = BTreeMap::new();
+    for slot in 0..SLOTS {
+        for shard in 0..max_shards {
+            let name = locator.name(slot, shard);
+            for (node, set) in &listed {
+                if set.contains(&name) {
+                    found.entry(slot).or_default().push((node.clone(), shard, name.clone()));
+                }
+            }
+        }
+    }
+
+    // 3. read every version found, keep the newest
+    let mut versions: Vec<(DbVersion, Option<RemoteDb>)> = Vec::new();
+    for (slot, objects) in found {
+        let db = read_version(locator, slot, &objects).await.ok();
+        let version = DbVersion {
+            slot,
+            generation: db.as_ref().map(|d| d.generation),
+            objects: objects.iter().map(|(n, _, name)| (n.name.clone(), name.clone())).collect(),
+        };
+        versions.push((version, db));
+    }
+    versions.sort_by_key(|(v, _)| std::cmp::Reverse(v.generation));
+    let mut iter = versions.into_iter();
+    let Some((current, Some(db))) = iter.next() else {
+        return Ok(None);
+    };
+    Ok(Some(Located { db, current, stale: iter.map(|(v, _)| v).collect(), unreachable }))
+}
+
+async fn read_version(locator: &DbLocator, slot: u16, objects: &[(Arc<Node>, u16, String)]) -> Result<RemoteDb> {
+    let header_key = locator.header_key(slot);
+    let file_id = locator.file_id(slot);
+    let fetched = join_all(objects.iter().map(|(node, _, name)| async move { node.get(name, None).await })).await;
+
+    let mut slots: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut meta: Option<(usize, usize, usize)> = None; // (k, n, blob length)
+    for data in fetched.into_iter().flatten() {
+        let Ok((h, payload)) = parse_fragment(&header_key, &data) else { continue };
+        if h.file_id != file_id {
+            continue;
+        }
+        let (k, n) = (h.k as usize, h.n as usize);
+        if slots.is_empty() {
+            slots = vec![None; n];
+            meta = Some((k, n, h.segment_len as usize));
+        }
+        if (h.shard_index as usize) < slots.len() {
+            slots[h.shard_index as usize] = Some(payload.to_vec());
+        }
+    }
+    let (k, n, len) = meta.context("no readable database fragment")?;
+    let blob = decode_segment(&slots, k, n, len)?;
+    let plain = Zeroizing::new(open_blob(&locator.data_key(slot), DB_AAD, &blob)?);
+    // upgraded() refuses newer formats and brings older ones to the current one
+    serde_json::from_slice::<RemoteDb>(&plain).context("corrupt database")?.upgraded()
+}
+
+/// Writes the database to a new random slot on `targets` (k of n), verifies
+/// it and returns the written version. `avoid` are the slots of versions
+/// that exist (they are deleted afterwards, so the new one must not share
+/// their names).
+pub async fn write(locator: &DbLocator, db: &RemoteDb, targets: &[Arc<Node>], k: usize, avoid: &[u16]) -> Result<DbVersion> {
+    let n = targets.len();
+    validate_params(k, n)?;
+    ensure!(avoid.len() < SLOTS as usize, "no free database slot");
+    let slot = loop {
+        let s = u16::from_le_bytes(random_bytes::<2>()) % SLOTS;
+        if !avoid.contains(&s) {
+            break s;
+        }
+    };
+    let plain = Zeroizing::new(serde_json::to_vec(db)?);
+    let blob = seal_blob(&locator.data_key(slot), DB_AAD, &plain)?;
+    let shards = encode_segment(&blob, k, n)?;
+    let header_key = locator.header_key(slot);
+    let file_id = locator.file_id(slot);
+
+    let uploads = shards.iter().enumerate().map(|(i, payload)| {
+        let node = targets[i].clone();
+        let name = locator.name(slot, i as u16);
+        let header = FragmentHeader {
+            flags: 0,
+            file_id,
+            segment_index: 0,
+            segment_count: 1,
+            shard_index: i as u16,
+            k: k as u16,
+            n: n as u16,
+            segment_len: blob.len() as u32,
+            shard_len: payload.len() as u32,
+            file_size: blob.len() as u64,
+            payload_hash: *blake3::hash(payload).as_bytes(),
+            // filler so the header looks like a data fragment header
+            wrapped_dek: random_bytes::<WRAPPED_KEY_LEN>(),
+        };
+        let frag = build_fragment(&header_key, &header, payload);
+        async move {
+            let frag = frag?;
+            let locator = node.put(&name, Bytes::from(frag)).await.with_context(|| format!("node '{}'", node.name))?;
+            // the database is found by its names, never by a hint
+            ensure!(locator.locator == name, "node '{}' cannot store objects by name (not usable for the database)", node.name);
+            ensure!(node.exists(&name, None).await? , "node '{}': database fragment not visible after upload", node.name);
+            Ok::<_, anyhow::Error>((node.name.clone(), name))
+        }
+    });
+    let results = join_all(uploads).await;
+    let mut written = Vec::new();
+    let mut errors = Vec::new();
+    for r in results {
+        match r {
+            Ok(o) => written.push(o),
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+    }
+    if !errors.is_empty() {
+        // incomplete write: remove what was written, keep the old version
+        let by_name: HashMap<&str, &Arc<Node>> = targets.iter().map(|n| (n.name.as_str(), n)).collect();
+        for (node, name) in &written {
+            if let Some(n) = by_name.get(node.as_str()) {
+                let _ = n.delete(name, None).await;
+            }
+        }
+        bail!("database write failed, previous version kept: {}", errors.join("; "));
+    }
+    Ok(DbVersion { slot, generation: Some(db.generation), objects: written })
+}
+
+/// Deletes the objects of old versions (best effort). Returns failures.
+pub async fn delete_version(version: &DbVersion, nodes: &[Arc<Node>]) -> usize {
+    let by_name: HashMap<&str, &Arc<Node>> = nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    let mut failed = 0;
+    for (node, name) in &version.objects {
+        match by_name.get(node.as_str()) {
+            Some(n) if n.delete(name, None).await.is_ok() => {}
+            _ => failed += 1,
+        }
+    }
+    failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_factors() {
+        let a = DbLocator::derive(b"pw", "alpha").unwrap();
+        let b = DbLocator::derive_with(b"pw", SecondFactor::Codeword(" alpha ")).unwrap();
+        assert_eq!(a.name(1, 0), b.name(1, 0), "codeword derivation unchanged");
+        let h = DbLocator::derive_with(b"pw", SecondFactor::Hardware(&[7; 20])).unwrap();
+        assert_ne!(a.name(1, 0), h.name(1, 0));
+        assert!(DbLocator::derive_with(b"pw", SecondFactor::Hardware(&[7; 4])).is_err());
+        assert_ne!(DbLocator::hardware_challenge(b"pw"), DbLocator::hardware_challenge(b"pw2"));
+    }
+
+    #[test]
+    fn names_are_v4_uuids_and_depend_on_codeword() {
+        let a = DbLocator::derive(b"pw", "alpha").unwrap();
+        let b = DbLocator::derive(b"pw", "beta").unwrap();
+        let name = a.name(5, 0);
+        let u = Uuid::parse_str(&name).unwrap();
+        assert_eq!(u.get_version_num(), 4);
+        assert_ne!(name, a.name(5, 1));
+        assert_ne!(name, a.name(6, 0));
+        assert_ne!(name, b.name(5, 0));
+        assert_eq!(name, DbLocator::derive(b"pw", " alpha ").unwrap().name(5, 0), "codeword is trimmed");
+    }
+    /// Keeps objects by name in memory and can list them.
+    #[derive(Default)]
+    struct Listed(std::sync::Mutex<HashMap<String, Bytes>>);
+
+    #[async_trait::async_trait]
+    impl crate::backend::Backend for Listed {
+        fn kind(&self) -> &'static str {
+            "listed"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { can_list: true, ..Default::default() }
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+            self.0.lock().unwrap().insert(key.to_string(), data);
+            Ok(key.to_string())
+        }
+        async fn get(&self, locator: &str) -> Result<Bytes> {
+            self.0.lock().unwrap().get(locator).cloned().context("missing")
+        }
+        async fn exists(&self, locator: &str) -> Result<bool> {
+            Ok(self.0.lock().unwrap().contains_key(locator))
+        }
+        async fn delete(&self, locator: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(locator);
+            Ok(())
+        }
+        async fn list(&self) -> Result<Vec<String>> {
+            Ok(self.0.lock().unwrap().keys().cloned().collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_written_database_is_found_again() {
+        let nodes: Vec<Arc<Node>> = (0..4).map(|i| Arc::new(Node::new(format!("n{i}"), Arc::new(Listed::default())))).collect();
+        let locator = DbLocator::derive(b"pw", "alpha").unwrap();
+        let mut tree = Tree::default();
+        tree.mkdir("/docs", true).unwrap();
+        let db = RemoteDb::new(&[7; KEY_LEN], tree, 3);
+        write(&locator, &db, &nodes, 2, &[]).await.unwrap();
+        let found = locate(&locator, &nodes).await.unwrap().expect("the database is found");
+        assert_eq!(found.db.generation, 3);
+        assert!(found.db.tree.is_dir("/docs"));
+        // another codeword finds nothing
+        assert!(locate(&DbLocator::derive(b"pw", "beta").unwrap(), &nodes).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn version_1_database_is_converted() {
+        let m = r#"{"file_id":"6f9619ff-8b86-d011-b42d-00c04fc964ff","path":"/docs/a.pdf","size":3,"hash":"h","k":1,"n":2,"segment_size":4,"dek":"d","created_unix":7,"segments":[]}"#;
+        let v1 = format!(r#"{{"version":1,"generation":4,"written_unix":9,"master_key":"00","files":{{"/docs/a.pdf":{m}}}}}"#);
+        let db = serde_json::from_str::<RemoteDb>(&v1).unwrap().upgraded().unwrap();
+        assert_eq!(db.version, 2);
+        assert!(db.tree.is_dir("/docs") && db.tree.is_file("/docs/a.pdf"));
+        assert_eq!(db.tree.manifest("/docs/a.pdf").unwrap().size, 3);
+        // written as version 2: no `files`, so older programs refuse it
+        let back = serde_json::to_string(&db).unwrap();
+        let top: serde_json::Value = serde_json::from_str(&back).unwrap();
+        assert!(top.get("files").is_none() && top.get("tree").is_some());
+        let again = serde_json::from_str::<RemoteDb>(&back).unwrap().upgraded().unwrap();
+        assert!(again.tree.is_file("/docs/a.pdf"));
+        // a newer format is refused
+        let v9 = v1.replace(r#""version":1"#, r#""version":9"#);
+        assert!(serde_json::from_str::<RemoteDb>(&v9).unwrap().upgraded().is_err());
+    }
+}

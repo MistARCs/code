@@ -1,0 +1,9 @@
+[package]
+name = "mistarcs-transform"
+description = "Experimental transformer for encrypted fragments: a video with sound (Motion-JPEG frames and PCM sound, both carrying data) in AVI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Pure Rust, no I/O: also builds as WASM for transformer plugins.
+[dependencies]

@@ -1,0 +1,542 @@
+//! The virtual file system: cd, pwd, ls, md, rd, mv, cp, rm, attr, tree, du,
+//! find, settings, and the local side (lcd, lpwd, lls). The rules live in
+//! `mistarcs_core::vfs`; this file parses, asks and prints.
+
+use std::io::IsTerminal;
+
+use mistarcs_core::vfs::{self, AttrChange, DirItem, Tree};
+
+use crate::*;
+
+pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
+    match cmd {
+        Cmd::Pwd => {
+            let cwd = ctx.cwd();
+            ctx.out(json!({ "cwd": cwd }), || cwd.clone());
+            Ok(0)
+        }
+
+        Cmd::Cd { path } => {
+            ensure!(ctx.in_shell, "cd only works in the shell (mistarcs shell); outside it every path starts at /");
+            let back = path.as_deref() == Some("-");
+            let target = match path.as_deref() {
+                None => "/".to_string(),
+                Some("-") => ctx.prev_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone().context("no previous directory")?,
+                Some(p) => ctx.resolve(p),
+            };
+            let catalog = ctx.catalog()?;
+            ensure!(catalog.tree().is_dir(&target), "{target} is not a directory");
+            let old = std::mem::replace(&mut *ctx.cwd.lock().unwrap_or_else(|e| e.into_inner()), target.clone());
+            *ctx.prev_cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+            if back && !ctx.json {
+                println!("{target}");
+            }
+            Ok(0)
+        }
+
+        Cmd::Ls { paths, long, recursive, by_time, by_size } => {
+            let catalog = ctx.catalog()?;
+            ls(ctx, catalog.tree(), paths, Listing { long, recursive, by_time, by_size })
+        }
+
+        Cmd::Md { paths, parents } => {
+            let mut catalog = ctx.catalog()?;
+            for p in &paths {
+                catalog.tree_mut().mkdir(&ctx.resolve(p), parents)?;
+            }
+            catalog.save()?;
+            ctx.persist(&catalog).await?;
+            Ok(0)
+        }
+
+        Cmd::Rd { paths } => {
+            let mut catalog = ctx.catalog()?;
+            for p in expand_all(catalog.tree(), &ctx.cwd(), &paths)? {
+                catalog.tree_mut().rmdir(&p)?;
+            }
+            catalog.save()?;
+            ctx.persist(&catalog).await?;
+            Ok(0)
+        }
+
+        Cmd::Mv { paths } => {
+            let mut catalog = ctx.catalog()?;
+            let (sources, target) = sources_and_target(ctx, catalog.tree(), &paths)?;
+            for src in &sources {
+                let to = catalog.tree().target_for(src, &target);
+                catalog.rename(src, &to)?;
+            }
+            catalog.save()?;
+            ctx.persist(&catalog).await?;
+            ctx.out(json!({ "moved": sources, "to": target }), String::new);
+            Ok(0)
+        }
+
+        Cmd::Cp { paths, recursive } => {
+            let mut catalog = ctx.catalog()?;
+            let (sources, target) = sources_and_target(ctx, catalog.tree(), &paths)?;
+            let mut files = 0;
+            for src in &sources {
+                let to = catalog.tree().target_for(src, &target);
+                files += catalog.tree_mut().copy(src, &to, recursive)?;
+            }
+            catalog.save()?;
+            ctx.persist(&catalog).await?;
+            ctx.out(json!({ "copied": sources, "to": target, "files": files }), String::new);
+            Ok(0)
+        }
+
+        Cmd::Rm { paths, recursive, force } => rm(ctx, paths, recursive, force).await,
+
+        Cmd::Attr { args } => attr(ctx, args).await,
+
+        Cmd::Tree { path } => {
+            let catalog = ctx.catalog()?;
+            let tree = catalog.tree();
+            let root = ctx.resolve(path.as_deref().unwrap_or("."));
+            ensure!(tree.is_dir(&root), "{root} is not a directory");
+            let (mut lines, mut dirs, mut files) = (vec![root.clone()], 0, 0);
+            draw_tree(tree, &root, "", &mut lines, &mut dirs, &mut files)?;
+            ctx.out(json!({ "path": root, "directories": dirs, "files": files }), || {
+                lines.push(format!("\n{}, {}", count(dirs, "directory", "directories"), count(files, "file", "files")));
+                lines.join("\n")
+            });
+            Ok(0)
+        }
+
+        Cmd::Du { paths } => {
+            let catalog = ctx.catalog()?;
+            let paths = if paths.is_empty() { vec![".".to_string()] } else { paths };
+            let mut rows = Vec::new();
+            for p in expand_all(catalog.tree(), &ctx.cwd(), &paths)? {
+                rows.push((p.clone(), catalog.tree().usage(&p)?));
+            }
+            ctx.out(json!(rows.iter().map(|(p, u)| json!({ "path": p, "usage": u })).collect::<Vec<_>>()), || {
+                rows.iter()
+                    .map(|(p, u)| {
+                        let shared = if u.stored_bytes < u.bytes { format!("; stored once: {}", human(u.stored_bytes)) } else { String::new() };
+                        format!("{:>10}  {p}  ({}, {}{shared})", human(u.bytes), count(u.files, "file", "files"), count(u.dirs, "directory", "directories"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            Ok(0)
+        }
+
+        Cmd::Find { pattern, path } => {
+            let catalog = ctx.catalog()?;
+            let dir = ctx.resolve(path.as_deref().unwrap_or("."));
+            let found = catalog.tree().find(&dir, &pattern)?;
+            ctx.out(json!(found), || found.join("\n"));
+            Ok(if found.is_empty() { 1 } else { 0 })
+        }
+
+        Cmd::Settings { key, value } => settings(ctx, key, value).await,
+
+        Cmd::Lcd { path } => {
+            std::env::set_current_dir(&path).with_context(|| format!("cannot change to {}", path.display()))?;
+            let now = std::env::current_dir()?;
+            ctx.out(json!({ "local": now }), || now.display().to_string());
+            Ok(0)
+        }
+
+        Cmd::Lpwd => {
+            let now = std::env::current_dir()?;
+            ctx.out(json!({ "local": now }), || now.display().to_string());
+            Ok(0)
+        }
+
+        Cmd::Lls { path } => {
+            let dir = path.unwrap_or_else(|| PathBuf::from("."));
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .with_context(|| format!("cannot read {}", dir.display()))?
+                .filter_map(|e| e.ok())
+                .map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{n}/") } else { n }
+                })
+                .collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            ctx.out(json!(names), || columns(&names));
+            Ok(0)
+        }
+
+        _ => unreachable!("not a file system command"),
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// Expands every argument (wildcards, relative paths) against `cwd`.
+fn expand_all(tree: &Tree, cwd: &str, args: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for a in args {
+        for p in tree.expand(cwd, a)? {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `mv`/`cp`: all arguments but the last are sources; several sources need
+/// an existing directory as target.
+fn sources_and_target(ctx: &Ctx, tree: &Tree, paths: &[String]) -> Result<(Vec<String>, String)> {
+    let (target, sources) = paths.split_last().context("source and target are needed")?;
+    let sources = expand_all(tree, &ctx.cwd(), sources)?;
+    let target = ctx.resolve(target);
+    ensure!(sources.len() == 1 || tree.is_dir(&target), "{target} is not a directory (needed for several sources)");
+    Ok((sources, target))
+}
+
+/// Asks a yes/no question on the terminal; without one, -f is needed.
+fn confirm(ctx: &Ctx, question: &str) -> Result<bool> {
+    use std::io::Write;
+    if ctx.json || !std::io::stdin().is_terminal() {
+        bail!("{question} Confirmation needed: add -f");
+    }
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "j" | "ja"))
+}
+
+/// Names in columns like `ls` on a terminal; one per line otherwise.
+fn columns(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    if !std::io::stdout().is_terminal() {
+        return names.join("\n");
+    }
+    let width: usize = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(100);
+    let col = names.iter().map(|n| n.chars().count()).max().unwrap_or(0) + 2;
+    let cols = (width / col).max(1);
+    let rows = names.len().div_ceil(cols);
+    let mut out = Vec::new();
+    for r in 0..rows {
+        let mut line = String::new();
+        for c in 0..cols {
+            if let Some(n) = names.get(c * rows + r) {
+                line.push_str(&format!("{n:<col$}"));
+            }
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out.join("\n")
+}
+
+// ---------------------------------------------------------------- ls
+
+struct Listing {
+    long: bool,
+    recursive: bool,
+    by_time: bool,
+    by_size: bool,
+}
+
+fn display_name(i: &DirItem) -> String {
+    if i.is_dir { format!("{}/", i.name) } else { i.name.clone() }
+}
+
+fn sort_items(items: &mut [DirItem], how: &Listing) {
+    if how.by_size {
+        items.sort_by_key(|a| std::cmp::Reverse(a.size));
+    } else if how.by_time {
+        items.sort_by_key(|a| std::cmp::Reverse(a.modified_unix));
+    }
+}
+
+/// `ls -l` line: type, attribute, copies, size, date, name.
+fn long_line(i: &DirItem, now: u64) -> String {
+    let kind = if i.is_dir { 'd' } else { '-' };
+    let copies = if i.is_dir { "-".to_string() } else { i.copies.to_string() };
+    let size = if i.is_dir { "-".to_string() } else { human(i.size) };
+    let until = match i.attr.immutable {
+        Some(m) if i.attr.is_immutable(now) => m.until_unix.map(|u| format!("  (until {})", local_date(u - 1))).unwrap_or_default(),
+        _ => String::new(),
+    };
+    format!("{kind} {:<2} {copies:>3} {size:>10}  {}  {}{until}", i.attr.label(now), local_time(i.modified_unix), display_name(i))
+}
+
+fn format_items(items: &[DirItem], how: &Listing) -> String {
+    if how.long {
+        let now = vfs::now_unix();
+        items.iter().map(|i| long_line(i, now)).collect::<Vec<_>>().join("\n")
+    } else {
+        columns(&items.iter().map(display_name).collect::<Vec<_>>())
+    }
+}
+
+fn ls(ctx: &Ctx, tree: &Tree, paths: Vec<String>, how: Listing) -> Result<u8> {
+    let args = if paths.is_empty() { vec![".".to_string()] } else { paths };
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    for p in expand_all(tree, &ctx.cwd(), &args)? {
+        match tree.item(&p) {
+            Some(i) if i.is_dir => dirs.push(p),
+            Some(i) => files.push(i),
+            None => bail!("{p} not found"),
+        }
+    }
+    let mut sections: Vec<(Option<String>, Vec<DirItem>)> = Vec::new();
+    if !files.is_empty() {
+        sort_items(&mut files, &how);
+        sections.push((None, files));
+    }
+    let headers = how.recursive || dirs.len() + sections.len() > 1;
+    let mut queue: std::collections::VecDeque<String> = dirs.into();
+    while let Some(d) = queue.pop_front() {
+        let mut items = tree.read_dir(&d)?;
+        if how.recursive {
+            // depth first, like ls -R: the subdirectories come right after
+            for sub in items.iter().filter(|i| i.is_dir).rev() {
+                queue.push_front(sub.path.clone());
+            }
+        }
+        sort_items(&mut items, &how);
+        sections.push((headers.then_some(d), items));
+    }
+    ctx.out(
+        json!(sections.iter().map(|(d, items)| json!({ "directory": d, "items": items })).collect::<Vec<_>>()),
+        || {
+            sections
+                .iter()
+                .map(|(d, items)| {
+                    let body = format_items(items, &how);
+                    match d {
+                        Some(d) => format!("{d}:\n{body}"),
+                        None => body,
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        },
+    );
+    Ok(0)
+}
+
+fn draw_tree(tree: &Tree, dir: &str, indent: &str, lines: &mut Vec<String>, dirs: &mut usize, files: &mut usize) -> Result<()> {
+    let items = tree.read_dir(dir)?;
+    for (n, i) in items.iter().enumerate() {
+        let last = n + 1 == items.len();
+        lines.push(format!("{indent}{}{}", if last { "└── " } else { "├── " }, display_name(i)));
+        if i.is_dir {
+            *dirs += 1;
+            draw_tree(tree, &i.path, &format!("{indent}{}", if last { "    " } else { "│   " }), lines, dirs, files)?;
+        } else {
+            *files += 1;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- rm
+
+async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Result<u8> {
+    let mut engine = ctx.engine()?;
+    let targets = expand_all(engine.catalog.tree(), &ctx.cwd(), &paths)?;
+    // look first, ask once, then change
+    let (mut files, mut dirs, mut bytes, mut read_only, mut immutable) = (0, 0, 0, Vec::new(), Vec::new());
+    for t in &targets {
+        let tree = engine.catalog.tree();
+        if tree.is_dir(t) && !recursive {
+            bail!("{t} is a directory (use -r, or rd for an empty one)");
+        }
+        let p = tree.preview(t)?;
+        files += p.files;
+        dirs += p.dirs;
+        bytes += p.bytes;
+        read_only.extend(p.read_only);
+        immutable.extend(p.immutable);
+    }
+    if !force {
+        let has_dir = targets.iter().any(|t| engine.catalog.tree().is_dir(t));
+        let ro = if read_only.is_empty() { String::new() } else { format!(", {} of them read-only", read_only.len()) };
+        let question = if has_dir {
+            Some(format!("Delete {} ({}){ro} and {}?", count(files, "file", "files"), human(bytes), count(dirs, "directory", "directories")))
+        } else if !read_only.is_empty() {
+            Some(format!("Delete read-only {}?", if read_only.len() == 1 { read_only[0].clone() } else { format!("files ({})", read_only.len()) }))
+        } else {
+            None
+        };
+        if let Some(q) = question
+            && !confirm(ctx, &q)?
+        {
+            ctx.out(json!({ "deleted": 0 }), || "nothing deleted".into());
+            return Ok(1);
+        }
+    }
+    let mut removal = vfs::Removal::default();
+    for t in &targets {
+        let tree = engine.catalog.tree();
+        // an immutable file named directly stays, like one inside a directory
+        if tree.entry(t).is_some_and(|e| e.attr.is_immutable(vfs::now_unix())) {
+            removal.kept.push(t.clone());
+            continue;
+        }
+        let r = engine.catalog.tree_mut().remove(t, recursive)?;
+        removal.files += r.files;
+        removal.dirs += r.dirs;
+        removal.orphaned.extend(r.orphaned);
+        removal.kept.extend(r.kept);
+    }
+    // record the removal first (remote mode: may fail on a conflict), then
+    // delete the fragments, so no catalog points to deleted data
+    engine.catalog.save()?;
+    ctx.persist(&engine.catalog).await?;
+    // all contents in one go: one table, every storage at once
+    let report = engine.delete_contents(&removal.orphaned).await;
+    ctx.note_node_states(&mut engine).await;
+    let failed = report.failed;
+    ctx.out(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "failed_fragments": failed, "delete": report }), || {
+        let mut s = format!("deleted {}, {}", count(removal.files, "file", "files"), count(removal.dirs, "directory", "directories"));
+        if !removal.kept.is_empty() {
+            s.push_str(&format!("\nkept (immutable, attribute i): {}", removal.kept.join(", ")));
+        }
+        if !report.nodes.is_empty() {
+            s.push('\n');
+            s.push_str(&describe_delete(&report));
+        }
+        if failed > 0 {
+            s.push_str(&format!("\n{failed} fragments could not be deleted (node unreachable)"));
+        }
+        s
+    });
+    Ok(if failed == 0 { 0 } else { 2 })
+}
+
+// ---------------------------------------------------------------- attr
+
+/// `--until 2027-06-30`: immutable through the end of that day (local time).
+fn parse_until(s: &str) -> Result<u64> {
+    let day = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").with_context(|| format!("invalid date '{s}' (YYYY-MM-DD)"))?;
+    let end = day
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+        .with_context(|| format!("invalid date '{s}'"))?
+        .timestamp();
+    ensure!(end > vfs::now_unix() as i64, "{s} lies in the past");
+    Ok(end as u64)
+}
+
+async fn attr(ctx: &Ctx, args: Vec<String>) -> Result<u8> {
+    let (mut changes, mut recursive, mut until, mut paths) = (Vec::new(), false, None, Vec::new());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "+r" => changes.push(AttrChange::ReadOnly(true)),
+            "-r" => changes.push(AttrChange::ReadOnly(false)),
+            "+i" => changes.push(AttrChange::Immutable(None)),
+            "-i" => changes.push(AttrChange::NotImmutable),
+            "-R" | "--recursive" => recursive = true,
+            "--until" => until = Some(parse_until(&it.next().context("--until needs a date (YYYY-MM-DD)")?)?),
+            s if s.starts_with("--until=") => until = Some(parse_until(&s["--until=".len()..])?),
+            s if s.starts_with(['-', '+']) => bail!("unknown change '{s}' (use +r, -r, +i, -i, --until DATE, -R)"),
+            _ => paths.push(a),
+        }
+    }
+    ensure!(!paths.is_empty(), "which files? (attr +i file)");
+    if let Some(u) = until {
+        let n = changes.iter().filter(|c| matches!(c, AttrChange::Immutable(_))).count();
+        ensure!(n > 0, "--until goes with +i");
+        for c in changes.iter_mut() {
+            if matches!(c, AttrChange::Immutable(_)) {
+                *c = AttrChange::Immutable(Some(u));
+            }
+        }
+    }
+    let mut catalog = ctx.catalog()?;
+    let targets = expand_all(catalog.tree(), &ctx.cwd(), &paths)?;
+
+    if changes.is_empty() {
+        let tree = catalog.tree();
+        let now = vfs::now_unix();
+        let mut rows = Vec::new();
+        for t in &targets {
+            let i = tree.item(t).with_context(|| format!("{t} not found"))?;
+            rows.push(i);
+        }
+        ctx.out(json!(rows), || {
+            rows.iter()
+                .map(|i| {
+                    let until = i.attr.immutable.filter(|_| i.attr.is_immutable(now)).and_then(|m| m.until_unix).map(|u| format!("  (until {})", local_date(u - 1))).unwrap_or_default();
+                    format!("{:<2}  {}{}{until}", i.attr.label(now), i.path, if i.is_dir { "/" } else { "" })
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        return Ok(0);
+    }
+
+    // removing i: the master password once more (setting immutable.password)
+    if changes.contains(&AttrChange::NotImmutable) && catalog.tree().settings.immutable_needs_password {
+        ask_password_again(ctx, "Master password (to remove attribute i): ")?;
+    }
+    let mut changed = 0;
+    for t in &targets {
+        for c in &changes {
+            changed += catalog.tree_mut().set_attr(t, *c, recursive)?;
+        }
+    }
+    catalog.save()?;
+    ctx.persist(&catalog).await?;
+    ctx.out(json!({ "changed": changed }), || format!("attribute changed on {}", count(changed, "entry", "entries")));
+    Ok(0)
+}
+
+/// Asks for the master password again and compares it with the one of this session.
+fn ask_password_again(ctx: &Ctx, prompt: &str) -> Result<()> {
+    let known = ctx.password()?.clone();
+    let typed = read_password(prompt)?;
+    ensure!(typed.as_str() == known.as_str(), "wrong password");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- settings
+
+const SETTINGS: [(&str, &str); 1] = [("immutable.password", "removing attribute i asks for the master password again")];
+
+async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Result<u8> {
+    let mut catalog = ctx.catalog()?;
+    let show = |v: bool| if v { "on" } else { "off" };
+    let Some(key) = key else {
+        let s = &catalog.tree().settings;
+        let rows = [("immutable.password", show(s.immutable_needs_password))];
+        ctx.out(json!(rows.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect::<Vec<_>>()), || {
+            rows.iter()
+                .zip(SETTINGS)
+                .map(|((k, v), (_, about))| format!("{k:<20} {v:<4}  {about}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        return Ok(0);
+    };
+    let known = SETTINGS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ");
+    match key.as_str() {
+        "immutable.password" => {
+            let Some(value) = value else {
+                let v = show(catalog.tree().settings.immutable_needs_password);
+                ctx.out(json!({ "key": key, "value": v }), || v.to_string());
+                return Ok(0);
+            };
+            let on = match value.to_lowercase().as_str() {
+                "on" | "yes" | "true" | "an" | "ja" => true,
+                "off" | "no" | "false" | "aus" | "nein" => false,
+                _ => bail!("use on or off"),
+            };
+            if !on && catalog.tree().settings.immutable_needs_password {
+                // switching a protection off is itself protected
+                ask_password_again(ctx, "Master password (to switch this protection off): ")?;
+            }
+            catalog.tree_mut().settings.immutable_needs_password = on;
+        }
+        _ => bail!("unknown setting '{key}' (known: {known})"),
+    }
+    catalog.save()?;
+    ctx.persist(&catalog).await?;
+    Ok(0)
+}

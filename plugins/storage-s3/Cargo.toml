@@ -1,0 +1,15 @@
+[package]
+name = "mistarcs-plugin-s3"
+description = "MistARCs storage plugin: S3 (AWS Signature V4) over the host's HTTP (through the transport layer, so also through Tor)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "storage_s3"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }
+sha2 = "0.10"
+hmac = "0.12"

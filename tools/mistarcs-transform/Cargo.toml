@@ -1,0 +1,14 @@
+[package]
+name = "mistarcs-transform-tool"
+description = "Test tool for the experimental video transformer: file -> video with sound -> file, with MD5 before and after"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mistarcs-transform"
+path = "src/main.rs"
+
+[dependencies]
+mistarcs-transform = { path = "../../crates/transform" }
+md-5 = "0.11"

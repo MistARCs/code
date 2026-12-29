@@ -1,0 +1,30 @@
+[package]
+name = "mistarcs-plugin-host"
+description = "MistARCs plugin host: loads plugin files, offers them the host API and presents them to the core as ordinary connectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mistarcs-core = { path = "../core" }
+mistarcs-transport = { path = "../transport" }
+mistarcs-backends = { path = "../backends" }
+mistarcs-plugin-sdk = { path = "../plugin-sdk" }
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+getrandom = "0.4"
+# HTTP for plugins (host API 1.1), with the transport's proxy and TLS configuration
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+# the native loader; static musl builds (Tails) cannot load libraries and leave it out
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+libloading = "0.8"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# smart cards for security provider plugins (winscard / PCSC framework, part of the OS)
+pcsc = "2"

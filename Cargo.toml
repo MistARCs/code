@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+# patched copies of third-party crates (see vendor/README.md), not members
+exclude = ["vendor"]
+members = ["crates/core", "crates/transport", "crates/plugin-sdk", "crates/backends", "crates/plugin-host", "plugins/storage-local", "plugins/storage-ftp", "plugins/storage-webdav", "plugins/storage-s3", "plugins/storage-imap", "plugins/storage-telegram", "plugins/storage-sftp", "plugins/storage-dropbox", "plugins/storage-onedrive", "plugins/storage-gdrive", "plugins/storage-smb", "plugins/factor-yubikey", "plugins/factor-tpm", "crates/transform", "tools/mistarcs-transform", "WIndows/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1.8"
+bytes = "1"
+futures = "0.3"
+reed-solomon-simd = "3.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Optimise dependencies in debug builds: Argon2 (64 MiB key derivation),
+# Reed-Solomon and ChaCha20 are very slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Release builds (incl. the static musl binary) ship without debug symbols.
+[profile.release]
+strip = true
+
+# Minimal patches so the SSH libraries run in WASI plugins (wasm32-wasip1);
+# see vendor/README.md. Native builds are unchanged.
+[patch.crates-io]
+russh-util = { path = "vendor/russh-util" }
+russh-sftp = { path = "vendor/russh-sftp" }

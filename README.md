@@ -1,0 +1,764 @@
+# MistARCs Client
+
+Distribute files across many storage nodes. If some of them fail, you still get your data back.
+
+MistARCs splits every file into segments, erasure codes each segment with
+Reed-Solomon into `n` fragments and stores each fragment on a different node.
+Any `k` of the `n` fragments restore the segment. On the nodes, fragments only
+carry GUIDs as names.
+
+> **Status: public alpha, for testing only.** It works and has been tested
+> against real storages, but the code has not been reviewed or audited, formats
+> may still change and there are no signed releases. Use throwaway data and keep
+> your originals elsewhere. The limits are listed in **[ALPHA.md](ALPHA.md)**.
+
+## Layout
+
+| Path              | Content                                                      |
+|-------------------|--------------------------------------------------------------|
+| `crates/core`     | engine: segmenting, erasure coding, fragment format, catalog, health, repair, move |
+| `crates/backends` | storage connectors                                           |
+| `WIndows/cli`     | `mistarcs` command line client                               |
+| `Linux/`, `Android/` | platform clients (planned)                                |
+
+## Supported node kinds
+
+Every connector is a **plugin** (`plugins/storage-<kind>`, shipped as
+`plugins/storage_<kind>.wasm` next to the program, or as a native library);
+the program itself contains none. Install only the ones you use.
+
+| kind       | class        | implementation (plugin)                     | notes |
+|------------|--------------|---------------------------------------------|-------|
+| `local`    | professional | files in a directory                        | tests, USB drives, NAS shares |
+| `s3`       | professional | S3 REST API, Signature V4                   | any S3 compatible storage |
+| `ftp`      | professional | FTP and explicit FTPS                       | `ftp://` or `ftps://` endpoint |
+| `sftp`     | professional | SSH/SFTP (russh, pure Rust)                 | needs `host_key`; no system `ssh` needed |
+| `webdav`   | professional | WebDAV                                      | Nextcloud, ownCloud, ... |
+| `smb`      | professional | SMB 3.1.1 (own client, no mount)            | Samba, Windows, NAS; signed, encrypted (AES-GCM) where the share demands it |
+| `onedrive` | consumer     | Microsoft Graph                             | OAuth refresh token required |
+| `gdrive`   | consumer     | Google Drive API v3                         | OAuth refresh token required |
+| `dropbox`  | consumer     | Dropbox API v2                              | OAuth refresh token required |
+| `imap`     | experimental | fragment = mail with base64 attachment      | `tls = implicit` (993), `starttls` or `none` (143); default 1 connection, max 16 MiB per fragment |
+| `telegram` | experimental | fragment = bot document in a chat           | no listing, default max 20 MB per fragment |
+
+Options, data layout and node fingerprints are the same as in the versions
+before the plugins, so existing nodes keep working without moving data.
+
+## Modes and policy
+
+`[defaults] mode` selects one of four operating modes (legacy `edition = "team"`
+still maps to team):
+
+| mode | meaning |
+|------|---------|
+| `privacy` | remote-only — no local vault or catalog; everything lives in the wandering database. Meant for Linux / Tails. |
+| `single` | local vault + catalog (default). |
+| `team` | professional storage only (S3, FTP, WebDAV, local/NAS). |
+| `enterprise` | like team, plus stricter governance (audit, emergency keys — planned). |
+
+**Privacy mode on Windows is for testing only.** Windows cannot meet the
+guarantees by design (plaintext cache, OS traces, no real memory locking); the
+client prints a clear warning and does not treat it as production-safe.
+
+Team/enterprise allow only professional storage. The development override
+`[dev] allow_any_storage_class = true` (or `MISTARCS_DEV_ALLOW_ANY_STORAGE=1`)
+lifts that for tests and prints a warning on every run. `node list` and
+`node remove` always work, so forbidden nodes can be removed.
+
+**Policy (managed deployments):** an administrator can place a read-only
+`policy.toml` at `%ProgramData%\MistARCs\policy.toml` (Windows) or
+`/etc/mistarcs/policy.toml` (Linux). It overrides the user configuration and
+cannot be changed by the user. Deploy it any way you like — GPO, Intune,
+Ansible, Puppet, Landscape or a package.
+
+```toml
+[policy]
+mode = "team"                      # force a mode
+require_professional_storage = true
+forbid_dev_override = true         # disable the dev storage override
+# max_ram = "4GB"
+note = "Managed by Example Corp IT"
+```
+
+A registry-based source on Windows can be added later; a file is enough and
+every deployment tool can place it.
+
+Only `local` is covered by automated tests so far. The other connectors compile
+but still need to be tested against real accounts.
+
+## Build (Windows)
+
+Requirements: Rust (stable) and the Visual Studio Build Tools with the
+"Desktop development with C++" workload.
+
+```powershell
+rustup override set stable-x86_64-pc-windows-msvc
+cargo build --release
+cargo test --workspace
+```
+
+The binary is `target\release\mistarcs.exe`.
+
+## Quick start
+
+```powershell
+mistarcs init                                   # creates %APPDATA%\MistARCs (config + vault, asks for a master password)
+mistarcs account add gdrive                     # assistant: asks what the plugin needs, signs in, tests, keeps the secrets encrypted
+mistarcs account add imap
+mistarcs node add disk1 --kind local --opt path=D:\nodes\disk1
+mistarcs node add disk2 --kind local --opt path=E:\nodes\disk2
+mistarcs node add mail  --kind imap --opt host=imap.example.org --opt user=me@example.org --opt password=env:MISTARCS_IMAP_PASSWORD
+mistarcs node add tg    --kind telegram --opt token=env:MISTARCS_TG_TOKEN --opt chat_id=-1001234567890
+mistarcs node test
+
+mistarcs put report.pdf /work/report.pdf --nodes disk1,disk2,mail,tg -k 2
+mistarcs ls -l
+mistarcs get /work/report.pdf -o report.pdf
+```
+
+Secrets: `account add` keeps them encrypted in the vault (`vault:` references
+in `config.toml`, see below). With `node add`, write `env:VARIABLE` to read a
+value from an environment variable, or `ask` (or `ask:Label`) to be prompted
+for it at runtime so it never sits in `config.toml`.
+
+**Home directory** (configuration, vault, catalog), in this order: `--home
+<dir>`, then `MISTARCS_HOME`, then a folder `home` next to the program
+(portable, e.g. on a USB stick: `mistarcs init --portable` creates it), then the
+system default (`%APPDATA%\MistARCs`, `~/.config/mistarcs`). The shell shows
+which one it uses; without a vault, the error names the home and where it came
+from.
+
+## Commands
+
+| Command | Purpose |
+|---------|---------|
+| `init` | create home directory, sample configuration and vault |
+| `vault passwd / status` | change the master password, check the vault |
+| `account add <plugin> / list / test / reauth / remove` | storage accounts: assistant, sign-in, secrets in the vault |
+| `node list / add / remove / test` | manage nodes, show fragments per node |
+| `node train <name> [--max N] [--size 1MB] [--test N] [--set N \| --set-up N --set-down N] [--reset]` | learn how many parallel connections a node profits from, for uploads and downloads (kept in the database) |
+| `oauth google / onedrive / dropbox` | get a refresh token into `secrets.env` (without the assistant) |
+| `plugins list / activate <file> / deactivate <file>` | official and own plugins; activate your own |
+| `put <file> [path] [--nodes a,b,c] [-k N] [--shards N] [--overwrite] [--manifest-out f]` | upload (into the current directory, or into `path` if that is a directory) |
+| `get <path> [-o file\|-] [--repair]` | download (`-` = stdout); `--repair` heals what it finds |
+| `export <path> -o f [--password]`, `import f [--as path]` | manifest files |
+| `vault slot list / add / remove` | key slots |
+| `db push / status / pull [--merge]`, `--remote` | wandering remote database |
+| `ls [-l] [-R] [-t] [-S] [path…]`, `cd`, `pwd`, `md`/`mkdir [-p]`, `rd`/`rmdir` | virtual file system: directories (see below) |
+| `mv <src…> <dst>`, `cp [-r] <src…> <dst>`, `rm [-r] [-f] <path…>` | move, copy (no upload), delete; wildcards `*` `?` |
+| `attr [+r\|-r\|+i\|-i] [--until DATE] [-R] <path…>` | attributes: read-only, immutable (optionally until a date) |
+| `tree`, `du`, `find <pattern> [dir]`, `info <path>` | look around |
+| `settings [key] [on\|off]` | settings stored in the database |
+| `lcd`, `lpwd`, `lls` | the local side (where `put` reads and `get` writes) |
+| `health [path] [--deep \| --quick]` | check presence (or integrity) of all fragments; `--quick` lists each storage once instead of asking per fragment |
+| `repair [path] [--replace dead=new] [--deep]` | recreate missing or broken fragments (checks like `health --quick`, `--deep` reads all) |
+| `scan [prefix] [--deep] [--max-files N] [--repair]` | scrub files oldest-first, resumable, optionally healing |
+| `orphans [--node NAME] [--delete [-f]]` | find objects on the storages no file refers to any more, delete them with `--delete` (the wandering database is never touched) |
+| `move-fragments --from a --to b [--prefix /x]` | move fragments between nodes |
+
+### Shell
+
+```powershell
+mistarcs shell
+mistarcs> account add s3 --name s3
+mistarcs:/> md -p work/2026
+mistarcs:/> cd work/2026
+mistarcs:/work/2026> put report.pdf
+mistarcs:/work/2026> ls -l
+mistarcs:/work/2026> cd ..
+mistarcs:/work> lock          # forget password, keys, asked secrets and the current directory
+mistarcs:/work> exit
+```
+
+The same commands without `mistarcs` in front. The shell asks for the master
+password at its start (remote mode: also the second factor) and loads the
+catalog and plugins, so the first command answers as fast as the others;
+three wrong passwords, or no vault yet, and it starts locked. The master
+password, the unlocked vault, the database locator (no second factor again)
+and the loaded plugins stay in memory until `lock` (`unlock` asks again) or
+`exit`; nothing is written.
+
+On a terminal the shell edits lines and completes with Tab: commands,
+subcommands, options, paths in the virtual file system (relative to the
+current directory) and local paths (`put`, `lcd`, `lls`, `-o`). The arrow keys
+go through the history, which is kept in memory only (it holds file names);
+lines with a password, secret, token, key or codeword stay out of it. With
+redirected input the shell reads plain lines, for scripts.
+Global options go before `shell` (`mistarcs --remote shell`). Single
+commands work as before, for scripts.
+
+All commands support `--json`. Exit codes: `0` ok, `1` error,
+`2` partial success or degraded (still readable), `3` data lost.
+
+### Virtual file system
+
+Files live in directories, as on Linux. In the shell `cd` changes the
+current directory (`cd docs`, `cd ..`, `cd ../..`, `cd /`, `cd -`) and every
+command takes paths relative to it; outside the shell paths start at `/`.
+`ls` shows only the directory itself (directories end in `/`); `ls -l` adds
+the attribute, the number of entries sharing the content, size and date.
+
+- **`cp`** creates a new entry on the same content: nothing is uploaded.
+  Overwriting one of them later gives only that one new content; the
+  fragments go when no entry uses them any more. `health` and `repair`
+  check every content once.
+- **`mv`** changes only the catalog, for files and whole directories.
+- **`rm -r`** asks before it deletes (with `-f` it does not); `rm` on a
+  read-only file asks too.
+- **Attributes:** `rw` (default); `r` read-only: no overwrite, but rename,
+  move and delete stay possible; `i` immutable: no overwrite, move or delete,
+  not even by `rm -rf /` (the file and the directories on its path stay),
+  optionally until a date (`attr +i --until 2027-06-30 file`). Removing `i`
+  asks for the master password again (`settings immutable.password off` to
+  switch that off, which asks too). New files take the attribute of their
+  directory; `-R` changes everything below a directory. These attributes
+  protect against mistakes, not against someone holding the master password.
+- Directories, attributes and settings are part of the catalog and the
+  wandering database (format 2). An older catalog is converted when it is
+  first opened; older program versions cannot read it afterwards.
+
+### Uploading
+
+An upload first reads the file once (a checksum per segment and of the whole
+file: the work plan). Then every storage gets its own queue and sends its
+fragments without waiting for the others: fast storages are done early while
+slow ones still work; the file is stored when the last one is done. An
+encoded segment stays in RAM until every storage has sent its fragment of it
+(within `max_ram`); a storage that falls further behind reads and encodes its
+segment again, and every read is checked against the plan. On Windows the
+file is locked against writers during the upload, and a file another program
+has open for writing is refused.
+
+### Parallel connections per storage
+
+How many requests a storage handles at once differs a lot (a mailbox may
+allow one session, a cloud drive many). `node train <name>` stores, reads
+and deletes test objects the size of fragments with 1, 2, 4, 8, ... connections
+until the throughput stops growing clearly (by 15 %) in both directions or
+the storage refuses (e.g. HTTP 429). For uploads and for downloads each it
+keeps the smallest number of connections within 10 % of that direction's best
+throughput in the database (it travels with it): `put` uses the upload value,
+`get` the download value, checks, repairs and deletes the larger one. A
+`streams` or `max_concurrency` option you set yourself stays the upper limit.
+`--test N` measures only N connections and shows them next to the stored
+values without changing anything; `--set N` stores a number for both
+directions by hand, `--set-up N` / `--set-down N` for one; `--reset` forgets
+them.
+
+### Watching uploads and downloads
+
+On a terminal, `put` and `get` show a table that is redrawn while they run:
+one line per storage with its fragments (upload: done/planned), bytes, speed
+per connection and the number of connections, plus marks such as `slow`.
+At the end the table gives way to a summary with the same lines. Nothing is
+drawn when the output goes to a file or a pipe.
+
+### Deleting
+
+Deleting and checking run one queue per storage, all storages at once, each
+with as many connections as its `streams` option allows; a slow storage no
+longer holds up the others. A plugin that declares batch deletion in its
+manifest (`batch_delete`: `imap`, `gdrive`, `onedrive`) gets the fragments in
+batches (up to 100) and deletes them with a few requests (IMAP: one search per
+50 names and one EXPUNGE; Google Drive: one listing of the folder for the file
+ids, then batch requests of up to 100 calls; OneDrive: `$batch` with up to 20
+DELETEs); every other storage deletes one
+fragment at a time per connection. `rm` shows the same live table as `put`
+and `get` (fragments per storage, fragments per second) and deletes the
+fragments of all removed files in one go. Test
+with a 30 ms round trip to the IMAP server, 115 fragments there: 37 s before,
+under 5 s now.
+
+### Keeping data healthy
+
+- **Read-repair:** `get --repair` heals exactly the fragments this download
+  found missing or corrupt (it reconstructs them from the survivors and
+  re-uploads) — it is opportunistic, it only fixes what the read happened to
+  touch.
+- **Quick check:** `health --quick` asks every storage for one listing and
+  compares it with the catalog: a few requests instead of one per fragment.
+  It only checks presence; storages that cannot list (Telegram) are asked
+  fragment by fragment.
+- **Dead storage:** a storage that does not answer (two failed requests, each
+  retried, or one failed listing) is marked down in the database and reported
+  once. Its fragments are then left out without asking it again: checks report
+  them at once, downloads use the others, uploads place on the remaining
+  storages. It is asked again every 5 minutes (or at once with `node test`);
+  when it answers it is taken off the list. `node list` and the start of the
+  shell show the storages that are down. `repair` checks like `health --quick`
+  (`--deep` reads every fragment), and `repair --replace dead=new` moves the
+  fragments of a dead storage to another one. Output is one line per storage
+  and kind of problem; `--json` lists every fragment.
+- **Orphaned objects:** `orphans` lists every storage once and reports the
+  objects no catalog entry refers to (e.g. fragments left on a storage that was
+  down during `rm` or `repair --replace`, or test objects of an interrupted
+  `node train`); `--delete` removes them after asking. Storages released for
+  the wandering database are only checked once the database itself has been
+  found with the password and second factor (all names it could use are kept);
+  otherwise they are skipped. Fragments of another vault on the same storages
+  count as orphaned too, so do not share storage folders between vaults.
+- **Scan / scrubbing:** `scan` walks the files **least-recently-scanned first**
+  and remembers when each was last checked (`scan.json`), so repeated runs with
+  `--max-files N` cover the whole set a bit at a time and resume where they left
+  off. `--deep` reads and verifies every fragment; `--repair` heals degraded
+  files. In remote/privacy mode no scan state is written locally.
+
+## Encryption (zero knowledge)
+
+Everything is encrypted on the client; nodes only ever see random looking
+blobs named by GUIDs.
+
+```text
+password --Argon2id--> key encryption key --unwraps--> master key (random)
+master key --> header key (fragment headers), catalog key (local catalog)
+per file version: random data key --> XChaCha20-Poly1305 per segment
+```
+
+- **Segment by segment:** each segment is encrypted, *then* erasure coded, so
+  no fragment contains plaintext. Every segment is bound to its file, position,
+  segment count and file size, so segments cannot be swapped, reordered or the
+  file truncated unnoticed.
+- **Fragment headers are encrypted** too and there is no magic number. Without
+  the password a fragment reveals neither which file it belongs to nor its
+  position or the file size. The header also carries the file's data key, so
+  every file can be restored with the password and `vault.json` alone (catalog
+  free recovery will build on this).
+- **Catalog** (`catalog.enc`, file names and fragment locations) is encrypted.
+- **Maintenance vs. content:** the header key (maintenance) lets software find,
+  verify and rebuild fragments; the per-file data keys inside the headers are
+  additionally wrapped with a separate content key. A monitoring service can
+  get the maintenance key without being able to read any file.
+- **Key slots:** several passwords can open the same vault, e.g. a main
+  password and a recovery passphrase (`mistarcs vault slot add/list/remove`).
+  Hardware keys / passkeys are planned as additional slot factors.
+- **Password change** (`mistarcs vault passwd`) only re-wraps the master key of
+  that slot; fragments stay valid.
+- **Back up `vault.json`.** It holds the wrapped master key; without it the
+  password alone cannot decrypt anything.
+- For scripts, the password can be given in `MISTARCS_PASSWORD`. Environment
+  variables can be read by other processes of the same user; prefer the prompt.
+
+Not encrypted yet: `config.toml` (node credentials, use `env:` values) and
+`speed.json` (speed measurements).
+
+## Manifest files (restore without catalog)
+
+A manifest file holds everything needed to restore one file: the nodes (alias,
+kind, fingerprint of the non-secret connection options) and the fragment list
+with checksums and the data key. It is always encrypted:
+
+- **vault mode** (default): needs `vault.json` and the master password
+- **own password** (`--password` / `--manifest-password`): needs nothing but the
+  manifest file and its password, e.g. to hand a single file to someone else
+
+```powershell
+mistarcs put report.pdf /work/report.pdf --manifest-out report.mam           # catalog + manifest
+mistarcs put src.zip /x/src.zip --manifest-out src.mam --manifest-password --no-catalog
+mistarcs export /work/report.pdf -o report.mam [--password]
+mistarcs export --all -o manifests/ --password                                 # every file: manifests/<path>.mam
+mistarcs export --all /work -o manifests/ --password                           # only below /work
+mistarcs get --manifest src.mam -o src.zip                                     # no catalog needed
+mistarcs import src.mam --as /x/src.zip                                        # add to catalog
+```
+
+`export --all` asks for the password once and mirrors the virtual paths
+(`/work/report.pdf` -> `manifests/work/report.pdf.mam`); in remote mode
+(`--remote`) it exports from the wandering database. Manifest files with their
+own password are the way back to a file when the database is out of reach
+(lost second factor, damaged nodes): `get --manifest` needs nothing else.
+
+Nodes are matched by kind and fingerprint, so renamed nodes are found again;
+the credentials must be configured locally. Repairing or moving fragments of a
+file still needs the vault (maintenance key).
+
+## Wandering remote database (no local files needed)
+
+The catalog and the master key can live on the nodes themselves, found with
+nothing but the **master password** and a **second factor**: a **codeword**
+or a **YubiKey**:
+
+```text
+root = Argon2id(password, salt from codeword | YubiKey answer)
+every write: random slot (1 of 1024) + random choice of the released nodes,
+fragment names = UUIDv4 derived from (root, slot, index)
+```
+
+- Database fragments look exactly like data fragments (same format, random
+  looking v4 UUID names, encrypted headers).
+- Every write moves the database to a new slot and new nodes and deletes the
+  old version, so an observer sees ordinary fragment churn, not one file that
+  is rewritten again and again.
+- To find it, the client lists the released nodes and computes all possible
+  names locally. Leftovers of old versions (node unreachable during a move)
+  are cleaned up on the next write.
+- The order of the nodes does not matter, only which nodes are released.
+
+```toml
+[db]
+nodes = ["alpha", "beta", "gamma", "delta", "epsilon"]   # must support listing
+n = 4
+k = 2
+```
+
+```powershell
+mistarcs db push                 # write vault + catalog (asks for the codeword)
+mistarcs db status               # find it and show where it is
+mistarcs --remote ls             # remote mode: nothing but config.toml on this machine
+mistarcs db pull [--merge]       # restore / merge vault.json and catalog locally
+```
+
+### Second factor: codeword or YubiKey
+
+```powershell
+mistarcs db yubikey status       # the key: OATH application and the two OTP slots
+mistarcs db yubikey setup        # create the OATH entry "MistARCs" (HMAC-SHA256, touch required);
+                                 # shows a backup secret once
+mistarcs db factor yubikey       # move the database to password + YubiKey (touch each time it is opened)
+mistarcs db factor codeword      # back to a codeword (asks for the new one); also changes the codeword
+mistarcs db yubikey test         # check key and written-down backup secret against each other
+mistarcs db yubikey restore      # program a replacement key from the backup secret
+```
+
+- Switching finds the database with the current factor, writes the same
+  version with the new one, checks that it can be found, then deletes the old
+  one; `[db] factor` in config.toml records the choice.
+- The challenge sent to the key is derived from the master password: a stolen
+  key alone gives nothing, every password guess would need a touch.
+- The backup secret (40 hex digits) replaces the key: when the key is missing
+  MistARCs asks for it (or reads `MISTARCS_YUBIKEY_SECRET`). Without key and
+  secret the database cannot be found; manifest files with their own password
+  still restore single files.
+- The YubiKey support is the official plugin `factor_yubikey.wasm` (next to
+  the program, like the storage plugins); it reaches the key through the
+  smart card service (CCID, no admin rights, no extra tools) and nothing
+  else. Without the plugin neither the key nor its backup secret can be used.
+- MistARCs uses its own entry in the OATH application (the
+  one Yubico Authenticator shows TOTP codes from; it appears there as
+  "MistARCs", do not delete it); the key blinks and waits for the touch. An
+  existing entry is never overwritten; an OATH password is not supported yet.
+- **Close Yubico Authenticator** while MistARCs uses the key: it holds the
+  key exclusively while its window is open (MistARCs waits 10 seconds, then
+  says so).
+- `--slot 1|2` (setup, test, restore, factor) uses an empty OTP slot
+  instead: HMAC-SHA1 **without touch**, because over the smart card interface
+  a YubiKey refuses a touch-protected OTP slot at once (seen on firmware
+  5.4.3). A slot in use is never overwritten.
+- Built in on Windows and macOS; on Linux (and in the static Tails build)
+  only the backup secret works for now.
+
+### Unlock aid on a fixed PC: TPM
+
+```powershell
+mistarcs db unlock tpm           # seal the second factor with this PC's TPM (asks for it once, checks it)
+mistarcs db unlock status
+mistarcs db unlock off           # delete the TPM key and the sealed file
+```
+
+- On this PC the codeword (or the YubiKey's answer for your password) comes
+  from the TPM: no prompt, no touch. **The master password is still asked
+  for.** On any other PC, a live stick, or after a TPM reset, MistARCs asks
+  for the second factor as before; the database itself does not change.
+- The TPM keeps an RSA key that never leaves the chip; the second factor is
+  encrypted with it into `<home>/unlock/unlock.sealed`, useless elsewhere.
+- `db factor` seals the new factor automatically.
+- Trade-off: whoever has this PC and the master password opens the database
+  without the second factor (the TPM's key cannot be read out, but the seized
+  PC itself can unseal). Use it on a PC you control; in **privacy mode** it is
+  refused (and ignored if configured), and setting it up elsewhere shows a
+  note that it is not available in the privacy edition.
+- Security providers say what they are (`plugins list`): YubiKey = second
+  factor, portable, allowed in privacy mode; TPM = unlock aid, this computer
+  only, not in privacy mode.
+- Plugin `factor_tpm` (native). Windows: Microsoft Platform Crypto Provider,
+  no admin rights. Linux (Debian, Ubuntu, …): TPM 2.0 on `/dev/tpmrm0`; your
+  user needs access to it, usually by the group `tss`
+  (`sudo usermod -aG tss $USER`, then log in again). Not in the static Tails
+  build (no native plugins there; a live system has no fixed TPM anyway).
+
+**Single-user mode allows one device at a time.** Right before every database
+write the client searches the database again; if another device wrote in the
+meantime, the command is refused and nothing is overwritten (no lock file,
+which would give the database away). A refused `put` removes the fragments it
+just uploaded; `rm` records the removal before deleting fragments.
+
+In remote mode every change moves the database. A local catalog remembers
+which database generation it is based on; `db push` refuses to overwrite a
+newer remote version (run `db pull --merge` first). Merging adds entries that
+only exist remotely; deletions are not merged yet. The codeword can be given in
+`MISTARCS_CODEWORD` for scripts (the new one for `db factor codeword` in
+`MISTARCS_NEW_CODEWORD`).
+
+## Placement and jurisdictions
+
+Set `jurisdiction = "XX"` (company seat of the provider) for every node.
+When `put` gets no `--nodes`, `n` nodes are chosen (`[defaults] n`) so that no
+jurisdiction holds `k` or more fragments of a file, then by measured speed.
+Explicit node lists are checked and produce a warning if one jurisdiction could
+restore the file alone. The database uses the same rule with random choice.
+
+If `jurisdiction` is unset, it is guessed **offline** from the node's region or
+host (S3 region, a data-centre token like `fra1`, or a country-code domain like
+`.de`) — never by a network lookup, which would reveal your hosts. A guess is
+only a hint: it shows as `DE?` in `node list` and `node add` prints it, so you
+can set `jurisdiction=` to confirm. Generic hosts (`.com`, `.io`, …) stay
+unknown.
+
+### Sites (failure domains)
+
+Storages on the same server or at the same provider fail together: an S3
+bucket, an SMB share and a mailbox on one machine are three nodes but one
+risk. Give them the same `site` (e.g. `site = "server-1"` on each node).
+Placement then spreads a file over sites first, and `put` warns when one site
+holds more than `n - k` fragments, i.e. when losing that one site would lose
+the file (add storages elsewhere or lower `k`). Weighted placement
+(`--shards`) never puts more than `n - k` fragments on one site. Nodes without
+`site` count as a site of their own.
+
+### Weighted placement
+
+By default each node holds one fragment. With `put --shards N` you can create
+more fragments than you have nodes, and stronger nodes take several. The share a
+node gets is its `weight` (set `weight = 3` on the node, or leave it off to use
+measured speed, else 1). Two limits are kept: no node or jurisdiction may hold
+more than `n - k` fragments (losing it must still leave `k`, enforced), and the
+placement stays below `k` per node and jurisdiction where it can, warning if a
+node ends up able to restore the file alone. Example: `put big.bin --nodes
+fast,b,c,d --shards 7 -k 4` makes 7 fragments, with the faster nodes holding
+two each and any 4 enough to restore.
+
+## Plugins
+
+Storage connectors, and security providers for the database's second factor
+(`factor_yubikey`), come as **plugin files**:
+
+- **Official plugins** are installed with MistARCs (next to the binary, or in
+  `/usr/lib/mistarcs/plugins` from the apt packages) and load automatically.
+- **Your own plugins** go into your plugin folder (`plugins` in the MistARCs
+  home, `[plugins] dir`, or `MISTARCS_PLUGINS_DIR`). Activate one once; you get
+  a note that it is not official and that you use it at your own risk.
+
+```text
+mistarcs plugins list                          # official and own plugins, state, kind
+mistarcs plugins activate ./storage_mine.wasm  # copies it into your folder and activates it
+mistarcs plugins deactivate storage_mine.dll
+mistarcs node add disk1 --kind local --opt path=D:/mistarcs/disk1
+```
+
+- An inactive plugin file is never loaded (loading a native library already
+  runs its code). A native plugin runs with the full rights of MistARCs.
+- Plugins do all I/O through the host: network connections go through the
+  transport layer (direct or SOCKS/Tor, per-node isolation), TLS is done by the
+  host, files only inside the node's `path`. A plugin may use only what its
+  manifest declares.
+- Plugins come as **native libraries** or as **WASM** (`.wasm`, the same source
+  built for `wasm32-unknown-unknown`). A WASM plugin runs **sandboxed**: it has
+  no access of its own to files, network or clock, only to what MistARCs
+  offers it; one `.wasm` file runs on every platform.
+- The **static Linux build** (Tails) contains no native loader and uses the
+  `.wasm` plugins; in **privacy mode** a WASM plugin wins over a native one of
+  the same kind. CI uploads the static binary together with `plugins/*.wasm`.
+- All connectors are plugins: `local`, `ftp` (also FTPS), `webdav`, `s3`,
+  `sftp`, `smb`, `onedrive`, `gdrive`, `dropbox`, `imap`, `telegram`
+  (`plugins/storage-*`; the SFTP plugin's WASM build is `wasm32-wasip1`, the
+  others are `wasm32-unknown-unknown`). Without plugins the program can store
+  nothing. `plugins/storage-local` is the smallest one and a template for your
+  own; the SDK is `crates/plugin-sdk`.
+- **Deleting many objects:** a plugin may override `delete_many` (reached
+  through the `call` operation `delete_many`) and declare `batch_delete` in its
+  manifest; `imap`, `gdrive` and `onedrive` do. Without it MistARCs deletes one
+  by one, so older plugins keep working.
+- **Hints:** a plugin that declares `hints` returns, besides the locator, a
+  hint from storing an object (Google Drive: the file id). The catalog keeps it
+  next to the locator and hands it back when the fragment is read, checked or
+  deleted, so the plugin needs no lookup by name; fragments without a hint are
+  looked up as before. Reached through the `call` operations `put_hinted`,
+  `get_hinted`, `exists_hinted`, `delete_hinted`; the database itself is always
+  found by name.
+
+## Tor / SOCKS5 proxy
+
+All network connections run through a SOCKS5 proxy such as Tor, with
+per-node stream isolation (a separate Tor circuit per node, so no single exit
+node sees all connections):
+
+```toml
+[proxy]
+tor = true              # = socks5 = "127.0.0.1:9050"
+stream_isolation = true
+```
+
+- Plugins have no network access of their own: every TCP, TLS and HTTP
+  connection is made by the program's transport layer, which applies the
+  proxy and its TLS policy. That covers every connector, FTP included.
+- A plugin that declares UDP is refused while a proxy is set (UDP cannot go
+  through SOCKS).
+- In privacy mode WASM plugins are preferred: they cannot reach the network
+  except through the program, not even by mistake.
+
+The hostname is resolved by the proxy (`socks5h`), so there is no local DNS
+leak. With a proxy configured there is no silent fallback: if the proxy is
+down, routed nodes fail instead of connecting directly.
+
+In **Tails** all traffic goes through Tor anyway (Tails routes it at network
+level), but only `[proxy] tor = true` gives per-node stream isolation.
+
+SFTP verifies the server's host key (`host_key = "SHA256:…"`), which matters
+over Tor where a malicious exit node could impersonate the server;
+`host_key = "any"` disables this for a trusted local server.
+
+> Live status: SFTP over Tor to an onion service, including a data round-trip,
+> was tested in Tails 7.19.1 (see `SpareFiles/wsl-testlab/README.md`).
+
+## Download scheduler
+
+Downloads aim for maximum total throughput, not equal load:
+
+- Every node works independently with as many parallel streams as it accepts
+  (`max_concurrency`). A segment is finished as soon as **any k** of its
+  fragments arrived; requests still running for it are cancelled.
+- **Speed test:** files with at least `probe_min_segments` segments (default 10)
+  fetch the first segment from all nodes to measure them.
+- **Economy mode:** afterwards only k fragments per segment are requested.
+  Nodes that are `slow_factor` (default 3) times slower than needed, measured
+  as speed x streams, are skipped while enough fast nodes are available.
+- **Hedging:** a request near the write position that takes far longer than
+  expected is backed up by a request to another node.
+- **Speed chart:** measurements are kept in `speed.json` and used for the next
+  download (`mistarcs node speed`). A request cancelled before it finished
+  counts as an upper bound of that node's speed.
+- **RAM window:** fast nodes may run ahead only as far as unwritten segments fit
+  into `max_ram` (default: half of the free memory); uploads keep encoded
+  segments for slower storages within the same limit.
+
+Node options for every kind: `max_concurrency` (parallel streams),
+`max_file_size` (largest object MistARCs stores there, e.g. `20MB`; at least
+`128KB`; the smaller of it and the storage's own limit counts, and the
+smallest value among a file's nodes sets the fragment size of that file) and
+`throttle_kbps` (artificial bandwidth limit for tests and demos).
+
+## Storage accounts (`mistarcs account`)
+
+```bash
+mistarcs account add gdrive        # or onedrive, dropbox, imap, smb, s3, sftp, telegram, ...
+mistarcs account list
+mistarcs account test <name>
+mistarcs account reauth <name>     # OAuth: sign in again (revoked or expired access)
+mistarcs account remove <name>     # the node and its secrets
+```
+
+The assistant follows the plugin's manifest: it asks for the options a user
+has to give (secret ones hidden, defaults in brackets; tuning options are left
+out and can be given with `--opt`), signs in the way the plugin describes,
+asks whether the fragments should be stored as videos, tests the node (write,
+read, delete a small object) and only then saves it. A failed test saves
+nothing.
+
+- **Sign-in without a browser on this machine:** Google Drive and OneDrive use
+  the device code: the assistant shows an address and a code; open it on any
+  device (phone, another computer) and sign in there. Dropbox shows a code
+  after the sign-in, which you paste into the terminal.
+- **OneDrive** signs in with the MistARCs app registration at Microsoft
+  (shipped in the plugin): personal accounts (live.com, outlook.com, hotmail)
+  and work accounts; a company may have to allow the app first (admin
+  consent). Your own app: `--opt client_id=<id>`.
+- For Google Drive and Dropbox **your own OAuth app** is needed for now
+  (official MistARCs apps are planned); the assistant says where to register one:
+  Google: an OAuth client of type "TVs and Limited Input devices" with the
+  Drive API enabled (client ID + secret); Microsoft: an app registration for
+  personal accounts with public client flows allowed and `Files.ReadWrite`
+  (client ID only); Dropbox: an app with `files.content.read/write` (app key +
+  secret). [check the consoles' current wording before publishing]
+- **Where the secrets go:** `<home>/secrets.vault`, encrypted with a key
+  derived from the vault's master key (XChaCha20-Poly1305). `config.toml`
+  holds only references such as `refresh_token = "vault:gd/refresh_token"`;
+  they are resolved when a node is opened (master password needed, as for
+  every data command).
+- Not in remote mode yet (`--remote` keeps no local files): use `ask:` or
+  `env:` there.
+- IMAP: `tls = starttls` or `tls = none` for servers on port 143; `none`
+  sends the password unencrypted and belongs only on networks you trust.
+- SMB: asks for server, share, user and password; the fragments go into the
+  folder `root` (default `mistarcs`) of the share. SMB 3.1.1 only (Windows
+  10 / Server 2016, Samba 4.3 and newer). Requests are signed; SMB
+  encryption is off by default, because the fragments are encrypted before
+  they leave the computer. Shares that demand encryption get it;
+  `encrypt = auto` encrypts whenever the server offers it (also hides the
+  folder names), `required` refuses servers that cannot.
+
+## Signing in to cloud services (`mistarcs oauth`)
+
+Without the assistant: Google Drive, OneDrive and Dropbox nodes need a refresh
+token. `mistarcs oauth` gets it once and writes it into `<home>/secrets.env` (or
+`--env-file`); the token is never shown. mistarcs loads that file at start
+(`--env-file` / `MISTARCS_ENV_FILE` for another one), so node options can
+refer to it with `env:` (the real environment wins).
+
+```bash
+mistarcs oauth google   --client-id <id>   # asks for the client secret; device code (--browser: sign-in here, redirect to 127.0.0.1)
+mistarcs oauth onedrive --client-id <id>   # device code: open the page, enter the code (no secret)
+mistarcs oauth dropbox  --client-id <key>  # asks for the app secret; paste the code Dropbox shows
+```
+
+It prints the matching `node add` command, e.g.
+`--opt client_id=<id> --opt client_secret=env:MISTARCS_GDRIVE_CLIENT_SECRET
+--opt refresh_token=env:MISTARCS_GDRIVE_REFRESH_TOKEN`.
+
+- You need your own app registration: Google: an OAuth client of type
+  "TVs and Limited Input devices" (with `--browser`: "desktop app") with the
+  Drive API enabled; Microsoft: an app registration
+  for personal accounts with public client flows allowed and the permissions
+  `Files.ReadWrite` and `offline_access`; Dropbox: an app (app key + secret).
+- Google asks only for the files MistARCs creates (`drive.file`) unless
+  `--full-access` is given.
+- The requests go through the configured proxy (Tor) like everything else.
+  `--no-browser` only prints the address (e.g. for Tor Browser).
+- `secrets.env` holds the tokens in plain text (owner-only on Unix). Keep it
+  out of backups you share; `--prefix` gives a second account its own names.
+
+## Transform: fragments as videos (experimental)
+
+With the node option `transform = "video"` every fragment goes to that node
+as a video with sound, `<key>.avi`: Motion-JPEG frames in which every DCT
+coefficient is a byte of the (already encrypted) fragment, colourful noise to
+the eye, plus a sound track of modem tones that carries data too. Storage
+sees an ordinary video file (`video/x-msvideo`) instead of binary data.
+
+```bash
+mistarcs node add tg --kind telegram --opt token=env:MISTARCS_TG_TOKEN --opt chat_id=-100123 --opt transform=video
+```
+
+- For storage that keeps files unchanged: cloud drives, object storage,
+  messengers that store documents as they are. Not for media platforms that
+  re-encode videos (that destroys the data).
+- About 1.6 times the size of the fragment; encoding and decoding run at
+  hundreds of MiB/s (all cores), about 80 MiB/s on one core.
+- Every node reads transformed fragments automatically, so the option can be
+  switched on or off at any time; fragments stored before stay readable.
+- A disguise against a quick look (file lists, previews, type filters), not
+  against analysis: noise is not a natural video.
+- Code: `crates/transform`; test tool `tools/mistarcs-transform`
+  (file -> video -> file with MD5).
+
+## Choosing k and n
+
+`n` is the number of nodes a file is spread across, `k` the number needed to read it.
+`n - k` nodes may fail at the same time. Storage overhead is `n / k`.
+
+| k of n | tolerated failures | storage |
+|--------|--------------------|---------|
+| 3 of 4 | 1 | 1.33x |
+| 2 of 4 | 2 | 2x    |
+| 4 of 6 | 2 | 1.5x  |
+
+Default: `k` = half of the nodes (rounded up).
+
+## Fragment format
+
+Each fragment is self-describing (172 byte encrypted header + payload, see
+`crates/core/src/format.rs`): file id, segment and shard position, k/n,
+lengths, a BLAKE3 checksum and the file's data key (wrapped with the content
+key), all encrypted with the header key. This allows recovery without the local catalog in a later version.
+
+## License
+
+AGPL-3.0-or-later, see [LICENSE](LICENSE).

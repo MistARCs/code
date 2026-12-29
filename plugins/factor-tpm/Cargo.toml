@@ -1,0 +1,17 @@
+[package]
+name = "mistarcs-plugin-tpm"
+description = "MistARCs unlock aid: the TPM of a fixed PC keeps the database's second factor sealed, so it is not asked for on that PC (Windows: Microsoft Platform Crypto Provider)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "factor_tpm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

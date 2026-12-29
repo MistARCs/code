@@ -1,0 +1,92 @@
+name: CI
+
+# Build, lint and test, and build the static Linux (musl) binary used for the
+# Tails / standalone edition. Runs only for releases (a pushed tag v*) or when
+# started by hand; day-to-day changes are checked locally and in the lab
+# (SpareFiles/wsl-testlab, SpareFiles/windows-sandbox) before they are merged.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# cancel an in-progress run when the same ref gets a newer commit
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: lint & test (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          # the plugin tests also build the example plugin as WASM; the SFTP
+          # plugin is built for wasm32-wasip1 (its SSH library needs a clock and
+          # random numbers, which the host offers as a small WASI subset)
+          targets: wasm32-unknown-unknown,wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (plugins as WASM)
+        run: cargo clippy --target wasm32-unknown-unknown -p mistarcs-plugin-sdk -p mistarcs-plugin-local -p mistarcs-plugin-ftp -p mistarcs-plugin-webdav -p mistarcs-plugin-s3 -p mistarcs-plugin-imap -p mistarcs-plugin-telegram -p mistarcs-plugin-onedrive -p mistarcs-plugin-gdrive -p mistarcs-plugin-dropbox -p mistarcs-plugin-smb -p mistarcs-plugin-yubikey -- -D warnings
+      - name: clippy (SFTP plugin as WASI)
+        run: cargo clippy --target wasm32-wasip1 -p mistarcs-plugin-sftp -- -D warnings
+      - name: test
+        run: cargo test --workspace
+
+  linux-musl:
+    name: static build (x86_64 musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,wasm32-unknown-unknown,wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+      - name: install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release -p mistarcs --target x86_64-unknown-linux-musl
+      - name: verify the binary is static
+        run: |
+          file target/x86_64-unknown-linux-musl/release/mistarcs
+          ldd target/x86_64-unknown-linux-musl/release/mistarcs || true
+          ./target/x86_64-unknown-linux-musl/release/mistarcs --version
+      - name: build the official plugins as WASM
+        run: |
+          cargo build --release -p mistarcs-plugin-local -p mistarcs-plugin-ftp -p mistarcs-plugin-webdav -p mistarcs-plugin-s3 -p mistarcs-plugin-imap -p mistarcs-plugin-telegram -p mistarcs-plugin-onedrive -p mistarcs-plugin-gdrive -p mistarcs-plugin-dropbox -p mistarcs-plugin-smb -p mistarcs-plugin-yubikey --target wasm32-unknown-unknown
+          cargo build --release -p mistarcs-plugin-sftp --target wasm32-wasip1
+      - name: assemble the static bundle (binary + plugins/)
+        run: |
+          mkdir -p bundle/plugins
+          cp target/x86_64-unknown-linux-musl/release/mistarcs bundle/
+          cp target/wasm32-unknown-unknown/release/storage_{local,ftp,webdav,s3,imap,telegram,onedrive,gdrive,dropbox,smb}.wasm target/wasm32-unknown-unknown/release/factor_yubikey.wasm bundle/plugins/
+          cp target/wasm32-wasip1/release/storage_sftp.wasm bundle/plugins/
+          # embed the manifests: MistARCs then compiles a plugin only when it is used
+          ./bundle/mistarcs plugins embed bundle/plugins/*.wasm
+          ./bundle/mistarcs plugins list
+      - uses: actions/upload-artifact@v5
+        with:
+          name: mistarcs-x86_64-linux-musl
+          path: bundle/
+
+  windows:
+    name: build & test (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: test
+        run: cargo test --workspace

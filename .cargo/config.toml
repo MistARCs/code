@@ -1,0 +1,9 @@
+# Windows: link the C runtime statically into mistarcs.exe and the native
+# plugins, so they run on a clean Windows without the Visual C++
+# Redistributable (found with SpareFiles/windows-sandbox: without this the
+# program does not start there, exit code 0xC0000135).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

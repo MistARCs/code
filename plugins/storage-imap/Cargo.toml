@@ -1,0 +1,13 @@
+[package]
+name = "mistarcs-plugin-imap"
+description = "MistARCs storage plugin: IMAP mailboxes (fragments as mail attachments) over the host's TLS (through the transport layer, so also through Tor)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "storage_imap"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mistarcs-plugin-sdk = { path = "../../crates/plugin-sdk" }

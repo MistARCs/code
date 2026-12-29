@@ -1,0 +1,567 @@
+//! Client configuration (`config.toml` in the MistARCs home directory).
+//!
+//! ```toml
+//! [defaults]
+//! k = 2                       # fragments needed to read a file (default: half of the nodes)
+//! nodes = ["disk1", "s3a"]    # nodes used when `put` gets no --nodes (default: all)
+//! segment_size = 4194304
+//!
+//! [nodes.disk1]
+//! kind = "local"
+//! path = "D:/mistarcs/disk1"
+//!
+//! [nodes.tg]
+//! kind = "telegram"
+//! token = "env:MISTARCS_TG_TOKEN"   # read from an environment variable
+//! #                                 # (or "ask" to be prompted at runtime)
+//! chat_id = "-1001234567890"
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub defaults: Defaults,
+    #[serde(default)]
+    pub db: DbConfig,
+    #[serde(default)]
+    pub proxy: ProxySection,
+    #[serde(default)]
+    pub dev: DevConfig,
+    #[serde(default)]
+    pub plugins: PluginsSection,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, toml::Table>,
+}
+
+/// Plugins (see ARCHITECTURE.md). Official plugins (installed with the
+/// program) load automatically; the user's own plugins load once activated.
+#[derive(Debug, Default, Deserialize)]
+pub struct PluginsSection {
+    /// File names of the user's own plugins that the user activated.
+    #[serde(default)]
+    pub activated: Vec<String>,
+    /// The user's own plugin directory (default: `plugins` in the MistARCs
+    /// home; the variable MISTARCS_PLUGINS_DIR overrides both).
+    pub dir: Option<String>,
+}
+
+/// SOCKS5 proxy (e.g. Tor) for all network connections: plugins connect only
+/// through the program's transport layer, which applies it.
+#[derive(Debug, Default, Deserialize)]
+pub struct ProxySection {
+    /// SOCKS5 address, e.g. "127.0.0.1:9050".
+    pub socks5: Option<String>,
+    /// Shortcut: use Tor's default SOCKS5 at 127.0.0.1:9050.
+    pub tor: Option<bool>,
+    /// Separate Tor circuit per node (default true).
+    pub stream_isolation: Option<bool>,
+}
+
+/// Settings for development and testing only.
+#[derive(Debug, Default, Deserialize)]
+pub struct DevConfig {
+    /// allow consumer and experimental node kinds in the team edition
+    pub allow_any_storage_class: Option<bool>,
+}
+
+/// The wandering remote database.
+#[derive(Debug, Default, Deserialize)]
+pub struct DbConfig {
+    /// nodes the database may move between (must support listing)
+    pub nodes: Option<Vec<String>>,
+    /// nodes per database version (default 4)
+    pub n: Option<usize>,
+    /// fragments needed to read it (default: half of n)
+    pub k: Option<usize>,
+    /// work without local vault/catalog: everything comes from the remote database
+    pub remote: Option<bool>,
+    /// second part of the database password: "codeword" (default) or
+    /// "yubikey" (switch with `mistarcs db factor`)
+    pub factor: Option<String>,
+    /// YubiKey slot for the challenge-response (default 2)
+    pub yubikey_slot: Option<u8>,
+    /// unlock aid on this PC: "tpm" (the second factor sealed by the TPM;
+    /// `mistarcs db unlock`)
+    pub unlock: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct Defaults {
+    pub k: Option<usize>,
+    pub nodes: Option<Vec<String>>,
+    pub segment_size: Option<usize>,
+    /// RAM for uploads and downloads: "auto" (half of the free memory) or a size like "2GB"
+    pub max_ram: Option<String>,
+    /// files with at least this many segments start with a speed test
+    pub probe_min_segments: Option<usize>,
+    /// a node this many times slower than needed is skipped
+    pub slow_factor: Option<f64>,
+    /// nodes per file when `put` gets no --nodes (default: all nodes)
+    pub n: Option<usize>,
+    /// Operating mode: "privacy", "single" (default), "team" or "enterprise".
+    pub mode: Option<String>,
+    /// Deprecated alias for mode: "team" maps to the team mode.
+    pub edition: Option<String>,
+}
+
+/// The four operating modes of the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Maximum protection: remote-only (no local vault/catalog), nothing persisted.
+    Privacy,
+    /// Single user with a local vault and catalog (default).
+    Single,
+    /// Team server, professional storage only.
+    Team,
+    /// Like team, plus stricter governance (audit, emergency keys — planned).
+    Enterprise,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "privacy" => Ok(Self::Privacy),
+            "single" => Ok(Self::Single),
+            "team" => Ok(Self::Team),
+            "enterprise" => Ok(Self::Enterprise),
+            other => bail!("unknown mode '{other}' (privacy, single, team, enterprise)"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Privacy => "privacy",
+            Self::Single => "single",
+            Self::Team => "team",
+            Self::Enterprise => "enterprise",
+        }
+    }
+
+    /// Only professional storage kinds are allowed.
+    pub fn professional_only(self) -> bool {
+        matches!(self, Self::Team | Self::Enterprise)
+    }
+
+    /// Nothing is stored locally; vault and catalog live in the remote database.
+    pub fn remote_only(self) -> bool {
+        self == Self::Privacy
+    }
+}
+
+pub use mistarcs_backends::parse_size;
+
+/// RAM budget for downloads in bytes.
+pub fn ram_budget(setting: Option<&str>) -> Result<usize> {
+    match setting.map(str::trim) {
+        None | Some("auto") => {
+            let mut sys = sysinfo::System::new().context("cannot read system memory")?;
+            sys.refresh_memory();
+            let free = sys.available_memory();
+            // half of the free memory, keep at least 1 GiB for the system
+            let budget = (free / 2).min(free.saturating_sub(1024 * 1024 * 1024));
+            Ok(budget.max(64 * 1024 * 1024) as usize)
+        }
+        Some(v) => Ok(parse_size(v)? as usize),
+    }
+}
+
+pub struct NodeConfig {
+    pub kind: String,
+    pub options: BTreeMap<String, String>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("invalid configuration {}", path.display()))
+    }
+
+    /// Jurisdiction configured for a node (option `jurisdiction`).
+    pub fn jurisdiction(&self, name: &str) -> Option<String> {
+        self.nodes.get(name)?.get("jurisdiction")?.as_str().map(|s| s.trim().to_ascii_uppercase())
+    }
+
+    /// Best-effort, offline guess of a node's jurisdiction from its endpoint,
+    /// used only when none is set manually. See `backends::jurisdiction`.
+    pub fn jurisdiction_auto(&self, name: &str) -> Option<mistarcs_backends::jurisdiction::Detected> {
+        let nc = self.node(name).ok()?;
+        mistarcs_backends::jurisdiction::detect(&nc.kind, &nc.options)
+    }
+
+    /// Effective jurisdiction and whether it was guessed: manual `jurisdiction`
+    /// first, else the offline guess.
+    pub fn jurisdiction_effective(&self, name: &str) -> Option<(String, bool)> {
+        if let Some(j) = self.jurisdiction(name) {
+            return Some((j, false));
+        }
+        self.jurisdiction_auto(name).map(|d| (d.code, true))
+    }
+
+    /// Failure domain of a node (option `site`): storages on the same server
+    /// or at the same provider share one, so they can fail together.
+    pub fn site(&self, name: &str) -> Option<String> {
+        self.nodes.get(name)?.get("site")?.as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+    }
+
+    /// Placement weight configured for a node (option `weight`): its relative
+    /// share of fragments in weighted placement. Accepts a float or integer.
+    pub fn weight(&self, name: &str) -> Option<f64> {
+        let v = self.nodes.get(name)?.get("weight")?;
+        v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(|w| *w > 0.0)
+    }
+
+    pub fn node(&self, name: &str) -> Result<NodeConfig> {
+        let table = self.nodes.get(name).with_context(|| format!("node '{name}' is not configured"))?;
+        let kind = table.get("kind").and_then(|v| v.as_str()).with_context(|| format!("node '{name}' has no kind"))?;
+        let mut options = BTreeMap::new();
+        for (k, v) in table {
+            if k == "kind" {
+                continue;
+            }
+            let value = match v {
+                toml::Value::String(s) => s.clone(),
+                toml::Value::Integer(i) => i.to_string(),
+                toml::Value::Boolean(b) => b.to_string(),
+                toml::Value::Float(f) => f.to_string(),
+                _ => bail!("node '{name}': option '{k}' must be a string, number or boolean"),
+            };
+            options.insert(k.clone(), value);
+        }
+        Ok(NodeConfig { kind: kind.to_string(), options })
+    }
+}
+
+/// System-wide policy, deployed by an administrator (GPO, Intune, Ansible,
+/// Puppet, Landscape, a package …). It overrides the user configuration and
+/// cannot be changed by the user, because the file is only writable by an
+/// administrator / root.
+///
+/// Location: `%ProgramData%\MistARCs\policy.toml` on Windows,
+/// `/etc/mistarcs/policy.toml` on Linux. (A registry-based source on Windows
+/// can be added later; a file is enough and every deployment tool can place it.)
+#[derive(Debug, Default, Deserialize)]
+pub struct Policy {
+    #[serde(default)]
+    pub policy: PolicyRules,
+    /// true if a policy file was actually present.
+    #[serde(skip)]
+    pub present: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PolicyRules {
+    /// Force an operating mode; the user cannot choose another.
+    pub mode: Option<String>,
+    /// Force professional-only storage regardless of mode.
+    pub require_professional_storage: Option<bool>,
+    /// Disable the development storage-class override.
+    pub forbid_dev_override: Option<bool>,
+    /// Force the RAM budget for uploads and downloads.
+    pub max_ram: Option<String>,
+    /// Shown to the user so they know who manages the policy.
+    pub note: Option<String>,
+}
+
+impl Policy {
+    pub fn system_path() -> PathBuf {
+        if cfg!(windows) {
+            let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:/ProgramData"));
+            base.join("MistARCs").join("policy.toml")
+        } else {
+            PathBuf::from("/etc/mistarcs/policy.toml")
+        }
+    }
+
+    /// Loads the system policy, or `--policy <file>` for testing.
+    pub fn load(override_path: Option<&Path>) -> Result<Self> {
+        let path = override_path.map(PathBuf::from).unwrap_or_else(Self::system_path);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(&path).with_context(|| format!("cannot read policy {}", path.display()))?;
+        let mut p: Self = toml::from_str(&raw).with_context(|| format!("invalid policy {}", path.display()))?;
+        p.present = true;
+        Ok(p)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.present
+    }
+}
+
+/// Default home: `%APPDATA%\MistARCs` on Windows, `~/.config/mistarcs` on Linux.
+pub fn default_home() -> PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(windows) { base.join("MistARCs") } else { base.join("mistarcs") }
+}
+
+/// Where the home directory came from (for messages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeSource {
+    Flag,
+    Env,
+    Portable,
+    Default,
+}
+
+impl HomeSource {
+    pub fn describe(self) -> &'static str {
+        match self {
+            HomeSource::Flag => "given with --home",
+            HomeSource::Env => "from MISTARCS_HOME",
+            HomeSource::Portable => "the portable home next to the program",
+            HomeSource::Default => "the default home",
+        }
+    }
+}
+
+/// A folder `home` next to the program: a portable installation (USB stick).
+pub fn portable_home() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(|d| d.join("home"))
+}
+
+/// The home directory and where it came from: `--home`, then
+/// MISTARCS_HOME, then a folder `home` next to the program, then the
+/// system default.
+pub fn resolve_home(given: Option<PathBuf>) -> (PathBuf, HomeSource) {
+    if let Some(h) = given {
+        let from_env = std::env::var_os("MISTARCS_HOME").is_some_and(|e| e == h.as_os_str());
+        return (h, if from_env { HomeSource::Env } else { HomeSource::Flag });
+    }
+    match portable_home().filter(|p| p.is_dir()) {
+        Some(p) => (p, HomeSource::Portable),
+        None => (default_home(), HomeSource::Default),
+    }
+}
+
+/// Adds or replaces a node in the configuration file, keeping comments.
+pub fn write_node(path: &Path, name: &str, kind: &str, options: &[(String, String)]) -> Result<()> {
+    let raw = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("cannot parse configuration")?;
+    if doc.get("nodes").is_none() {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc["nodes"] = toml_edit::Item::Table(t);
+    }
+    let mut node = toml_edit::Table::new();
+    node["kind"] = toml_edit::value(kind);
+    for (k, v) in options {
+        node[k.as_str()] = toml_edit::value(v.as_str());
+    }
+    doc["nodes"][name] = toml_edit::Item::Table(node);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
+}
+
+/// Adds (or with `on = false` removes) a user plugin's file name in
+/// `[plugins] activated`. Returns false if nothing changed.
+pub fn set_plugin_active(path: &Path, file_name: &str, on: bool) -> Result<bool> {
+    let raw = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("cannot parse configuration")?;
+    if doc.get("plugins").is_none() {
+        doc["plugins"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let plugins = doc["plugins"].as_table_like_mut().context("[plugins] is not a table")?;
+    if plugins.get("activated").is_none() {
+        plugins.insert("activated", toml_edit::value(toml_edit::Array::new()));
+    }
+    let list = plugins.get_mut("activated").and_then(|i| i.as_array_mut()).context("[plugins] activated is not a list")?;
+    let pos = list.iter().position(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(file_name)));
+    match (on, pos) {
+        (true, Some(_)) | (false, None) => return Ok(false),
+        (true, None) => list.push(file_name),
+        (false, Some(i)) => {
+            list.remove(i);
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(true)
+}
+
+/// Sets `[db] factor` (and `yubikey_slot`), keeping comments.
+pub fn set_db_factor(path: &Path, factor: &str, slot: Option<u8>) -> Result<()> {
+    let raw = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("cannot parse configuration")?;
+    if doc.get("db").is_none() {
+        doc["db"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let db = doc["db"].as_table_like_mut().context("[db] is not a table")?;
+    db.insert("factor", toml_edit::value(factor));
+    match slot {
+        Some(s) => {
+            db.insert("yubikey_slot", toml_edit::value(s as i64));
+        }
+        None => {
+            db.remove("yubikey_slot");
+        }
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
+}
+
+/// Sets or removes `[db] unlock`, keeping comments.
+pub fn set_db_unlock(path: &Path, unlock: Option<&str>) -> Result<()> {
+    let raw = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
+    let mut doc: toml_edit::DocumentMut = raw.parse().context("cannot parse configuration")?;
+    if doc.get("db").is_none() {
+        doc["db"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let db = doc["db"].as_table_like_mut().context("[db] is not a table")?;
+    match unlock {
+        Some(u) => {
+            db.insert("unlock", toml_edit::value(u));
+        }
+        None => {
+            db.remove("unlock");
+        }
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
+}
+
+pub fn remove_node(path: &Path, name: &str) -> Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut doc: toml_edit::DocumentMut = raw.parse()?;
+    let removed = doc.get_mut("nodes").and_then(|n| n.as_table_like_mut()).and_then(|t| t.remove(name));
+    if removed.is_none() {
+        bail!("node '{name}' is not configured");
+    }
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
+}
+
+pub const SAMPLE: &str = r#"# MistARCs client configuration
+#
+# Secrets: write "env:VARIABLE" instead of the value to read it from an
+# environment variable, e.g. password = "env:MISTARCS_IMAP_PASSWORD".
+# Or write "ask" (or "ask:Label") to be prompted for it at runtime, so the
+# secret never sits in this file, e.g. password = "ask".
+
+[defaults]
+# mode = "single"  # privacy | single | team | enterprise
+#                  #   privacy:    remote-only, nothing stored locally
+#                  #   single:     local vault + catalog (default)
+#                  #   team/enterprise: professional storage only (S3, FTP, WebDAV, local/NAS)
+# k = 2            # fragments needed to read a file (default: half of the nodes)
+# nodes = []       # nodes used by `put` without --nodes (default: all nodes)
+# max_ram = "auto" # RAM for uploads and downloads: "auto" = half of the free memory, or e.g. "2GB"
+# probe_min_segments = 10   # files with at least this many segments start with a speed test
+# slow_factor = 3.0         # skip nodes this many times slower than needed
+
+# n = 4                     # nodes per file when put gets no --nodes (default: all)
+
+# Wandering remote database (catalog + master key on the nodes, found with
+# master password + codeword; see `mistarcs db --help`)
+[db]
+# nodes = ["alpha", "beta", "gamma", "delta", "epsilon"]   # must support listing
+# n = 4
+# k = 2
+# remote = false            # true: no local vault/catalog at all
+
+# Plugins: official plugins (installed with MistARCs, e.g. by its apt
+# packages) load automatically. Your own plugins go into your plugin folder
+# (default: `plugins` in the MistARCs home) and load once you activate them
+# with `mistarcs plugins activate <file>` — at your own risk.
+# [plugins]
+# dir = "D:/mistarcs/plugins"   # optional; MISTARCS_PLUGINS_DIR overrides
+# activated = ["storage_mine.dll"]
+
+# SOCKS5 proxy (e.g. Tor) for all network nodes except ftp (which cannot be
+# routed and connects directly). Names are resolved by the proxy; if the proxy
+# is down, routed nodes fail instead of falling back to a direct connection.
+# [proxy]
+# tor = true                # shortcut for socks5 = "127.0.0.1:9050"
+# socks5 = "127.0.0.1:9050"
+# stream_isolation = true   # separate Tor circuit per node
+
+# Development and testing only: allow consumer/experimental node kinds in the
+# team edition (also: environment variable MISTARCS_DEV_ALLOW_ANY_STORAGE=1)
+# [dev]
+# allow_any_storage_class = true
+
+# Options for every node kind:
+#   max_concurrency = 4     # parallel streams the node accepts
+#   throttle_kbps = 1024    # artificial bandwidth limit (testing)
+#   jurisdiction = "DE"     # legal jurisdiction (company seat), used for placement
+#                           # (if unset, guessed offline from region/host; a
+#                           #  guess shows as "DE?" in `node list` — set to confirm)
+#   data_location = "DE"    # where the data is stored, informational
+#   weight = 3              # relative share of fragments in weighted placement
+#                           # (put --shards); default: measured speed, else 1
+#   transform = "video"     # experimental: store every fragment as a video with
+#                           # sound (<key>.avi) whose picture and sound carry it;
+#                           # for storage that keeps files unchanged. Can be
+#                           # switched on or off any time: reading is automatic
+
+# [nodes.disk1]
+# kind = "local"
+# path = "D:/mistarcs/disk1"
+
+# [nodes.s3]
+# kind = "s3"
+# bucket = "my-bucket"
+# region = "eu-central-1"
+# endpoint = "https://s3.eu-central-1.amazonaws.com"
+# access_key_id = "env:MISTARCS_S3_KEY"
+# secret_access_key = "env:MISTARCS_S3_SECRET"
+
+# [nodes.ftp]
+# kind = "ftp"
+# endpoint = "ftps://ftp.example.org:21"
+# user = "mistarcs"
+# password = "env:MISTARCS_FTP_PASSWORD"
+
+# [nodes.sftp]
+# kind = "sftp"
+# host = "sftp.example.org"
+# port = 22
+# user = "mistarcs"
+# password = "env:MISTARCS_SFTP_PASSWORD"   # or: key_file = "C:/keys/id_ed25519"
+# host_key = "SHA256:…"                      # server fingerprint (ssh-keyscan host | ssh-keygen -lf -)
+# root = "mistarcs"
+
+# [nodes.onedrive]
+# kind = "onedrive"
+# client_id = "..."
+# client_secret = "env:MISTARCS_OD_SECRET"
+# refresh_token = "env:MISTARCS_OD_REFRESH"
+
+# [nodes.gdrive]
+# kind = "gdrive"
+# client_id = "..."
+# client_secret = "env:MISTARCS_GD_SECRET"
+# refresh_token = "env:MISTARCS_GD_REFRESH"
+
+# [nodes.dropbox]
+# kind = "dropbox"
+# client_id = "..."
+# client_secret = "env:MISTARCS_DB_SECRET"
+# refresh_token = "env:MISTARCS_DB_REFRESH"
+
+# [nodes.mail]
+# kind = "imap"
+# host = "imap.example.org"
+# user = "me@example.org"
+# password = "env:MISTARCS_IMAP_PASSWORD"
+# folder = "MistARCs"
+
+# [nodes.tg]
+# kind = "telegram"
+# token = "env:MISTARCS_TG_TOKEN"
+# chat_id = "-1001234567890"
+"#;

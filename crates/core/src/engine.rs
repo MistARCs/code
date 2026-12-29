@@ -1,0 +1,2171 @@
+//! The engine: splits files into segments, erasure codes them, distributes the
+//! fragments across nodes and restores, checks, repairs and moves them.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
+use futures::future::join_all;
+use futures::stream::{self, StreamExt};
+use serde::Serialize;
+use tokio::io::AsyncWrite;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::backend::{Backend, Stored, Target};
+use crate::catalog::{Catalog, normalize_path};
+use crate::codec::{encode_segment, restore_all_shards, validate_params};
+use crate::download::{self, DownloadReport};
+use crate::speed::{NodeSpeed, SpeedChart};
+use crate::crypto::{Keys, SecretKey, TAG_LEN, WRAPPED_KEY_LEN, encrypt_segment, hex, random_key, unhex_key, wrap_dek};
+use crate::format::{FragmentHeader, HEADER_LEN, build_fragment, payload as fragment_payload};
+use crate::manifest::{FileManifest, SegmentInfo, ShardInfo};
+
+const RETRIES: u32 = 3;
+/// Most locators handed to a backend's batch deletion at once.
+const DELETE_BATCH: usize = 100;
+const MIN_SEGMENT_SIZE: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+/// A configured storage location: a backend, a stream limit and its measured speed.
+pub struct Node {
+    pub name: String,
+    pub backend: Arc<dyn Backend>,
+    pub streams: usize,
+    limit: Semaphore,
+    pub(crate) speed: std::sync::Mutex<NodeSpeed>,
+}
+
+impl Node {
+    pub fn new(name: impl Into<String>, backend: Arc<dyn Backend>) -> Self {
+        let streams = backend.capabilities().max_concurrency.max(1);
+        Self {
+            name: name.into(),
+            backend,
+            streams,
+            limit: Semaphore::new(streams),
+            speed: std::sync::Mutex::new(NodeSpeed::default()),
+        }
+    }
+
+    pub(crate) fn speed_mut(&self) -> std::sync::MutexGuard<'_, NodeSpeed> {
+        self.speed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Current download estimate in bytes per second.
+    pub fn down_bps(&self) -> Option<f64> {
+        self.speed_mut().down_bps
+    }
+
+    /// Current upload estimate in bytes per second (per stream).
+    pub fn up_bps(&self) -> Option<f64> {
+        self.speed_mut().up_bps
+    }
+
+    /// Stores an object; returns its locator and the backend's hint.
+    pub async fn put(&self, key: &str, data: Bytes) -> Result<Stored> {
+        let _permit = self.limit.acquire().await?;
+        let len = data.len();
+        let started = std::time::Instant::now();
+        let r = with_retry(|| self.backend.put_hinted(key, data.clone())).await;
+        match &r {
+            Ok(_) => self.speed_mut().record_up(len, started.elapsed()),
+            Err(_) => self.speed_mut().record_failure(),
+        }
+        r
+    }
+
+    pub async fn get(&self, locator: &str, hint: Option<&str>) -> Result<Bytes> {
+        let _permit = self.limit.acquire().await?;
+        with_retry(|| self.backend.get_hinted(locator, hint)).await
+    }
+
+    /// Single download attempt without retry, measured for the speed chart.
+    /// Used by the download scheduler, which handles failures itself.
+    pub async fn get_measured(&self, locator: &str, hint: Option<&str>) -> Result<Bytes> {
+        let _permit = self.limit.acquire().await?;
+        let started = std::time::Instant::now();
+        let r = self.backend.get_hinted(locator, hint).await;
+        match &r {
+            Ok(d) => self.speed_mut().record_down(d.len(), started.elapsed()),
+            Err(_) => self.speed_mut().record_failure(),
+        }
+        r
+    }
+
+    pub async fn exists(&self, locator: &str, hint: Option<&str>) -> Result<bool> {
+        let _permit = self.limit.acquire().await?;
+        with_retry(|| self.backend.exists_hinted(locator, hint)).await
+    }
+
+    pub async fn delete(&self, locator: &str, hint: Option<&str>) -> Result<()> {
+        let _permit = self.limit.acquire().await?;
+        with_retry(|| self.backend.delete_hinted(locator, hint)).await
+    }
+
+    /// Deletes several objects with one connection (one request where the
+    /// backend can); the failed ones get single retries. Returns the
+    /// locators that still could not be deleted.
+    pub async fn delete_many(&self, targets: &[Target]) -> Vec<String> {
+        let Ok(_permit) = self.limit.acquire().await else { return targets.iter().map(|t| t.locator.clone()).collect() };
+        let mut left = Vec::new();
+        for (l, _) in self.backend.delete_many(targets).await {
+            let hint = targets.iter().find(|t| t.locator == l).and_then(|t| t.hint.clone());
+            if with_retry(|| self.backend.delete_hinted(&l, hint.as_deref())).await.is_err() {
+                left.push(l);
+            }
+        }
+        left
+    }
+
+    /// All locators on this node, or `None` if the backend cannot list.
+    pub async fn list(&self) -> Result<Option<Vec<String>>> {
+        if !self.backend.capabilities().can_list {
+            return Ok(None);
+        }
+        let _permit = self.limit.acquire().await?;
+        with_retry(|| self.backend.list()).await.map(Some)
+    }
+}
+
+async fn with_retry<T, F, Fut>(mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut attempt = 0;
+    loop {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt + 1 >= RETRIES => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+            }
+        }
+    }
+}
+
+pub(crate) type NodeMap = Arc<BTreeMap<String, Arc<Node>>>;
+
+// ---------------------------------------------------------------------------
+// Options, progress and reports
+
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    /// Upper bound for the plaintext size of one segment.
+    pub segment_size: usize,
+    /// RAM for segments in flight: a download's fragments and finished
+    /// segments not yet written, an upload's encoded segments kept for the
+    /// storages still to send them (bounds how far fast nodes may run ahead).
+    pub ram_budget: usize,
+    /// Files with at least this many segments start with a speed test.
+    pub probe_min_segments: usize,
+    /// Number of leading segments fetched from all nodes as speed test.
+    pub probe_segments: usize,
+    /// A node counts as slow if it is this many times slower than the
+    /// k-th fastest node; slow nodes are only used when needed.
+    pub slow_factor: f64,
+    /// A fragment request near the write position is hedged (requested from
+    /// an additional node) after this multiple of its expected duration.
+    pub hedge_factor: f64,
+    /// Minimum waiting time before a request is hedged.
+    pub hedge_min: Duration,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            segment_size: 4 * 1024 * 1024,
+            ram_budget: 512 * 1024 * 1024,
+            probe_min_segments: 10,
+            probe_segments: 1,
+            slow_factor: 3.0,
+            hedge_factor: 2.5,
+            hedge_min: Duration::from_millis(1500),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Progress {
+    /// An upload or download: segments done and the state of every storage,
+    /// sent after every fragment (and every 200 ms while downloading).
+    Transfer(TransferState),
+    /// Any other long step: `what` names it with its unit, e.g. "check: fragment".
+    Task { what: &'static str, done: u32, total: u32 },
+}
+
+/// What a live table shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferKind {
+    Upload,
+    Download,
+    Delete,
+}
+
+/// One moment of an upload, download or deletion, for a live table.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferState {
+    pub kind: TransferKind,
+    /// segments finished (upload: all fragments stored; download: written);
+    /// fragments handled (delete)
+    pub done: u32,
+    pub total: u32,
+    /// bytes of the file finished so far
+    pub file_bytes: u64,
+    pub elapsed_ms: u64,
+    pub nodes: Vec<(String, NodeTransfer)>,
+}
+
+/// One storage during an upload or download.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct NodeTransfer {
+    pub fragments: usize,
+    /// fragments it gets in total (upload; a download decides as it goes)
+    pub planned: Option<usize>,
+    pub bytes: u64,
+    /// measured speed: bytes/s per stream (upload, download), fragments/s (delete)
+    pub bps: Option<f64>,
+    pub streams: usize,
+    /// fragments that could not be deleted (delete)
+    #[serde(default)]
+    pub failed: usize,
+    /// left out for now because it is too slow (download)
+    pub slow: bool,
+    /// ignored after repeated failures (download)
+    pub dead: bool,
+}
+
+/// What an upload did on every storage.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct UploadReport {
+    pub elapsed_ms: u128,
+    pub nodes: BTreeMap<String, NodeTransfer>,
+}
+
+/// Live counters of one upload, shared by its segment tasks.
+struct UploadLive {
+    progress: Option<ProgressFn>,
+    started: std::time::Instant,
+    total: u32,
+    segment_size: u64,
+    file_size: u64,
+    done: std::sync::atomic::AtomicU32,
+    nodes: std::sync::Mutex<BTreeMap<String, NodeTransfer>>,
+    /// time spent in this upload's requests per node (for its speed)
+    busy: std::sync::Mutex<HashMap<String, Duration>>,
+}
+
+impl UploadLive {
+    fn new(progress: Option<ProgressFn>, nodes: &[Arc<Node>], segments: u32, segment_size: u64, file_size: u64) -> Self {
+        let mut map: BTreeMap<String, NodeTransfer> = BTreeMap::new();
+        for n in nodes {
+            let e = map.entry(n.name.clone()).or_insert_with(|| NodeTransfer { streams: n.streams, planned: Some(0), ..Default::default() });
+            e.planned = e.planned.map(|p| p + segments as usize);
+        }
+        let live = Self {
+            progress,
+            started: std::time::Instant::now(),
+            total: segments,
+            segment_size,
+            file_size,
+            done: Default::default(),
+            nodes: std::sync::Mutex::new(map),
+            busy: Default::default(),
+        };
+        live.send();
+        live
+    }
+
+    /// A fragment is stored; `took` is the time of its request. The speed
+    /// shown is this upload's own: bytes per second of request time (per stream).
+    fn fragment_stored(&self, node: &Node, len: usize, took: Duration) {
+        {
+            let busy = {
+                let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+                let b = busy.entry(node.name.clone()).or_default();
+                *b += took;
+                *b
+            };
+            let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = nodes.get_mut(&node.name) {
+                e.fragments += 1;
+                e.bytes += len as u64;
+                e.bps = Some(e.bytes as f64 / busy.as_secs_f64().max(0.001));
+            }
+        }
+        self.send();
+    }
+
+    fn segment_done(&self) {
+        self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.send();
+    }
+
+    fn send(&self) {
+        let Some(p) = &self.progress else { return };
+        let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
+        let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        p(Progress::Transfer(TransferState {
+            kind: TransferKind::Upload,
+            done,
+            total: self.total,
+            file_bytes: (u64::from(done) * self.segment_size).min(self.file_size),
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            nodes,
+        }));
+    }
+
+    fn report(&self) -> UploadReport {
+        UploadReport { elapsed_ms: self.started.elapsed().as_millis(), nodes: self.nodes.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    }
+}
+
+/// Counts finished items of a step and reports them.
+#[derive(Clone)]
+struct Ticker {
+    f: Option<ProgressFn>,
+    what: &'static str,
+    total: u32,
+    done: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Ticker {
+    fn new(f: Option<ProgressFn>, what: &'static str, total: usize) -> Self {
+        let t = Self { f, what, total: total as u32, done: Arc::default() };
+        if total > 0 {
+            t.send(0);
+        }
+        t
+    }
+
+    fn tick(&self) {
+        let done = self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.send(done);
+    }
+
+    fn send(&self, done: u32) {
+        if let Some(f) = &self.f {
+            f(Progress::Task { what: self.what, done, total: self.total });
+        }
+    }
+}
+
+pub type ProgressFn = Arc<dyn Fn(Progress) + Send + Sync>;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum ShardState {
+    Ok,
+    Missing,
+    Corrupt(String),
+    Unreachable(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShardProblem {
+    pub segment: u32,
+    pub shard: u16,
+    pub node: String,
+    pub state: ShardState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    /// All n shards of every segment are present.
+    Healthy,
+    /// Some shards are missing, but every segment still has at least k.
+    Degraded,
+    /// At least one segment has fewer than k shards: data loss.
+    Lost,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileHealth {
+    pub path: String,
+    pub status: HealthStatus,
+    pub k: u16,
+    pub n: u16,
+    pub segments: usize,
+    pub fragments: usize,
+    /// Lowest number of intact shards over all segments.
+    pub min_available: usize,
+    pub problems: Vec<ShardProblem>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct OpReport {
+    pub done: usize,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct NodeUsage {
+    pub fragments: usize,
+    pub bytes: u64,
+    pub files: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+
+pub struct Engine {
+    nodes: NodeMap,
+    pub catalog: Catalog,
+    pub options: EngineOptions,
+    progress: Option<ProgressFn>,
+    keys: Option<Arc<Keys>>,
+    /// nodes that did not answer during this engine's life (one command)
+    unreachable: Arc<Unreachable>,
+}
+
+/// After this many requests that could not reach a node (each already
+/// retried), the node counts as down for the rest of the command.
+const DEAD_AFTER: u32 = 2;
+
+/// Remembers nodes that cannot be reached, so the remaining fragments on
+/// them are reported at once instead of asking a dead node again and again.
+#[derive(Default)]
+pub(crate) struct Unreachable {
+    strikes: std::sync::Mutex<HashMap<String, (u32, String)>>,
+    answered: std::sync::Mutex<HashSet<String>>,
+}
+
+impl Unreachable {
+    fn strikes(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u32, String)>> {
+        self.strikes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why the node counts as down, if it does.
+    pub(crate) fn down(&self, node: &str) -> Option<String> {
+        self.strikes().get(node).filter(|(n, _)| *n >= DEAD_AFTER).map(|(_, why)| why.clone())
+    }
+
+    pub(crate) fn failed(&self, node: &str, why: &str) {
+        let mut m = self.strikes();
+        let e = m.entry(node.to_string()).or_insert((0, why.to_string()));
+        e.0 += 1;
+    }
+
+    /// Down from the start (known from an earlier command).
+    fn mark_down(&self, node: &str, why: &str) {
+        self.strikes().insert(node.to_string(), (DEAD_AFTER, why.to_string()));
+    }
+
+    /// The node answered: a single failure before was a hiccup.
+    pub(crate) fn answered(&self, node: &str) {
+        {
+            let mut m = self.strikes();
+            if m.get(node).is_some_and(|(n, _)| *n < DEAD_AFTER) {
+                m.remove(node);
+            }
+        }
+        self.answered.lock().unwrap_or_else(|e| e.into_inner()).insert(node.to_string());
+    }
+}
+
+/// Objects on one node that no catalog entry refers to.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeOrphans {
+    pub node: String,
+    /// objects the node listed
+    pub listed: usize,
+    pub orphans: Vec<String>,
+    /// why the node could not be checked
+    pub error: Option<String>,
+}
+
+/// Which nodes were down and which answered during a command.
+#[derive(Debug, Default, Clone)]
+pub struct NodeStates {
+    /// node and why it is down
+    pub down: Vec<(String, String)>,
+    pub answered: Vec<String>,
+}
+
+impl Engine {
+    pub fn new(nodes: Vec<(String, Arc<dyn Backend>)>, catalog: Catalog, options: EngineOptions) -> Self {
+        let map = nodes.into_iter().map(|(name, b)| (name.clone(), Arc::new(Node::new(name, b)))).collect();
+        Self { nodes: Arc::new(map), catalog, options, progress: None, keys: None, unreachable: Arc::default() }
+    }
+
+    pub fn set_progress(&mut self, f: ProgressFn) {
+        self.progress = Some(f);
+    }
+
+    /// Nodes known to be down: not asked during this command.
+    pub fn set_down(&self, nodes: &[(String, String)]) {
+        for (n, why) in nodes {
+            self.unreachable.mark_down(n, why);
+        }
+    }
+
+    /// Nodes found down, and nodes that answered, during this engine's life.
+    pub fn node_states(&self) -> NodeStates {
+        let mut down: Vec<(String, String)> = self.unreachable.strikes().iter().filter(|(_, (n, _))| *n >= DEAD_AFTER).map(|(k, (_, why))| (k.clone(), why.clone())).collect();
+        down.sort();
+        let mut answered: Vec<String> = self.unreachable.answered.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|n| !down.iter().any(|(d, _)| d == *n)).cloned().collect();
+        answered.sort();
+        NodeStates { down, answered }
+    }
+
+    /// Unlocked vault keys; required for writing, repairing and moving.
+    pub fn set_keys(&mut self, keys: Arc<Keys>) {
+        self.keys = Some(keys);
+    }
+
+    fn keys(&self) -> Result<Arc<Keys>> {
+        self.keys.clone().context("the vault is locked")
+    }
+
+    /// Context for rebuilding fragments of an existing file.
+    fn file_ctx(&self, m: &FileManifest) -> Result<FileCtx> {
+        let keys = self.keys()?;
+        let dek = unhex_key(&m.dek).context("invalid data key in catalog")?;
+        Ok(FileCtx {
+            file_id: m.file_id,
+            segment_count: m.segments.len() as u32,
+            file_size: m.size,
+            k: m.k as usize,
+            n: m.n as usize,
+            wrapped_dek: wrap_dek(&keys.content, m.file_id, &dek)?,
+            dek,
+            header_key: keys.header.clone(),
+        })
+    }
+
+    /// Loads persisted speed measurements into the nodes.
+    pub fn load_speeds(&self, chart: &SpeedChart) {
+        for (name, node) in self.nodes.iter() {
+            if let Some(s) = chart.nodes.get(name) {
+                *node.speed_mut() = s.clone();
+            }
+        }
+    }
+
+    /// Current speed measurements of all nodes (to persist them).
+    pub fn speeds(&self) -> SpeedChart {
+        SpeedChart { nodes: self.nodes.iter().map(|(n, node)| (n.clone(), node.speed_mut().clone())).collect() }
+    }
+
+    /// Handles of configured nodes (e.g. for the remote database).
+    pub fn node_handles(&self, names: &[String]) -> Result<Vec<Arc<Node>>> {
+        names.iter().map(|n| self.node(n)).collect()
+    }
+
+    /// Measured download capacity of a node (speed per stream x streams).
+    pub fn capacity(&self, name: &str) -> Option<f64> {
+        let node = self.nodes.get(name)?;
+        node.down_bps().map(|b| b * node.streams as f64)
+    }
+
+    pub fn node_names(&self) -> Vec<String> {
+        self.nodes.keys().cloned().collect()
+    }
+
+    fn node(&self, name: &str) -> Result<Arc<Node>> {
+        self.nodes.get(name).cloned().with_context(|| format!("node '{name}' is not configured"))
+    }
+
+    /// Largest segment that keeps every fragment within all nodes' object size limits.
+    fn effective_segment_size(&self, nodes: &[Arc<Node>], k: usize) -> usize {
+        let mut seg = self.options.segment_size;
+        for node in nodes {
+            if let Some(max) = node.backend.capabilities().max_object_size {
+                let shard_max = (max as usize).saturating_sub(HEADER_LEN) & !1;
+                // the encrypted segment is TAG_LEN bytes longer than the plaintext
+                seg = seg.min((shard_max * k).saturating_sub(TAG_LEN));
+            }
+        }
+        seg.max(MIN_SEGMENT_SIZE)
+    }
+
+    // -- write ---------------------------------------------------------------
+
+    /// Splits a local file and distributes it across `node_names`.
+    /// `n` = number of nodes, any `k` of them are needed to read the file.
+    pub async fn put_file(
+        &mut self,
+        local: &Path,
+        vpath: &str,
+        node_names: &[String],
+        k: usize,
+        overwrite: bool,
+    ) -> Result<(FileManifest, UploadReport)> {
+        let vpath = normalize_path(vpath);
+        self.catalog.check_put(&vpath, overwrite)?;
+        let n = node_names.len();
+        validate_params(k, n)?;
+        // a node may hold several of the n fragments (weighted placement), but
+        // never more than n - k, or losing that one node would drop us below k
+        let mut share: HashMap<&String, usize> = HashMap::new();
+        for name in node_names {
+            *share.entry(name).or_default() += 1;
+        }
+        if let Some((name, count)) = share.iter().find(|(_, c)| **c > n - k) {
+            bail!("node '{name}' would hold {count} of {n} fragments; at most {} are safe (losing it must leave k={k})", n - k);
+        }
+        let nodes: Vec<Arc<Node>> = node_names.iter().map(|x| self.node(x)).collect::<Result<_>>()?;
+
+        let segment_size = self.effective_segment_size(&nodes, k);
+        // kept open for the whole upload; on Windows nobody may write to it meanwhile
+        let file = Arc::new(open_for_upload(local)?);
+        let size = file.metadata()?.len();
+        let segment_count = if size == 0 { 1 } else { size.div_ceil(segment_size as u64) };
+        let segment_count = u32::try_from(segment_count).context("file too large for the segment size")?;
+        let file_id = Uuid::new_v4();
+        let dek = random_key();
+        let keys = self.keys()?;
+        let ctx = Arc::new(FileCtx {
+            file_id,
+            segment_count,
+            file_size: size,
+            k,
+            n,
+            wrapped_dek: wrap_dek(&keys.content, file_id, &dek)?,
+            dek: dek.clone(),
+            header_key: keys.header.clone(),
+        });
+
+        // the work plan: one pass over the file for a checksum per segment
+        // (and of the whole file); every queue checks what it reads against it
+        let plan = {
+            let file = file.clone();
+            tokio::task::spawn_blocking(move || UploadPlan::make(&file, size, segment_size, segment_count)).await??
+        };
+        let file_hash = plan.file_hash.clone();
+        let live = Arc::new(UploadLive::new(self.progress.clone(), &nodes, segment_count, segment_size as u64, size));
+        let source = Arc::new(UploadSource::new(file, ctx.clone(), plan, segment_size, self.options.ram_budget));
+
+        // one queue per storage, in segment order: no storage waits for another;
+        // the encoded segments are shared in RAM as long as the budget allows
+        let jobs: Vec<(String, (u32, usize))> =
+            (0..segment_count).flat_map(|seg| nodes.iter().enumerate().map(move |(i, node)| (node.name.clone(), (seg, i)))).collect();
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let results: Vec<Result<Option<StoredFragment>>> = per_node(&self.nodes, jobs, |(seg, shard)| {
+            let (node, source, live, failed) = (nodes[shard].clone(), source.clone(), live.clone(), failed.clone());
+            async move {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(None); // another fragment failed: the upload is rolled back anyway
+                }
+                let r = store_fragment(&node, &source, &live, seg, shard).await;
+                if r.is_err() {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                r.map(Some)
+            }
+        })
+        .await;
+
+        let mut stored = Vec::new();
+        let mut failure: Option<anyhow::Error> = None;
+        for r in results {
+            match r {
+                Ok(Some(f)) => stored.push(f),
+                Ok(None) => {}
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = failure {
+            // roll back: remove everything that was already uploaded
+            delete_shards(&self.nodes, stored.into_iter().map(|f| f.info).collect(), None).await;
+            return Err(e.context(format!("upload of {vpath} failed, uploaded fragments were removed")));
+        }
+        let mut segments: Vec<SegmentInfo> = (0..segment_count)
+            .map(|index| SegmentInfo { index, len: 0, shard_len: 0, shards: Vec::with_capacity(n) })
+            .collect();
+        for f in stored {
+            let s = &mut segments[f.segment as usize];
+            s.len = f.segment_len as u32;
+            s.shard_len = f.shard_len as u32;
+            s.shards.push(f.info);
+        }
+        for s in &mut segments {
+            s.shards.sort_by_key(|i| i.index);
+        }
+
+        let manifest = FileManifest {
+            file_id,
+            path: vpath.clone(),
+            size,
+            hash: file_hash,
+            k: k as u16,
+            n: n as u16,
+            segment_size: segment_size as u32,
+            dek: hex(dek.as_ref()),
+            created_unix: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            segments,
+        };
+
+        let replaced = self.catalog.put(manifest.clone())?;
+        self.catalog.save()?;
+        // the old content goes only if no other entry (a copy) still uses it
+        if let Some(old) = replaced.filter(|u| u.orphaned) {
+            delete_shards(&self.nodes, old.manifest.segments.into_iter().flat_map(|s| s.shards).collect(), None).await;
+        }
+        Ok((manifest, live.report()))
+    }
+
+    // -- read ----------------------------------------------------------------
+
+    /// Restores a file to a local path. Writes to `<out>.part` first and only
+    /// renames after the complete file checksum matched.
+    pub async fn get_file(&self, vpath: &str, out: &Path) -> Result<(FileManifest, DownloadReport)> {
+        let m = self.lookup(vpath)?;
+        let report = self.restore_to_file(&m, out).await?;
+        Ok((m, report))
+    }
+
+    /// Streams a restored file into any writer (e.g. stdout).
+    pub async fn get_to_writer<W: AsyncWrite + Unpin>(&self, vpath: &str, w: &mut W) -> Result<(FileManifest, DownloadReport)> {
+        let m = self.lookup(vpath)?;
+        let report = self.restore(&m, w).await?;
+        Ok((m, report))
+    }
+
+    fn lookup(&self, vpath: &str) -> Result<FileManifest> {
+        self.catalog.get(vpath).with_context(|| format!("{} not found", normalize_path(vpath)))
+    }
+
+    /// Restores a file described by a manifest (from the catalog or from a
+    /// manifest file) to a local path, atomically via `<out>.part`.
+    pub async fn restore_to_file(&self, m: &FileManifest, out: &Path) -> Result<DownloadReport> {
+        let part = PathBuf::from(format!("{}.part", out.display()));
+        let mut f = tokio::fs::File::create(&part)
+            .await
+            .with_context(|| format!("cannot create {}", part.display()))?;
+        let result = self.restore(m, &mut f).await;
+        drop(f);
+        match result {
+            Ok(r) => {
+                tokio::fs::rename(&part, out).await.context("cannot move restored file into place")?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Restores a file described by a manifest into a writer using the
+    /// dynamic download scheduler. Needs no vault: the manifest carries the
+    /// data key. The complete-file checksum is verified at the end.
+    pub async fn restore<W: AsyncWrite + Unpin>(&self, m: &FileManifest, w: &mut W) -> Result<DownloadReport> {
+        // nodes known to be down are left out from the start
+        let down: HashSet<String> = self.nodes.keys().filter(|n| self.unreachable.down(n).is_some()).cloned().collect();
+        let r = download::run(self.nodes.clone(), m, &self.options, w, self.progress.clone(), &down).await;
+        if let Ok(report) = &r {
+            for (name, nd) in &report.nodes {
+                if nd.fragments > 0 {
+                    self.unreachable.answered(name);
+                } else if nd.dead && !down.contains(name) {
+                    self.unreachable.mark_down(name, "did not answer during a download");
+                }
+            }
+        }
+        r
+    }
+
+    // -- check ---------------------------------------------------------------
+
+    /// Checks presence (or with `deep`, integrity) of every fragment of a file.
+    pub async fn check_file(&self, vpath: &str, deep: bool) -> Result<FileHealth> {
+        let m = self.catalog.get(vpath).with_context(|| format!("{} not found", normalize_path(vpath)))?;
+        let mut jobs = Vec::new();
+        for seg in &m.segments {
+            for sh in &seg.shards {
+                jobs.push((seg.index, sh.clone()));
+            }
+        }
+        let nodes = self.nodes.clone();
+        let ticker = Ticker::new(self.progress.clone(), if deep { "check (deep): fragment" } else { "check: fragment" }, jobs.len());
+        let jobs = jobs.into_iter().map(|(seg, sh)| (sh.node.clone(), (seg, sh))).collect();
+        let results: Vec<(u32, ShardInfo, ShardState)> = per_node(&nodes, jobs, |(seg, sh)| {
+            let (nodes, ticker, down) = (nodes.clone(), ticker.clone(), self.unreachable.clone());
+            async move {
+                let state = check_shard(&nodes, &sh, deep, &down).await;
+                ticker.tick();
+                (seg, sh, state)
+            }
+        })
+        .await;
+
+        Ok(file_health(&m, results))
+    }
+
+    /// Checks the presence of every fragment of many files with one listing
+    /// per storage instead of one request per fragment. Storages that cannot
+    /// list (e.g. Telegram) are asked fragment by fragment.
+    pub async fn check_files_quick(&self, vpaths: &[String]) -> Result<Vec<FileHealth>> {
+        let mut manifests = Vec::new();
+        for p in vpaths {
+            manifests.push(self.catalog.get(p).with_context(|| format!("{} not found", normalize_path(p)))?);
+        }
+        let used: BTreeMap<String, Arc<Node>> = manifests
+            .iter()
+            .flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter()))
+            .filter_map(|sh| self.nodes.get(&sh.node).map(|n| (sh.node.clone(), n.clone())))
+            .collect();
+
+        let ticker = Ticker::new(self.progress.clone(), "check (quick): storage", used.len());
+        type Listing = std::result::Result<Option<HashSet<String>>, String>;
+        let listings: HashMap<String, Listing> = join_all(used.into_iter().map(|(name, node)| {
+            let (ticker, down) = (ticker.clone(), self.unreachable.clone());
+            async move {
+                // a node that is down is not asked
+                let r = match down.down(&name) {
+                    Some(why) => Err(why),
+                    None => {
+                        let r = node.list().await.map(|o| o.map(|v| v.into_iter().collect())).map_err(|e| format!("{e:#}"));
+                        match &r {
+                            // a whole listing failed (retried): the node is down
+                            Err(why) => down.mark_down(&name, why),
+                            Ok(_) => down.answered(&name),
+                        }
+                        r
+                    }
+                };
+                ticker.tick();
+                (name, r)
+            }
+        }))
+        .await
+        .into_iter()
+        .collect();
+
+        // the listings answer most fragments; the rest is asked one by one
+        let mut results: Vec<Vec<(u32, ShardInfo, ShardState)>> = vec![Vec::new(); manifests.len()];
+        let mut single = Vec::new();
+        for (i, m) in manifests.iter().enumerate() {
+            for seg in &m.segments {
+                for sh in &seg.shards {
+                    match listings.get(&sh.node) {
+                        Some(Ok(Some(set))) => {
+                            let state = if set.contains(&sh.locator) { ShardState::Ok } else { ShardState::Missing };
+                            results[i].push((seg.index, sh.clone(), state));
+                        }
+                        Some(Err(e)) => results[i].push((seg.index, sh.clone(), ShardState::Unreachable(e.clone()))),
+                        Some(Ok(None)) | None => single.push((i, seg.index, sh.clone())),
+                    }
+                }
+            }
+        }
+        let nodes = self.nodes.clone();
+        let ticker = Ticker::new(self.progress.clone(), "check: fragment", single.len());
+        let single = single.into_iter().map(|(i, seg, sh)| (sh.node.clone(), (i, seg, sh))).collect();
+        let checked: Vec<(usize, u32, ShardInfo, ShardState)> = per_node(&nodes, single, |(i, seg, sh)| {
+            let (nodes, ticker, down) = (nodes.clone(), ticker.clone(), self.unreachable.clone());
+            async move {
+                let state = check_shard(&nodes, &sh, false, &down).await;
+                ticker.tick();
+                (i, seg, sh, state)
+            }
+        })
+        .await;
+        for (i, seg, sh, state) in checked {
+            results[i].push((seg, sh, state));
+        }
+        Ok(manifests.iter().zip(results).map(|(m, r)| file_health(m, r)).collect())
+    }
+
+    // -- repair --------------------------------------------------------------
+
+    /// Recreates missing or corrupt fragments from the remaining ones.
+    /// `replace` maps a dead node to the node that receives its fragments;
+    /// fragments of nodes not in the map are rewritten to the same node.
+    pub async fn repair_file(&mut self, vpath: &str, replace: &HashMap<String, String>, deep: bool) -> Result<OpReport> {
+        let health = self.check_file(vpath, deep).await?;
+        self.repair_checked(health, replace).await
+    }
+
+    /// Repairs what an earlier check found (e.g. `check_files_quick`).
+    pub async fn repair_checked(&mut self, health: FileHealth, replace: &HashMap<String, String>) -> Result<OpReport> {
+        let path = health.path.clone();
+        let vpath = path.as_str();
+        if health.problems.is_empty() {
+            return Ok(OpReport::default());
+        }
+        ensure!(health.status != HealthStatus::Lost, "{}: too many fragments lost, the file cannot be repaired", health.path);
+
+        let mut by_segment: BTreeMap<u32, Vec<ShardProblem>> = BTreeMap::new();
+        for p in health.problems {
+            by_segment.entry(p.segment).or_default().push(p);
+        }
+        self.apply_repairs(vpath, by_segment, replace).await
+    }
+
+    /// Rebuilds specific shards already known to be missing or corrupt (e.g.
+    /// from a download's read-repair), without re-checking the whole file.
+    pub async fn rebuild_shards(&mut self, vpath: &str, bad: &[(u32, u16)]) -> Result<OpReport> {
+        let m = self.catalog.get(vpath).with_context(|| format!("{} not found", normalize_path(vpath)))?;
+        let mut by_segment: BTreeMap<u32, Vec<ShardProblem>> = BTreeMap::new();
+        for &(seg, shard) in bad {
+            if let Some(node) =
+                m.segments.get(seg as usize).and_then(|s| s.shards.iter().find(|sh| sh.index == shard)).map(|sh| sh.node.clone())
+            {
+                by_segment.entry(seg).or_default().push(ShardProblem { segment: seg, shard, node, state: ShardState::Missing });
+            }
+        }
+        if by_segment.is_empty() {
+            return Ok(OpReport::default());
+        }
+        self.apply_repairs(vpath, by_segment, &HashMap::new()).await
+    }
+
+    /// Heals a known set of problem shards (e.g. from a scan), including
+    /// deleting corrupt leftovers, and updates the catalog.
+    pub async fn heal(&mut self, vpath: &str, problems: Vec<ShardProblem>) -> Result<OpReport> {
+        if problems.is_empty() {
+            return Ok(OpReport::default());
+        }
+        let mut by_segment: BTreeMap<u32, Vec<ShardProblem>> = BTreeMap::new();
+        for p in problems {
+            by_segment.entry(p.segment).or_default().push(p);
+        }
+        self.apply_repairs(vpath, by_segment, &HashMap::new()).await
+    }
+
+    /// Rebuilds the given problem shards from the surviving fragments, uploads
+    /// the replacements and updates the catalog.
+    async fn apply_repairs(
+        &mut self,
+        vpath: &str,
+        by_segment: BTreeMap<u32, Vec<ShardProblem>>,
+        replace: &HashMap<String, String>,
+    ) -> Result<OpReport> {
+        let mut report = OpReport::default();
+        let mut m = self.catalog.get(vpath).with_context(|| format!("{} not found", normalize_path(vpath)))?;
+        let ctx = Arc::new(self.file_ctx(&m)?);
+        let ticker = Ticker::new(self.progress.clone(), "repair: segment", by_segment.len());
+        let replace = Arc::new(replace.clone());
+
+        // segments are repaired in parallel; each node's stream limit still holds
+        let jobs: Vec<_> = by_segment
+            .into_iter()
+            .map(|(seg_index, probs)| {
+                let seg = m.segments[seg_index as usize].clone();
+                let (nodes, ctx, replace, ticker) = (self.nodes.clone(), ctx.clone(), replace.clone(), ticker.clone());
+                async move {
+                    let r = repair_segment(nodes, ctx, seg_index, seg, probs, &replace).await;
+                    ticker.tick();
+                    (seg_index, r)
+                }
+            })
+            .collect();
+        let results: Vec<(u32, SegmentRepair)> = stream::iter(jobs).buffer_unordered(REPAIR_PARALLEL).collect().await;
+
+        for (seg_index, r) in results {
+            for info in r.replaced {
+                let shard = info.index as usize;
+                m.segments[seg_index as usize].shards[shard] = info;
+                report.done += 1;
+            }
+            report.failed.extend(r.failed);
+        }
+
+        self.catalog.update_content(m)?;
+        self.catalog.save()?;
+        Ok(report)
+    }
+
+    // -- move ----------------------------------------------------------------
+
+    /// Moves all fragments from node `from` to node `to`, optionally limited to
+    /// files below `prefix`. If a fragment cannot be read from `from`, it is
+    /// reconstructed from the other shards.
+    pub async fn move_fragments(&mut self, from: &str, to: &str, prefix: &str, allow_colocate: bool) -> Result<OpReport> {
+        ensure!(from != to, "source and target node are the same");
+        let target = self.node(to)?;
+        let source = self.nodes.get(from).cloned(); // may be removed from config already
+        // one path per content: a copy shares the fragments
+        let paths: Vec<String> = self.catalog.content_paths(prefix);
+        let mut report = OpReport::default();
+        let count = paths
+            .iter()
+            .filter_map(|p| self.catalog.get(p))
+            .flat_map(|m| m.segments.into_iter().flat_map(|s| s.shards.into_iter()))
+            .filter(|s| s.node == from)
+            .count();
+        let ticker = Ticker::new(self.progress.clone(), "move: fragment", count);
+
+        for path in paths {
+            let mut m = self.catalog.get(&path).expect("listed");
+            let ctx = self.file_ctx(&m)?;
+            let mut changed = false;
+
+            for si in 0..m.segments.len() {
+                let seg = m.segments[si].clone();
+                for sh in seg.shards.iter().filter(|s| s.node == from) {
+                    ticker.tick();
+                    let label = format!("{path} segment {} shard {}", seg.index, sh.index);
+                    if !allow_colocate && seg.shards.iter().any(|s| s.node == to) {
+                        report.failed.push(format!("{label}: '{to}' already holds a shard of this segment"));
+                        continue;
+                    }
+                    // 1) read the fragment directly, 2) otherwise rebuild it
+                    let direct = match &source {
+                        Some(src) => src
+                            .get(&sh.locator, sh.hint.as_deref())
+                            .await
+                            .ok()
+                            .filter(|d| blake3::hash(d).to_hex().as_str() == sh.hash),
+                        None => None,
+                    };
+                    let (frag, hash) = match direct {
+                        Some(d) => (d.to_vec(), sh.hash.clone()),
+                        None => {
+                            let skip = HashSet::from([sh.index]);
+                            match fetch_slots(self.nodes.clone(), ctx.k, ctx.n, &seg, &skip).await {
+                                Ok(slots) => {
+                                    let (k, n) = (ctx.k, ctx.n);
+                                    let all = tokio::task::spawn_blocking(move || restore_all_shards(&slots, k, n)).await??;
+                                    make_fragment(&ctx, seg.index, seg.len as usize, sh.index as usize, &all[sh.index as usize])?
+                                }
+                                Err(e) => {
+                                    report.failed.push(format!("{label}: {e:#}"));
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let stored = match target.put(&Uuid::new_v4().to_string(), Bytes::from(frag)).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            report.failed.push(format!("{label}: upload to '{to}' failed: {e:#}"));
+                            continue;
+                        }
+                    };
+                    if !matches!(target.exists(&stored.locator, stored.hint.as_deref()).await, Ok(true)) {
+                        report.failed.push(format!("{label}: fragment not visible on '{to}' after upload"));
+                        continue;
+                    }
+                    m.segments[si].shards[sh.index as usize] =
+                        ShardInfo { index: sh.index, node: to.to_string(), locator: stored.locator, hash, hint: stored.hint };
+                    if let Some(src) = &source {
+                        let _ = src.delete(&sh.locator, sh.hint.as_deref()).await;
+                    }
+                    changed = true;
+                    report.done += 1;
+                }
+            }
+            if changed {
+                self.catalog.update_content(m)?;
+                self.catalog.save()?;
+            }
+        }
+        Ok(report)
+    }
+
+    // -- misc ----------------------------------------------------------------
+
+    /// Deletes a file; its fragments go too unless a copy still uses them
+    /// (best effort on unreachable nodes). Returns the failed deletions.
+    pub async fn delete_file(&mut self, vpath: &str) -> Result<usize> {
+        let u = self.catalog.unlink(vpath)?;
+        let failed = if u.orphaned { self.delete_fragments(&u.manifest).await } else { 0 };
+        self.catalog.save()?;
+        Ok(failed)
+    }
+
+    /// Deletes all fragments of a file without touching the catalog
+    /// (best effort). Returns the number of failed deletions.
+    pub async fn delete_fragments(&self, m: &FileManifest) -> usize {
+        self.delete_contents(std::slice::from_ref(m)).await.failed
+    }
+
+    /// Deletes the fragments of several contents in one go (best effort),
+    /// with a live state per node.
+    pub async fn delete_contents(&self, contents: &[FileManifest]) -> DeleteReport {
+        let shards: Vec<ShardInfo> = contents.iter().flat_map(|m| m.segments.iter().flat_map(|s| s.shards.clone())).collect();
+        let live = DeleteLive::new(self.progress.clone(), &self.nodes, &shards);
+        let failed = delete_shards(&self.nodes, shards, Some(&live)).await;
+        live.report(failed)
+    }
+
+    /// Objects on the given nodes that no catalog entry refers to: each node
+    /// is listed once. `keep` holds names that are not orphans even though the
+    /// catalog does not know them (the wandering database's fragments).
+    pub async fn orphans(&self, names: &[String], keep: &HashSet<String>) -> Vec<NodeOrphans> {
+        let mut known: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for m in self.catalog.tree().contents() {
+            for seg in &m.segments {
+                for sh in &seg.shards {
+                    known.entry(sh.node.as_str()).or_default().insert(sh.locator.as_str());
+                }
+            }
+        }
+        let ticker = Ticker::new(self.progress.clone(), "orphans: storage", names.len());
+        join_all(names.iter().map(|name| {
+            let (ticker, node, known) = (ticker.clone(), self.nodes.get(name).cloned(), known.get(name.as_str()));
+            async move {
+                let mut out = NodeOrphans { node: name.clone(), listed: 0, orphans: Vec::new(), error: None };
+                match node {
+                    None => out.error = Some("not configured".into()),
+                    Some(node) => match node.list().await {
+                        Ok(Some(objects)) => {
+                            out.listed = objects.len();
+                            out.orphans = objects
+                                .into_iter()
+                                .filter(|o| !known.is_some_and(|k| k.contains(o.as_str())) && !keep.contains(o))
+                                .collect();
+                            out.orphans.sort();
+                        }
+                        Ok(None) => out.error = Some("this storage cannot list its objects".into()),
+                        Err(e) => out.error = Some(format!("{e:#}")),
+                    },
+                }
+                ticker.tick();
+                out
+            }
+        }))
+        .await
+    }
+
+    /// Deletes objects found by [`Engine::orphans`], with the live table.
+    pub async fn delete_orphans(&self, found: &[NodeOrphans]) -> DeleteReport {
+        let shards: Vec<ShardInfo> = found
+            .iter()
+            .flat_map(|f| {
+                f.orphans.iter().map(|o| ShardInfo { index: 0, node: f.node.clone(), locator: o.clone(), hash: String::new(), hint: None })
+            })
+            .collect();
+        let live = DeleteLive::new(self.progress.clone(), &self.nodes, &shards);
+        let failed = delete_shards(&self.nodes, shards, Some(&live)).await;
+        live.report(failed)
+    }
+
+    /// Fragment count and bytes per node according to the catalog.
+    pub fn node_usage(&self) -> BTreeMap<String, NodeUsage> {
+        let mut out: BTreeMap<String, NodeUsage> =
+            self.nodes.keys().map(|k| (k.clone(), NodeUsage::default())).collect();
+        for m in self.catalog.tree().contents() {
+            let mut seen = HashSet::new();
+            for seg in &m.segments {
+                for sh in &seg.shards {
+                    let u = out.entry(sh.node.clone()).or_default();
+                    u.fragments += 1;
+                    u.bytes += (HEADER_LEN + seg.shard_len as usize) as u64;
+                    if seen.insert(sh.node.clone()) {
+                        u.files += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Writes, reads back and deletes a small test object on a node.
+    pub async fn probe_node(&self, name: &str) -> Result<Duration> {
+        probe(self.node(name)?.backend.as_ref()).await
+    }
+}
+
+/// Writes, reads back and deletes a small test object on a backend.
+pub async fn probe(backend: &dyn Backend) -> Result<Duration> {
+    let started = std::time::Instant::now();
+    let payload = Bytes::from(format!("mistarcs probe {}", Uuid::new_v4()));
+    let loc = backend.put(&format!("probe-{}", Uuid::new_v4()), payload.clone()).await.context("write failed")?;
+    let back = backend.get(&loc).await.context("read failed")?;
+    ensure!(back == payload, "read back different data");
+    backend.delete(&loc).await.context("delete failed")?;
+    Ok(started.elapsed())
+}
+
+// ---------------------------------------------------------------------------
+// helpers (free functions so futures do not borrow the engine)
+
+/// Segments repaired at the same time.
+const REPAIR_PARALLEL: usize = 8;
+
+#[derive(Default)]
+struct SegmentRepair {
+    replaced: Vec<ShardInfo>,
+    failed: Vec<String>,
+}
+
+/// Rebuilds the problem shards of one segment from the surviving fragments
+/// and uploads them. Corrupt leftovers are deleted (best effort).
+async fn repair_segment(
+    nodes: NodeMap,
+    ctx: Arc<FileCtx>,
+    seg_index: u32,
+    seg: SegmentInfo,
+    probs: Vec<ShardProblem>,
+    replace: &HashMap<String, String>,
+) -> SegmentRepair {
+    let mut out = SegmentRepair::default();
+    let skip: HashSet<u16> = probs.iter().map(|p| p.shard).collect();
+    let all = match fetch_slots(nodes.clone(), ctx.k, ctx.n, &seg, &skip).await {
+        Ok(slots) => {
+            let (k, n) = (ctx.k, ctx.n);
+            match tokio::task::spawn_blocking(move || restore_all_shards(&slots, k, n)).await {
+                Ok(Ok(all)) => all,
+                Ok(Err(e)) => {
+                    out.failed.push(format!("segment {seg_index}: {e:#}"));
+                    return out;
+                }
+                Err(e) => {
+                    out.failed.push(format!("segment {seg_index}: {e}"));
+                    return out;
+                }
+            }
+        }
+        Err(e) => {
+            out.failed.push(format!("segment {seg_index}: {e:#}"));
+            return out;
+        }
+    };
+
+    for p in probs {
+        let target_name = replace.get(&p.node).cloned().unwrap_or_else(|| p.node.clone());
+        if seg.shards.iter().any(|s| s.node == target_name && s.index != p.shard) {
+            out.failed.push(format!(
+                "segment {seg_index} shard {}: node '{target_name}' already holds another shard of this segment",
+                p.shard
+            ));
+            continue;
+        }
+        let Some(target) = nodes.get(&target_name).cloned() else {
+            out.failed.push(format!("segment {seg_index} shard {}: node '{target_name}' is not configured", p.shard));
+            continue;
+        };
+        let (frag, hash) = match make_fragment(&ctx, seg_index, seg.len as usize, p.shard as usize, &all[p.shard as usize]) {
+            Ok(f) => f,
+            Err(e) => {
+                out.failed.push(format!("segment {seg_index} shard {}: {e:#}", p.shard));
+                continue;
+            }
+        };
+        match target.put(&Uuid::new_v4().to_string(), Bytes::from(frag)).await {
+            Ok(stored) => {
+                let old = &seg.shards[p.shard as usize];
+                // a corrupt fragment may still exist: remove it (best effort)
+                if matches!(p.state, ShardState::Corrupt(_))
+                    && let Some(n) = nodes.get(&old.node)
+                {
+                    let _ = n.delete(&old.locator, old.hint.as_deref()).await;
+                }
+                out.replaced.push(ShardInfo { index: p.shard, node: target_name, locator: stored.locator, hash, hint: stored.hint });
+            }
+            Err(e) => out.failed.push(format!("segment {seg_index} shard {} -> '{target_name}': {e:#}", p.shard)),
+        }
+    }
+    out
+}
+
+struct FileCtx {
+    file_id: Uuid,
+    segment_count: u32,
+    file_size: u64,
+    k: usize,
+    n: usize,
+    dek: SecretKey,
+    wrapped_dek: [u8; WRAPPED_KEY_LEN],
+    header_key: SecretKey,
+}
+
+/// Builds a fragment object and returns it with its hex BLAKE3 hash.
+fn make_fragment(ctx: &FileCtx, segment_index: u32, segment_len: usize, shard_index: usize, payload: &[u8]) -> Result<(Vec<u8>, String)> {
+    let header = FragmentHeader {
+        flags: 0,
+        file_id: ctx.file_id,
+        segment_index,
+        segment_count: ctx.segment_count,
+        shard_index: shard_index as u16,
+        k: ctx.k as u16,
+        n: ctx.n as u16,
+        segment_len: segment_len as u32,
+        shard_len: payload.len() as u32,
+        file_size: ctx.file_size,
+        payload_hash: *blake3::hash(payload).as_bytes(),
+        wrapped_dek: ctx.wrapped_dek,
+    };
+    let frag = build_fragment(&ctx.header_key, &header, payload)?;
+    let hash = blake3::hash(&frag).to_hex().to_string();
+    Ok((frag, hash))
+}
+
+/// Opens the file to upload. On Windows nobody else may write to it while
+/// it is open, and a file another program has open for writing is refused.
+fn open_for_upload(path: &Path) -> Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                anyhow::anyhow!("{} is open for writing in another program; close it and try again", path.display())
+            } else {
+                anyhow::Error::new(e).context(format!("cannot open {}", path.display()))
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))
+    }
+}
+
+/// Reads exactly `buf.len()` bytes at `offset` (several readers at once).
+fn read_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// What an upload knows before it starts: a checksum per segment and of the
+/// whole file, from one pass over the file.
+struct UploadPlan {
+    segment_hashes: Vec<blake3::Hash>,
+    file_hash: String,
+}
+
+impl UploadPlan {
+    fn make(file: &std::fs::File, size: u64, segment_size: usize, count: u32) -> Result<Self> {
+        let mut whole = blake3::Hasher::new();
+        let mut buf = vec![0u8; segment_size];
+        let mut segment_hashes = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let (offset, len) = segment_span(index, segment_size, size);
+            read_at(file, offset, &mut buf[..len]).context("read error")?;
+            segment_hashes.push(blake3::hash(&buf[..len]));
+            whole.update(&buf[..len]);
+        }
+        Ok(Self { segment_hashes, file_hash: whole.finalize().to_hex().to_string() })
+    }
+}
+
+/// Offset and length of a segment in the file.
+fn segment_span(index: u32, segment_size: usize, size: u64) -> (u64, usize) {
+    let offset = u64::from(index) * segment_size as u64;
+    (offset, size.saturating_sub(offset).min(segment_size as u64) as usize)
+}
+
+/// A segment encrypted and erasure coded: the payload of every shard.
+struct Encoded {
+    segment_len: usize,
+    shards: Vec<Vec<u8>>,
+}
+
+impl Encoded {
+    fn bytes(&self) -> usize {
+        self.shards.iter().map(Vec::len).sum()
+    }
+}
+
+/// The file being uploaded and the encoded segments the storage queues
+/// share. A segment stays in RAM until every queue has sent its fragment of
+/// it, as long as `budget` allows; beyond that the oldest are dropped, and a
+/// queue that comes later reads and encodes its segment once more.
+struct UploadSource {
+    file: Arc<std::fs::File>,
+    ctx: Arc<FileCtx>,
+    plan: UploadPlan,
+    segment_size: usize,
+    budget: usize,
+    cache: std::sync::Mutex<SourceCache>,
+}
+
+struct SourceCache {
+    slots: BTreeMap<u32, CacheSlot>,
+    bytes: usize,
+    /// fragments of every segment not stored yet
+    left: Vec<usize>,
+}
+
+struct CacheSlot {
+    cell: Arc<tokio::sync::OnceCell<Arc<Encoded>>>,
+    bytes: usize,
+}
+
+impl UploadSource {
+    fn new(file: Arc<std::fs::File>, ctx: Arc<FileCtx>, plan: UploadPlan, segment_size: usize, budget: usize) -> Self {
+        let left = vec![ctx.n; ctx.segment_count as usize];
+        Self { file, ctx, plan, segment_size, budget, cache: std::sync::Mutex::new(SourceCache { slots: BTreeMap::new(), bytes: 0, left }) }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, SourceCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The encoded segment: from RAM, or read, checked and encoded now.
+    async fn segment(self: &Arc<Self>, index: u32) -> Result<Arc<Encoded>> {
+        let cell = self.cache().slots.entry(index).or_insert_with(|| CacheSlot { cell: Arc::new(tokio::sync::OnceCell::new()), bytes: 0 }).cell.clone();
+        let mut made = false;
+        let encoded = cell
+            .get_or_try_init(|| {
+                made = true;
+                let me = self.clone();
+                async move { tokio::task::spawn_blocking(move || me.encode(index)).await?.map(Arc::new) }
+            })
+            .await?
+            .clone();
+        if made {
+            let mut c = self.cache();
+            if let Some(slot) = c.slots.get_mut(&index).filter(|s| Arc::ptr_eq(&s.cell, &cell)) {
+                slot.bytes = encoded.bytes();
+                c.bytes += encoded.bytes();
+            }
+            // over budget: drop the oldest segments (only slow queues still need them)
+            while c.bytes > self.budget {
+                let Some(old) = c.slots.iter().find(|(i, s)| **i != index && s.cell.initialized()).map(|(i, _)| *i) else { break };
+                let gone = c.slots.remove(&old).map(|s| s.bytes).unwrap_or(0);
+                c.bytes -= gone;
+            }
+        }
+        Ok(encoded)
+    }
+
+    /// One fragment of a segment is stored; true when it was the last one.
+    fn fragment_stored(&self, index: u32) -> bool {
+        let mut c = self.cache();
+        let left = &mut c.left[index as usize];
+        *left = left.saturating_sub(1);
+        if *left > 0 {
+            return false;
+        }
+        if let Some(slot) = c.slots.remove(&index) {
+            c.bytes -= slot.bytes;
+        }
+        true
+    }
+
+    /// Reads a segment, checks it against the plan, encrypts and encodes it.
+    fn encode(&self, index: u32) -> Result<Encoded> {
+        let (offset, len) = segment_span(index, self.segment_size, self.ctx.file_size);
+        let mut data = vec![0u8; len];
+        read_at(&self.file, offset, &mut data).context("read error")?;
+        ensure!(blake3::hash(&data) == self.plan.segment_hashes[index as usize], "the file changed during the upload (segment {index})");
+        let c = &self.ctx;
+        // encrypt first, then erasure code: every fragment only holds ciphertext
+        let ct = encrypt_segment(&c.dek, c.file_id, index, c.segment_count, c.file_size, &data)?;
+        Ok(Encoded { segment_len: len, shards: encode_segment(&ct, c.k, c.n)? })
+    }
+}
+
+/// A fragment stored on its node.
+struct StoredFragment {
+    segment: u32,
+    segment_len: usize,
+    shard_len: usize,
+    info: ShardInfo,
+}
+
+/// Builds fragment `shard` of segment `seg` and stores it on `node`.
+async fn store_fragment(node: &Arc<Node>, source: &Arc<UploadSource>, live: &UploadLive, seg: u32, shard: usize) -> Result<StoredFragment> {
+    let encoded = source.segment(seg).await?;
+    let payload = &encoded.shards[shard];
+    let (frag, hash) = make_fragment(&source.ctx, seg, encoded.segment_len, shard, payload)?;
+    let (segment_len, shard_len) = (encoded.segment_len, payload.len());
+    drop(encoded);
+    let len = frag.len();
+    let started = std::time::Instant::now();
+    let stored = node
+        .put(&Uuid::new_v4().to_string(), Bytes::from(frag))
+        .await
+        .with_context(|| format!("segment {seg}: upload to node '{}' failed", node.name))?;
+    live.fragment_stored(node, len, started.elapsed());
+    if source.fragment_stored(seg) {
+        live.segment_done();
+    }
+    Ok(StoredFragment { segment: seg, segment_len, shard_len, info: ShardInfo { index: shard as u16, node: node.name.clone(), locator: stored.locator, hash, hint: stored.hint } })
+}
+
+/// Downloads one shard and checks it against the catalog hash, which pins
+/// the exact fragment bytes. Returns its index and payload.
+async fn fetch_shard(nodes: NodeMap, sh: ShardInfo) -> Result<(usize, Vec<u8>)> {
+    let node = nodes.get(&sh.node).with_context(|| format!("node '{}' is not configured", sh.node))?;
+    let data = node.get(&sh.locator, sh.hint.as_deref()).await.with_context(|| format!("node '{}'", sh.node))?;
+    ensure!(blake3::hash(&data).to_hex().as_str() == sh.hash, "node '{}': fragment checksum mismatch", sh.node);
+    Ok((sh.index as usize, fragment_payload(&data)?.to_vec()))
+}
+
+/// Collects at least `k` valid shards of a segment, data shards first.
+async fn fetch_slots(
+    nodes: NodeMap,
+    k: usize,
+    n: usize,
+    seg: &SegmentInfo,
+    skip: &HashSet<u16>,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut candidates: VecDeque<ShardInfo> = {
+        let mut v: Vec<ShardInfo> = seg.shards.iter().filter(|s| !skip.contains(&s.index)).cloned().collect();
+        v.sort_by_key(|s| s.index);
+        v.into()
+    };
+    let mut slots: Vec<Option<Vec<u8>>> = vec![None; n];
+    let mut have = 0;
+    let mut errors = Vec::new();
+    while have < k {
+        if candidates.is_empty() {
+            bail!(
+                "segment {}: only {have} of {k} required fragments readable ({})",
+                seg.index,
+                errors.join("; ")
+            );
+        }
+        let batch: Vec<ShardInfo> = (0..(k - have).min(candidates.len())).filter_map(|_| candidates.pop_front()).collect();
+        let results = join_all(batch.into_iter().map(|sh| fetch_shard(nodes.clone(), sh))).await;
+        for r in results {
+            match r {
+                Ok((i, payload)) => {
+                    slots[i] = Some(payload);
+                    have += 1;
+                }
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+    }
+    Ok(slots)
+}
+
+/// Turns per-fragment states into the health of one file.
+fn file_health(m: &FileManifest, results: Vec<(u32, ShardInfo, ShardState)>) -> FileHealth {
+    let mut bad_per_segment: HashMap<u32, usize> = HashMap::new();
+    let mut problems = Vec::new();
+    for (seg, sh, state) in results {
+        if state != ShardState::Ok {
+            *bad_per_segment.entry(seg).or_default() += 1;
+            problems.push(ShardProblem { segment: seg, shard: sh.index, node: sh.node, state });
+        }
+    }
+    problems.sort_by_key(|p| (p.segment, p.shard));
+    let n = m.n as usize;
+    let min_available = n - bad_per_segment.values().copied().max().unwrap_or(0);
+    let status = if min_available == n {
+        HealthStatus::Healthy
+    } else if min_available >= m.k as usize {
+        HealthStatus::Degraded
+    } else {
+        HealthStatus::Lost
+    };
+    FileHealth {
+        path: m.path.clone(),
+        status,
+        k: m.k,
+        n: m.n,
+        segments: m.segments.len(),
+        fragments: m.fragment_count(),
+        min_available,
+        problems,
+    }
+}
+
+/// Checks one fragment; a node that is down is not asked again.
+async fn check_shard(nodes: &NodeMap, sh: &ShardInfo, deep: bool, down: &Unreachable) -> ShardState {
+    if let Some(why) = down.down(&sh.node) {
+        return ShardState::Unreachable(why);
+    }
+    let state = ask_shard(nodes, sh, deep).await;
+    match &state {
+        ShardState::Unreachable(why) => down.failed(&sh.node, why),
+        _ => down.answered(&sh.node),
+    }
+    state
+}
+
+async fn ask_shard(nodes: &NodeMap, sh: &ShardInfo, deep: bool) -> ShardState {
+    let Some(node) = nodes.get(&sh.node) else {
+        return ShardState::Unreachable(format!("node '{}' is not configured", sh.node));
+    };
+    if !deep {
+        return match node.exists(&sh.locator, sh.hint.as_deref()).await {
+            Ok(true) => ShardState::Ok,
+            Ok(false) => ShardState::Missing,
+            Err(e) => ShardState::Unreachable(format!("{e:#}")),
+        };
+    }
+    match node.get(&sh.locator, sh.hint.as_deref()).await {
+        Ok(data) => {
+            // the catalog hash pins the exact fragment bytes; no key needed
+            if blake3::hash(&data).to_hex().as_str() != sh.hash {
+                ShardState::Corrupt("checksum mismatch".into())
+            } else {
+                ShardState::Ok
+            }
+        }
+        Err(e) => match node.exists(&sh.locator, sh.hint.as_deref()).await {
+            Ok(false) => ShardState::Missing,
+            _ => ShardState::Unreachable(format!("{e:#}")),
+        },
+    }
+}
+
+/// Deletes shards best effort. Returns the number of failed deletions.
+async fn delete_shards(nodes: &NodeMap, shards: Vec<ShardInfo>, live: Option<&DeleteLive>) -> usize {
+    // per node, as many requests at once as it has streams; a node whose
+    // plugin deletes in batches gets packages (at least one per stream),
+    // every other one fragment at a time, so the progress counts each
+    let mut by_node: BTreeMap<String, Vec<Target>> = BTreeMap::new();
+    for sh in shards {
+        by_node.entry(sh.node).or_default().push(Target::new(sh.locator, sh.hint));
+    }
+    let mut jobs = Vec::new();
+    for (name, locators) in by_node {
+        let node = nodes.get(&name);
+        let streams = node.map(|n| n.streams).unwrap_or(1).max(1);
+        let batches = node.is_some_and(|n| n.backend.capabilities().batch_delete);
+        let size = if batches { locators.len().div_ceil(streams).clamp(1, DELETE_BATCH) } else { 1 };
+        for chunk in locators.chunks(size) {
+            jobs.push((name.clone(), (name.clone(), chunk.to_vec(), batches)));
+        }
+    }
+    let failed: Vec<usize> = per_node(nodes, jobs, |(name, chunk, batches)| {
+        let nodes = nodes.clone();
+        async move {
+            let left = match nodes.get(&name) {
+                Some(n) if batches => n.delete_many(&chunk).await.len(),
+                Some(n) => usize::from(n.delete(&chunk[0].locator, chunk[0].hint.as_deref()).await.is_err()),
+                None => chunk.len(),
+            };
+            if let Some(l) = live {
+                l.deleted(&name, chunk.len() - left, left);
+            }
+            left
+        }
+    })
+    .await;
+    failed.iter().sum()
+}
+
+/// What a deletion did on every node.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct DeleteReport {
+    pub elapsed_ms: u128,
+    pub failed: usize,
+    pub nodes: BTreeMap<String, NodeTransfer>,
+}
+
+/// Live counters of one deletion.
+struct DeleteLive {
+    progress: Option<ProgressFn>,
+    started: std::time::Instant,
+    total: u32,
+    done: std::sync::atomic::AtomicU32,
+    nodes: std::sync::Mutex<BTreeMap<String, NodeTransfer>>,
+}
+
+impl DeleteLive {
+    fn new(progress: Option<ProgressFn>, nodes: &NodeMap, shards: &[ShardInfo]) -> Self {
+        let mut map: BTreeMap<String, NodeTransfer> = BTreeMap::new();
+        for sh in shards {
+            let e = map.entry(sh.node.clone()).or_insert_with(|| NodeTransfer {
+                planned: Some(0),
+                streams: nodes.get(&sh.node).map(|n| n.streams).unwrap_or(1),
+                ..Default::default()
+            });
+            e.planned = e.planned.map(|p| p + 1);
+        }
+        let live = Self {
+            progress,
+            started: std::time::Instant::now(),
+            total: shards.len() as u32,
+            done: Default::default(),
+            nodes: std::sync::Mutex::new(map),
+        };
+        if live.total > 0 {
+            live.send();
+        }
+        live
+    }
+
+    fn deleted(&self, node: &str, ok: usize, failed: usize) {
+        {
+            let secs = self.started.elapsed().as_secs_f64().max(0.001);
+            let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = nodes.get_mut(node) {
+                e.fragments += ok;
+                e.failed += failed;
+                // fragments per second so far; stays put once the node is done
+                e.bps = Some((e.fragments + e.failed) as f64 / secs);
+            }
+        }
+        self.done.fetch_add((ok + failed) as u32, std::sync::atomic::Ordering::Relaxed);
+        self.send();
+    }
+
+    fn send(&self) {
+        let Some(p) = &self.progress else { return };
+        let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        p(Progress::Transfer(TransferState {
+            kind: TransferKind::Delete,
+            done: self.done.load(std::sync::atomic::Ordering::Relaxed),
+            total: self.total,
+            file_bytes: 0,
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            nodes,
+        }));
+    }
+
+    fn report(&self, failed: usize) -> DeleteReport {
+        DeleteReport { elapsed_ms: self.started.elapsed().as_millis(), failed, nodes: self.nodes.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+    }
+}
+
+/// Runs `op` for every item with one queue per node: all nodes at once, each
+/// with as many requests in flight as its stream limit (`streams`). One
+/// shared window would fill up with the jobs of the slowest node and hold
+/// the others up.
+async fn per_node<I, T, F, Fut>(nodes: &NodeMap, items: Vec<(String, I)>, op: F) -> Vec<T>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let mut queues: BTreeMap<String, Vec<I>> = BTreeMap::new();
+    for (node, item) in items {
+        queues.entry(node).or_default().push(item);
+    }
+    let op = &op;
+    let workers = queues.into_iter().map(|(name, items)| {
+        let width = nodes.get(&name).map(|n| n.streams).unwrap_or(1).max(1);
+        stream::iter(items).map(op).buffer_unordered(width).collect::<Vec<T>>()
+    });
+    join_all(workers).await.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    /// A backend that answers after a delay and notes when each delete finished.
+    struct Delayed {
+        delay: Duration,
+        streams: usize,
+        done: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Delayed {
+        fn kind(&self) -> &'static str {
+            "delayed"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: false, max_concurrency: self.streams, batch_delete: false }
+        }
+        async fn put(&self, key: &str, _data: Bytes) -> Result<String> {
+            Ok(key.to_string())
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("not stored")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            tokio::time::sleep(self.delay).await;
+            Ok(true)
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            tokio::time::sleep(self.delay).await;
+            self.done.lock().unwrap().push(Instant::now());
+            Ok(())
+        }
+    }
+
+    /// A backend with batch deletion that notes the size of every batch.
+    struct Batching {
+        streams: usize,
+        batches: Arc<Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Batching {
+        fn kind(&self) -> &'static str {
+            "batching"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: false, max_concurrency: self.streams, batch_delete: true }
+        }
+        async fn put(&self, key: &str, _data: Bytes) -> Result<String> {
+            Ok(key.to_string())
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("not stored")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            panic!("single delete although the backend deletes in batches")
+        }
+        async fn delete_many(&self, locators: &[Target]) -> Vec<(String, String)> {
+            self.batches.lock().unwrap().push(locators.len());
+            Vec::new()
+        }
+    }
+
+    async fn batches_for(count: usize, streams: usize) -> Vec<usize> {
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let node = Node::new("b", Arc::new(Batching { streams, batches: batches.clone() }));
+        let nodes: NodeMap = Arc::new(BTreeMap::from([("b".to_string(), Arc::new(node))]));
+        let shards = (0..count).map(|i| ShardInfo { index: 0, node: "b".into(), locator: format!("l{i}"), hash: String::new(), hint: None }).collect();
+        assert_eq!(delete_shards(&nodes, shards, None).await, 0);
+        let mut b = batches.lock().unwrap().clone();
+        b.sort_unstable_by(|x, y| y.cmp(x));
+        b
+    }
+
+    #[tokio::test]
+    async fn deletion_in_batches_per_node() {
+        // one connection: batches of at most 100
+        assert_eq!(batches_for(250, 1).await, [100, 100, 50]);
+        // four connections: every connection gets a share
+        assert_eq!(batches_for(10, 4).await, [3, 3, 3, 1]);
+        assert_eq!(batches_for(1000, 4).await, [100; 10]);
+    }
+
+    /// Stores in memory, answers each put after a delay, notes when the last put ended.
+    struct Store {
+        delay: Duration,
+        streams: usize,
+        data: Mutex<HashMap<String, Bytes>>,
+        last_put: Mutex<Option<Instant>>,
+    }
+
+    impl Store {
+        fn new(delay_ms: u64, streams: usize) -> Arc<Self> {
+            Arc::new(Self { delay: Duration::from_millis(delay_ms), streams, data: Mutex::default(), last_put: Mutex::default() })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Store {
+        fn kind(&self) -> &'static str {
+            "store"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: true, max_concurrency: self.streams, batch_delete: false }
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+            tokio::time::sleep(self.delay).await;
+            self.data.lock().unwrap().insert(key.to_string(), data);
+            *self.last_put.lock().unwrap() = Some(Instant::now());
+            Ok(key.to_string())
+        }
+        async fn get(&self, locator: &str) -> Result<Bytes> {
+            self.data.lock().unwrap().get(locator).cloned().context("not stored")
+        }
+        async fn exists(&self, locator: &str) -> Result<bool> {
+            Ok(self.data.lock().unwrap().contains_key(locator))
+        }
+        async fn delete(&self, locator: &str) -> Result<()> {
+            self.data.lock().unwrap().remove(locator);
+            Ok(())
+        }
+        async fn list(&self) -> Result<Vec<String>> {
+            Ok(self.data.lock().unwrap().keys().cloned().collect())
+        }
+    }
+
+    fn engine_with(stores: &[(&str, Arc<Store>)], ram_budget: usize) -> Engine {
+        let nodes = stores.iter().map(|(n, s)| (n.to_string(), s.clone() as Arc<dyn Backend>)).collect();
+        let catalog = Catalog::memory(random_key(), Default::default());
+        let options = EngineOptions { segment_size: 64 * 1024, ram_budget, probe_min_segments: 1000, ..Default::default() };
+        let mut e = Engine::new(nodes, catalog, options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        e
+    }
+
+    fn temp_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
+        let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("mistarcs-test-{name}-{}", Uuid::new_v4()));
+        std::fs::write(&path, &data).unwrap();
+        (path, data)
+    }
+
+    #[tokio::test]
+    async fn uploads_do_not_wait_for_the_slowest_storage() {
+        let (slow, fast1, fast2) = (Store::new(15, 1), Store::new(0, 4), Store::new(0, 4));
+        let mut e = engine_with(&[("slow", slow.clone()), ("fast1", fast1.clone()), ("fast2", fast2.clone())], 512 << 20);
+        let (path, data) = temp_file("independent", 40 * 64 * 1024 - 1000);
+        let started = Instant::now();
+        let names: Vec<String> = ["slow", "fast1", "fast2"].iter().map(|s| s.to_string()).collect();
+        let (m, report) = e.put_file(&path, "/f.bin", &names, 2, false).await.unwrap();
+        let fast_end = fast1.last_put.lock().unwrap().unwrap().max(fast2.last_put.lock().unwrap().unwrap()) - started;
+        let slow_end = slow.last_put.lock().unwrap().unwrap() - started;
+        // 40 segments: the slow storage needs 40 x 15 ms one after the other;
+        // segment by segment the fast ones finished only shortly before it
+        assert!(fast_end * 3 < slow_end, "fast storages done after {fast_end:?}, slow after {slow_end:?}");
+        assert_eq!(m.segments.len(), 40);
+        assert!(m.segments.iter().all(|s| s.shards.len() == 3 && s.shards.iter().enumerate().all(|(i, sh)| sh.index as usize == i)));
+        assert_eq!(report.nodes["slow"].fragments, 40);
+        // and the file comes back bit-identical
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/f.bin", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Stores in memory and hands out a hint per object; notes the hints it gets back.
+    struct Hinting {
+        inner: Arc<Store>,
+        seen: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Hinting {
+        fn kind(&self) -> &'static str {
+            "hinting"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            self.inner.capabilities()
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+            self.inner.put(key, data).await
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("asked without the hint")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            bail!("asked without the hint")
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            bail!("asked without the hint")
+        }
+        async fn put_hinted(&self, key: &str, data: Bytes) -> Result<Stored> {
+            Ok(Stored { locator: self.inner.put(key, data).await?, hint: Some(format!("id-{key}")) })
+        }
+        async fn get_hinted(&self, locator: &str, hint: Option<&str>) -> Result<Bytes> {
+            self.seen.lock().unwrap().push(format!("get {}", hint.context("no hint")?));
+            self.inner.get(locator).await
+        }
+        async fn exists_hinted(&self, locator: &str, hint: Option<&str>) -> Result<bool> {
+            self.seen.lock().unwrap().push(format!("exists {}", hint.context("no hint")?));
+            self.inner.exists(locator).await
+        }
+        async fn delete_hinted(&self, locator: &str, hint: Option<&str>) -> Result<()> {
+            self.seen.lock().unwrap().push(format!("delete {}", hint.context("no hint")?));
+            self.inner.delete(locator).await
+        }
+    }
+
+    #[tokio::test]
+    async fn hints_travel_with_the_fragments() {
+        let h = Arc::new(Hinting { inner: Store::new(0, 2), seen: Mutex::default() });
+        let nodes: Vec<(String, Arc<dyn Backend>)> =
+            vec![("h".into(), h.clone()), ("a".into(), Store::new(0, 2) as Arc<dyn Backend>), ("b".into(), Store::new(0, 2) as Arc<dyn Backend>)];
+        let catalog = Catalog::memory(random_key(), Default::default());
+        let mut e = Engine::new(nodes, catalog, EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, ..Default::default() });
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        let (path, data) = temp_file("hints", 3 * 64 * 1024);
+        let names: Vec<String> = ["h", "a", "b"].iter().map(|s| s.to_string()).collect();
+        let (m, _) = e.put_file(&path, "/h.bin", &names, 2, false).await.unwrap();
+        let on_h: Vec<&ShardInfo> = m.segments.iter().flat_map(|s| s.shards.iter()).filter(|sh| sh.node == "h").collect();
+        assert_eq!(on_h.len(), 3);
+        assert!(on_h.iter().all(|sh| sh.hint.as_deref() == Some(format!("id-{}", sh.locator).as_str())), "the hint is kept in the catalog");
+        assert!(m.segments.iter().flat_map(|s| s.shards.iter()).filter(|sh| sh.node != "h").all(|sh| sh.hint.is_none()));
+        // the catalog keeps the hint; health, download and delete hand it back
+        assert!(e.check_file("/h.bin", false).await.unwrap().problems.is_empty());
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/h.bin", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+        e.delete_file("/h.bin").await.unwrap();
+        let seen = h.seen.lock().unwrap();
+        for what in ["exists", "delete"] {
+            assert_eq!(seen.iter().filter(|s| s.starts_with(what)).count(), 3, "{what}: {seen:?}");
+        }
+        assert!(seen.iter().all(|s| s.split(' ').nth(1).is_some_and(|h| h.starts_with("id-"))));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[tokio::test]
+    async fn a_tiny_ram_budget_reads_segments_again() {
+        let stores = [("a", Store::new(3, 1)), ("b", Store::new(0, 2)), ("c", Store::new(0, 2))];
+        let mut e = engine_with(&stores, 1);
+        let (path, data) = temp_file("budget", 10 * 64 * 1024 + 7);
+        let names: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        e.put_file(&path, "/g.bin", &names, 2, false).await.unwrap();
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/g.bin", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data, "segments encoded twice are identical");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn a_changed_file_is_noticed() {
+        let (path, _) = temp_file("changed", 3 * 1000);
+        let file = std::fs::File::open(&path).unwrap();
+        let plan = UploadPlan::make(&file, 3000, 1000, 3).unwrap();
+        drop(file);
+        let mut changed = std::fs::read(&path).unwrap();
+        changed[1500] ^= 0xff;
+        std::fs::write(&path, &changed).unwrap();
+        let ctx = Arc::new(FileCtx {
+            file_id: Uuid::new_v4(),
+            segment_count: 3,
+            file_size: 3000,
+            k: 1,
+            n: 2,
+            dek: random_key(),
+            wrapped_dek: [0; WRAPPED_KEY_LEN],
+            header_key: random_key(),
+        });
+        let source = UploadSource::new(Arc::new(std::fs::File::open(&path).unwrap()), ctx, plan, 1000, 1 << 20);
+        assert!(source.encode(0).is_ok());
+        assert!(format!("{:#}", source.encode(1).err().unwrap()).contains("changed during the upload"));
+        drop(source);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn deletion_counts_every_fragment_of_single_deleting_nodes() {
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let node = Node::new("one", Arc::new(Delayed { delay: Duration::from_millis(1), streams: 2, done: done.clone() }));
+        let nodes: NodeMap = Arc::new(BTreeMap::from([("one".to_string(), Arc::new(node))]));
+        let shards: Vec<ShardInfo> = (0..12).map(|i| ShardInfo { index: 0, node: "one".into(), locator: format!("l{i}"), hash: String::new(), hint: None }).collect();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let progress: ProgressFn = Arc::new(move |p| {
+            if let Progress::Transfer(t) = p {
+                s2.lock().unwrap().push(t.done);
+            }
+        });
+        let live = DeleteLive::new(Some(progress), &nodes, &shards);
+        assert_eq!(delete_shards(&nodes, shards, Some(&live)).await, 0);
+        let r = live.report(0);
+        assert_eq!((r.nodes["one"].fragments, r.nodes["one"].planned, r.nodes["one"].streams), (12, Some(12), 2));
+        // no batch deletion: one update per fragment (plus the start), no jumps
+        let seen = seen.lock().unwrap();
+        assert_eq!(*seen, (0..=12).collect::<Vec<u32>>());
+        assert_eq!(done.lock().unwrap().len(), 12);
+    }
+
+    /// A node that refuses every connection and counts how often it is asked.
+    struct Refusing {
+        asked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Refusing {
+        fn kind(&self) -> &'static str {
+            "refusing"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: false, max_concurrency: 2, batch_delete: false }
+        }
+        async fn put(&self, _key: &str, _data: Bytes) -> Result<String> {
+            bail!("connection refused")
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bail!("connection refused")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bail!("connection refused")
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            bail!("connection refused")
+        }
+    }
+
+    fn manifest_on(node: &str, path: &str, segments: u32) -> FileManifest {
+        FileManifest {
+            file_id: Uuid::new_v4(),
+            path: path.into(),
+            size: 1,
+            hash: String::new(),
+            k: 1,
+            n: 1,
+            segment_size: 1,
+            dek: String::new(),
+            created_unix: 1,
+            segments: (0..segments)
+                .map(|index| SegmentInfo {
+                    index,
+                    len: 1,
+                    shard_len: 1,
+                    shards: vec![ShardInfo { index: 0, node: node.into(), locator: format!("l{index}"), hash: String::new(), hint: None }],
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_node_is_not_asked_again() {
+        let dead = Arc::new(Refusing { asked: AtomicUsize::new(0) });
+        let mut catalog = Catalog::memory(random_key(), Default::default());
+        catalog.put(manifest_on("dead", "/a", 40)).unwrap();
+        catalog.put(manifest_on("dead", "/b", 40)).unwrap();
+        let e = Engine::new(vec![("dead".into(), dead.clone() as Arc<dyn Backend>)], catalog, EngineOptions::default());
+        let a = e.check_file("/a", false).await.unwrap();
+        assert_eq!(a.problems.len(), 40);
+        assert!(a.problems.iter().all(|p| matches!(&p.state, ShardState::Unreachable(m) if m.contains("connection refused"))));
+        let asked_a = dead.asked.load(std::sync::atomic::Ordering::SeqCst);
+        // two failures (retried each) and the requests already in flight, not 40 x 3
+        assert!(asked_a <= 3 * (DEAD_AFTER as usize + 2), "asked {asked_a} times");
+        // the next file in the same command: not asked at all
+        e.check_file("/b", false).await.unwrap();
+        assert_eq!(dead.asked.load(std::sync::atomic::Ordering::SeqCst), asked_a);
+        let states = e.node_states();
+        assert_eq!(states.down.len(), 1);
+        assert!(states.answered.is_empty());
+        // known down from the start: never asked
+        let fresh = Arc::new(Refusing { asked: AtomicUsize::new(0) });
+        let mut catalog = Catalog::memory(random_key(), Default::default());
+        catalog.put(manifest_on("dead", "/c", 10)).unwrap();
+        let e = Engine::new(vec![("dead".into(), fresh.clone() as Arc<dyn Backend>)], catalog, EngineOptions::default());
+        e.set_down(&[("dead".into(), "down since 21:03".into())]);
+        let c = e.check_file("/c", false).await.unwrap();
+        assert_eq!(fresh.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(c.problems.iter().all(|p| matches!(&p.state, ShardState::Unreachable(m) if m.contains("21:03"))));
+    }
+
+    #[tokio::test]
+    async fn a_slow_node_does_not_hold_up_the_others() {
+        let slow_done = Arc::new(Mutex::new(Vec::new()));
+        let fast_done = Arc::new(Mutex::new(Vec::new()));
+        let mut map = BTreeMap::new();
+        let slow = Delayed { delay: Duration::from_millis(10), streams: 1, done: slow_done.clone() };
+        let fast = Delayed { delay: Duration::from_millis(1), streams: 4, done: fast_done.clone() };
+        map.insert("slow".to_string(), Arc::new(Node::new("slow", Arc::new(slow))));
+        map.insert("fast".to_string(), Arc::new(Node::new("fast", Arc::new(fast))));
+        let nodes: NodeMap = Arc::new(map);
+        // interleaved like the shards of a file: segment by segment
+        let shards: Vec<ShardInfo> = (0..60)
+            .flat_map(|i| {
+                ["slow", "fast"].map(|n| ShardInfo { index: 0, node: n.to_string(), locator: format!("{n}-{i}"), hash: String::new(), hint: None })
+            })
+            .collect();
+        let started = Instant::now();
+        assert_eq!(delete_shards(&nodes, shards, None).await, 0);
+        let fast_end = *fast_done.lock().unwrap().iter().max().unwrap() - started;
+        let slow_end = *slow_done.lock().unwrap().iter().max().unwrap() - started;
+        assert_eq!(fast_done.lock().unwrap().len(), 60);
+        // the slow node needs 60 x 10 ms one after the other; the fast one is
+        // done long before (a shared window made it wait almost to the end)
+        assert!(slow_end >= Duration::from_millis(550), "{slow_end:?}");
+        assert!(fast_end * 3 < slow_end, "fast node finished after {fast_end:?}, slow after {slow_end:?}");
+    }
+}

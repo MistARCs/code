@@ -1,0 +1,804 @@
+//! The context of one command: configuration, mode, plugins, password, keys and catalog.
+
+use crate::*;
+
+pub(crate) type NodeList = Vec<Arc<mistarcs_core::engine::Node>>;
+
+/// Resolves the operating mode: policy wins, then config, then the legacy
+/// `edition = "team"`, otherwise single.
+pub(crate) fn resolve_mode(config: &Config, policy: &Policy) -> Result<Mode> {
+    if let Some(m) = &policy.policy.mode {
+        return Mode::parse(m).context("invalid mode in policy");
+    }
+    if let Some(m) = &config.defaults.mode {
+        return Mode::parse(m).context("invalid mode in configuration");
+    }
+    if config.defaults.edition.as_deref().map(str::trim) == Some("team") {
+        return Ok(Mode::Team);
+    }
+    Ok(Mode::Single)
+}
+
+pub(crate) struct Ctx {
+    pub(crate) home: PathBuf,
+    /// where `home` came from (for messages)
+    pub(crate) home_source: config::HomeSource,
+    pub(crate) config: Config,
+    pub(crate) json: bool,
+    pub(crate) quiet: bool,
+    pub(crate) remote: bool,
+    pub(crate) mode: Mode,
+    pub(crate) policy: Policy,
+    /// false for the commands that must work with forbidden nodes (list, remove)
+    pub(crate) enforce_classes: bool,
+    pub(crate) keys: std::sync::OnceLock<Arc<Keys>>,
+    pub(crate) password: std::sync::OnceLock<Zeroizing<String>>,
+    pub(crate) remote_state: std::sync::OnceLock<RemoteState>,
+    /// cache of `ask:` secrets prompted this run, keyed by their prompt label
+    pub(crate) asked: std::sync::Mutex<HashMap<String, String>>,
+    /// the storage connectors: the plugins found next to the binary and the activated own ones
+    pub(crate) connectors: Arc<mistarcs_plugin_host::Connectors>,
+    /// the database locator kept by a shell session (no second factor again)
+    pub(crate) session_locator: Option<DbLocator>,
+    /// current directory in the virtual file system (shell; otherwise `/`)
+    pub(crate) cwd: std::sync::Mutex<String>,
+    /// the directory before the last `cd` (for `cd -`)
+    pub(crate) prev_cwd: std::sync::Mutex<Option<String>>,
+    /// running inside `mistarcs shell`
+    pub(crate) in_shell: bool,
+    /// nodes handed to the engine as down (known and recently checked)
+    pub(crate) seeded_down: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// What a command mostly does: picks the learned connections per node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Up,
+    Down,
+    /// checks, repairs, deletes: the larger of both
+    Both,
+}
+
+/// A node found down is asked again after this many seconds.
+const RECHECK_SECS: u64 = 300;
+
+/// Another device changed the remote database while this command ran.
+#[derive(Debug)]
+pub(crate) struct DbConflict {
+    pub(crate) expected: Option<u64>,
+    pub(crate) found: Option<u64>,
+}
+
+impl std::fmt::Display for DbConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "none".into());
+        write!(
+            f,
+            "the remote database was changed by another device while this command ran \
+             (expected generation {}, found {}); single-user mode allows only one device at a time. \
+             Nothing was overwritten.",
+            g(self.expected),
+            g(self.found)
+        )
+    }
+}
+
+impl std::error::Error for DbConflict {}
+
+pub(crate) fn is_conflict(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DbConflict>().is_some()
+}
+
+/// The remote database as found at startup (remote mode / db commands).
+pub(crate) struct RemoteState {
+    pub(crate) locator: DbLocator,
+    pub(crate) located: Option<Located>,
+}
+
+/// Environment variable with the master password, for scripts. Prefer the
+/// interactive prompt: environment variables can be read by other processes
+/// of the same user.
+pub(crate) const PASSWORD_ENV: &str = "MISTARCS_PASSWORD";
+
+/// Development override: allow every storage class in the team edition.
+pub(crate) const DEV_ANY_STORAGE_ENV: &str = "MISTARCS_DEV_ALLOW_ANY_STORAGE";
+
+/// Environment variable with the codeword of the remote database, for scripts.
+pub(crate) const CODEWORD_ENV: &str = "MISTARCS_CODEWORD";
+/// The new codeword for `db factor codeword`, for scripts.
+pub(crate) const NEW_CODEWORD_ENV: &str = "MISTARCS_NEW_CODEWORD";
+/// The YubiKey's backup secret (hex) instead of the key itself: after a loss,
+/// on systems without YubiKey support, for scripts.
+pub(crate) const YUBIKEY_SECRET_ENV: &str = "MISTARCS_YUBIKEY_SECRET";
+
+/// Environment variable with a manifest file password, for scripts.
+pub(crate) const MANIFEST_PASSWORD_ENV: &str = "MISTARCS_MANIFEST_PASSWORD";
+
+pub(crate) fn read_password(prompt: &str) -> Result<Zeroizing<String>> {
+    read_secret(prompt, PASSWORD_ENV)
+}
+
+pub(crate) fn read_secret(prompt: &str, env: &str) -> Result<Zeroizing<String>> {
+    if let Some(p) = mistarcs_backends::secrets::var(env) {
+        return Ok(Zeroizing::new(p));
+    }
+    Ok(Zeroizing::new(rpassword::prompt_password(prompt).context("cannot read password")?))
+}
+
+pub(crate) fn read_new_password() -> Result<Zeroizing<String>> {
+    read_new_secret("master password", PASSWORD_ENV)
+}
+
+pub(crate) fn read_new_secret(what: &str, env: &str) -> Result<Zeroizing<String>> {
+    if let Some(p) = mistarcs_backends::secrets::var(env) {
+        // never set a new secret silently (a variable left over from a test)
+        eprintln!("note: the new {what} is taken from {env}, not asked for");
+        return Ok(Zeroizing::new(p));
+    }
+    let a = Zeroizing::new(rpassword::prompt_password(format!("New {what}: "))?);
+    let b = Zeroizing::new(rpassword::prompt_password(format!("Repeat {what}: "))?);
+    if *a != *b {
+        bail!("the passwords do not match");
+    }
+    if a.chars().count() < 12 {
+        eprintln!("warning: short password; a long passphrase is strongly recommended");
+    }
+    Ok(a)
+}
+
+impl Ctx {
+    /// The current directory in the virtual file system.
+    pub(crate) fn cwd(&self) -> String {
+        self.cwd.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A path argument resolved against the current directory.
+    pub(crate) fn resolve(&self, path: &str) -> String {
+        mistarcs_core::vfs::resolve(&self.cwd(), path)
+    }
+
+    pub(crate) fn config_path(home: &Path) -> PathBuf {
+        home.join("config.toml")
+    }
+
+    pub(crate) fn vault_path(&self) -> PathBuf {
+        self.home.join("vault.json")
+    }
+
+    /// No vault in the home: which home was used, and the ways out.
+    pub(crate) fn no_vault_message(&self) -> String {
+        let exe = std::env::current_exe().ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "mistarcs".into());
+        format!(
+            "no vault in {} ({})\n\
+             \x20 vault in another home? start with --home <folder>, or set MISTARCS_HOME\n\
+             \x20 portable: a folder named \"home\" next to {exe} is used on its own\n\
+             \x20 new here: mistarcs init (or mistarcs init --portable)",
+            self.home.display(),
+            self.home_source.describe()
+        )
+    }
+
+    pub(crate) fn catalog_path(&self) -> PathBuf {
+        self.home.join("catalog.enc")
+    }
+
+    pub(crate) fn secrets_path(&self) -> PathBuf {
+        self.home.join("secrets.vault")
+    }
+
+    /// The encrypted account credentials (`vault:` option values).
+    pub(crate) fn secret_store(&self) -> Result<accounts::SecretStore> {
+        if self.remote && self.keys.get().is_none() {
+            bail!("vault: option values are not available in remote mode (no local secrets.vault); use ask: or env: there");
+        }
+        accounts::SecretStore::open(&self.secrets_path(), self.keys()?.as_ref())
+    }
+
+    /// Master password, asked once per run.
+    pub(crate) fn password(&self) -> Result<&Zeroizing<String>> {
+        if self.password.get().is_none() {
+            let pw = read_password("Master password: ")?;
+            let _ = self.password.set(pw);
+        }
+        Ok(self.password.get().expect("set above"))
+    }
+
+    /// Unlocks the vault once per run: from vault.json, or in remote mode
+    /// from the remote database.
+    pub(crate) fn keys(&self) -> Result<Arc<Keys>> {
+        if let Some(k) = self.keys.get() {
+            return Ok(k.clone());
+        }
+        let keys = if self.remote {
+            let state = self.remote_state_blocking()?;
+            let located = state.located.as_ref().context(
+                "no remote database found (wrong password or second factor, unreachable nodes, or not created yet: `mistarcs db push`)",
+            )?;
+            Arc::new(Keys::from_master(mistarcs_core::crypto::unhex_key(&located.db.master_key)?))
+        } else {
+            if !self.vault_path().exists() {
+                bail!("{}", self.no_vault_message());
+            }
+            let vault = VaultFile::load(&self.vault_path())?;
+            Arc::new(vault.unlock(self.password()?.as_bytes())?)
+        };
+        let _ = self.keys.set(keys.clone());
+        Ok(keys)
+    }
+
+    /// Nodes released for the remote database.
+    pub(crate) fn db_nodes(&self) -> Result<Vec<String>> {
+        let nodes = self.config.db.nodes.clone().context("no nodes released for the database ([db] nodes in config.toml)")?;
+        ensure!(nodes.len() >= 2, "[db] nodes needs at least 2 nodes");
+        Ok(nodes)
+    }
+
+    /// The configured second factor of the database password.
+    pub(crate) fn db_factor(&self) -> Result<Factor> {
+        Ok(match self.config.db.factor.as_deref() {
+            None | Some("codeword") => Factor::Codeword,
+            Some("yubikey") => Factor::YubiKey(hw_from(self.config.db.yubikey_slot)?),
+            Some(o) => bail!("[db] factor must be \"codeword\" or \"yubikey\", not \"{o}\""),
+        })
+    }
+
+    /// The YubiKey's answer for this password: from the key (touch), or from
+    /// the backup secret (environment or prompt) when there is no key.
+    pub(crate) fn hardware_response(&self, hw: Hw, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let provider = yubikey_provider(&self.connectors, hw)?;
+        let challenge = DbLocator::hardware_challenge(password);
+        let soft = |text: &str| -> Result<Zeroizing<Vec<u8>>> {
+            let secret = Zeroizing::new(yubikey::parse_secret(text)?);
+            Ok(Zeroizing::new(provider.call("respond_soft", &soft_input(&*secret, &challenge))?))
+        };
+        if let Some(text) = mistarcs_backends::secrets::var(YUBIKEY_SECRET_ENV) {
+            return soft(&text);
+        }
+        if !self.quiet && hw == Hw::Oath {
+            eprintln!("Touch your YubiKey when it blinks...");
+        }
+        match provider.call("respond", &challenge) {
+            Ok(r) => Ok(Zeroizing::new(r)),
+            Err(e) if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+                eprintln!("YubiKey: {e:#}");
+                let text = Zeroizing::new(rpassword::prompt_password("Backup secret instead (40 hex digits, empty to cancel): ")?);
+                if text.trim().is_empty() {
+                    bail!("cancelled");
+                }
+                soft(&text)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The second factor from the user: the codeword, or the YubiKey's
+    /// answer (touch) for this password.
+    pub(crate) fn factor_answer(&self, factor: Factor) -> Result<Answer> {
+        Ok(match factor {
+            Factor::Codeword => Answer::Codeword(read_secret("Codeword: ", CODEWORD_ENV)?),
+            Factor::YubiKey(hw) => Answer::Hardware(self.hardware_response(hw, self.password()?.as_bytes())?),
+        })
+    }
+
+    /// The TPM unlock aid of this home (plugin `factor_tpm`).
+    pub(crate) fn tpm_provider(&self) -> Result<mistarcs_plugin_host::Factor> {
+        let id: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(self.home.to_string_lossy().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let mut opts = mistarcs_backends::Options::new();
+        opts.insert("path".into(), self.home.join("unlock").to_string_lossy().into_owned());
+        opts.insert("key_name".into(), format!("MistARCs-unlock-{}", &id[..16]));
+        // Linux: another TPM device, or a simulator (tcp:host:port), for tests
+        if let Some(device) = std::env::var_os("MISTARCS_TPM_DEVICE") {
+            opts.insert("device".into(), device.to_string_lossy().into_owned());
+        }
+        self.connectors.factor("tpm", &opts)
+    }
+
+    /// The tags of a security provider plugin (what it is for, where it works).
+    pub(crate) fn provider_traits(&self, kind: &str) -> Result<(String, mistarcs_plugin_host::FactorTraits)> {
+        let m = self
+            .connectors
+            .factor_manifest(kind)
+            .with_context(|| format!("the security provider '{kind}' is a plugin: install factor_{kind} into the plugins folder next to the program"))?;
+        let traits = m.factor.with_context(|| format!("the plugin '{kind}' does not say what kind of security provider it is"))?;
+        Ok((m.name.clone(), traits))
+    }
+
+    /// Refuses a provider the privacy mode does not allow (a seized computer
+    /// must give nothing away); elsewhere a note if it would not be allowed there.
+    pub(crate) fn check_provider_mode(&self, kind: &str) -> Result<mistarcs_plugin_host::FactorTraits> {
+        let (name, traits) = self.provider_traits(kind)?;
+        let bound = traits.binding == mistarcs_plugin_host::Binding::ThisComputer;
+        if !traits.privacy {
+            ensure!(
+                self.mode != Mode::Privacy,
+                "{name} is not allowed in privacy mode: {}",
+                if bound { "it keeps the second factor on this computer, so a seized computer could give it away" } else { "it is not privacy-safe" }
+            );
+            if !self.quiet {
+                eprintln!(
+                    "note: {name} {}is not available in the privacy edition{}",
+                    if bound { "works on this computer only and " } else { "" },
+                    if bound { " (a seized computer could unseal the second factor)" } else { "" }
+                );
+            }
+        }
+        Ok(traits)
+    }
+
+    /// The TPM unlock aid is configured and allowed in this mode.
+    pub(crate) fn tpm_enabled(&self) -> bool {
+        self.config.db.unlock.as_deref() == Some("tpm")
+            && (self.mode != Mode::Privacy || self.provider_traits("tpm").is_ok_and(|(_, t)| t.privacy))
+    }
+
+    /// The second factor sealed by this PC's TPM.
+    pub(crate) fn tpm_unseal(&self, factor: Factor) -> Result<Answer> {
+        let data = Zeroizing::new(self.tpm_provider()?.call("respond", &[])?);
+        Answer::unsealed(&data, factor)
+    }
+
+    /// The database nodes: where a new version goes (placement), all of them,
+    /// and k.
+    pub(crate) fn db_targets(&self, engine: &Engine) -> Result<(NodeList, NodeList, usize)> {
+        let names = self.db_nodes()?;
+        let n = self.config.db.n.unwrap_or(4).min(names.len());
+        let k = self.config.db.k.unwrap_or(n - n / 2);
+        let candidates = self.candidates(engine, &names);
+        let placement = placement::choose(&candidates, n, k, true)?;
+        for w in &placement.warnings {
+            eprintln!("warning (database): {w}");
+        }
+        Ok((engine.node_handles(&placement.nodes)?, engine.node_handles(&names)?, k))
+    }
+
+    /// Derives the locator (password + second factor) and searches the database.
+    pub(crate) async fn remote_state(&self) -> Result<&RemoteState> {
+        if let Some(s) = self.remote_state.get() {
+            return Ok(s);
+        }
+        let factor = self.db_factor()?;
+        let engine = self.engine_nodes_only()?;
+        let nodes = engine.node_handles(&self.db_nodes()?)?;
+        // a shell session's locator first, then the TPM unlock aid; else ask
+        let mut found = None;
+        if let Some(locator) = &self.session_locator
+            && let Some(l) = remote_db::locate(locator, &nodes).await?
+        {
+            found = Some((locator.clone(), Some(l)));
+        }
+        if self.config.db.unlock.as_deref() == Some("tpm") && !self.tpm_enabled() && self.mode == Mode::Privacy && !self.quiet {
+            eprintln!("privacy mode: the TPM unlock aid in config.toml is ignored");
+        }
+        if found.is_none() && self.tpm_enabled() {
+            match self.tpm_unseal(factor) {
+                Ok(answer) => {
+                    let locator = answer.locator(self.password()?.as_bytes())?;
+                    match remote_db::locate(&locator, &nodes).await? {
+                        Some(l) => found = Some((locator, Some(l))),
+                        None if !self.quiet => eprintln!("TPM: the sealed second factor finds no database (changed?); asking for the {}", factor.describe()),
+                        None => {}
+                    }
+                }
+                Err(e) if !self.quiet => eprintln!("TPM unlock: {e:#}; asking for the {}", factor.describe()),
+                Err(_) => {}
+            }
+        }
+        let (locator, located) = match found {
+            Some(f) => f,
+            None => {
+                let locator = self.factor_answer(factor)?.locator(self.password()?.as_bytes())?;
+                let located = remote_db::locate(&locator, &nodes).await?;
+                (locator, located)
+            }
+        };
+        if let Some(l) = &located
+            && !l.unreachable.is_empty()
+            && !self.quiet
+        {
+            eprintln!("warning: database nodes not reachable: {}", l.unreachable.join(", "));
+        }
+        let _ = self.remote_state.set(RemoteState { locator, located });
+        Ok(self.remote_state.get().expect("set above"))
+    }
+
+    /// `keys()` is synchronous; the remote state is loaded before by `prepare`.
+    pub(crate) fn remote_state_blocking(&self) -> Result<&RemoteState> {
+        self.remote_state.get().context("remote database not loaded")
+    }
+
+    /// Loads the remote database before a command runs (remote mode).
+    pub(crate) async fn prepare(&self) -> Result<()> {
+        if self.remote {
+            self.remote_state().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes the database to a new location and removes the old versions.
+    pub(crate) async fn push_db(&self, tree: &mistarcs_core::Tree) -> Result<(DbVersion, usize)> {
+        let keys = self.keys()?;
+        let state = self.remote_state().await?;
+        let engine = self.engine_nodes_only()?;
+        let (targets, all, k) = self.db_targets(&engine)?;
+
+        // single-user mode: search again right before writing; if another
+        // device wrote meanwhile, refuse instead of overwriting its changes
+        let fresh = remote_db::locate(&state.locator, &all).await?;
+        let expected = state.located.as_ref().map(|l| l.db.generation);
+        let found = fresh.as_ref().map(|l| l.db.generation);
+        if found != expected {
+            return Err(DbConflict { expected, found }.into());
+        }
+
+        let generation = expected.map(|g| g + 1).unwrap_or(1);
+        let db = RemoteDb::new(keys.master(), tree.clone(), generation);
+        let avoid: Vec<u16> = fresh.iter().flat_map(|l| std::iter::once(l.current.slot).chain(l.stale.iter().map(|v| v.slot))).collect();
+        let written = remote_db::write(&state.locator, &db, &targets, k, &avoid).await?;
+        // the new version is complete: remove all older ones
+        let mut failed = 0;
+        if let Some(l) = &fresh {
+            failed += remote_db::delete_version(&l.current, &all).await;
+            for v in &l.stale {
+                failed += remote_db::delete_version(v, &all).await;
+            }
+        }
+        Ok((written, failed))
+    }
+
+    /// After a command that changed the catalog: in remote mode, move the
+    /// database to a new location. (In local mode the catalog is already saved.)
+    pub(crate) async fn persist(&self, catalog: &Catalog) -> Result<()> {
+        if self.remote {
+            let (_, failed) = self.push_db(catalog.tree()).await?;
+            if failed > 0 && !self.quiet {
+                eprintln!("warning: {failed} fragments of the previous database version could not be deleted yet");
+            }
+        }
+        Ok(())
+    }
+
+    /// Placement candidates with jurisdiction, measured capacity and weight.
+    /// Weight is the configured `weight` if set, else the measured capacity
+    /// (so faster nodes get more fragments), else 1.
+    pub(crate) fn candidates(&self, engine: &Engine, names: &[String]) -> Vec<placement::Candidate> {
+        names
+            .iter()
+            .map(|n| {
+                let capacity = engine.capacity(n);
+                let weight = self.config.weight(n).or(capacity).unwrap_or(1.0);
+                let jurisdiction = self.config.jurisdiction_effective(n).map(|(code, _)| code);
+                placement::Candidate { name: n.clone(), jurisdiction, capacity, weight, site: self.config.site(n) }
+            })
+            .collect()
+    }
+
+    /// Configured nodes as kind + fingerprint (for manifest files).
+    pub(crate) fn node_refs(&self) -> Result<BTreeMap<String, NodeRef>> {
+        self.config
+            .nodes
+            .keys()
+            .map(|name| {
+                let nc = self.config.node(name)?;
+                Ok((name.clone(), NodeRef { fingerprint: self.connectors.fingerprint(&nc.kind, &nc.options), kind: nc.kind }))
+            })
+            .collect()
+    }
+
+    /// Builds and encrypts the manifest file of a catalog entry.
+    pub(crate) fn write_manifest(&self, m: &FileManifest, out: &Path, own_password: bool) -> Result<()> {
+        let password = if own_password { Some(read_new_secret("manifest password", MANIFEST_PASSWORD_ENV)?) } else { None };
+        self.write_manifest_with(m, out, password.as_ref(), &self.node_refs()?)
+    }
+
+    /// Writes one manifest file: with `password` its own, else vault mode.
+    pub(crate) fn write_manifest_with(&self, m: &FileManifest, out: &Path, password: Option<&Zeroizing<String>>, refs: &BTreeMap<String, NodeRef>) -> Result<()> {
+        let nodes = m
+            .nodes()
+            .into_iter()
+            .map(|n| refs.get(&n).cloned().map(|r| (n.clone(), r)).with_context(|| format!("node '{n}' is not configured")))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let bundle = ManifestBundle::new(m.clone(), nodes);
+        let data = match password {
+            Some(pw) => bundle.encrypt(BundleKey::Password(pw.as_bytes()))?,
+            None => bundle.encrypt(BundleKey::Vault(self.keys()?.as_ref()))?,
+        };
+        std::fs::write(out, data).with_context(|| format!("cannot write {}", out.display()))?;
+        Ok(())
+    }
+
+    /// Reads a manifest file, asking for its password or the vault password.
+    pub(crate) fn read_manifest(&self, path: &Path) -> Result<ManifestBundle> {
+        let data = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        if ManifestBundle::needs_password(&data)? {
+            let pw = read_secret("Manifest password: ", MANIFEST_PASSWORD_ENV)?;
+            ManifestBundle::decrypt(&data, BundleKey::Password(pw.as_bytes()))
+        } else {
+            ManifestBundle::decrypt(&data, BundleKey::Vault(self.keys()?.as_ref()))
+        }
+    }
+
+    pub(crate) fn catalog(&self) -> Result<Catalog> {
+        if self.remote {
+            let state = self.remote_state_blocking()?;
+            let (tree, notes) = state.located.as_ref().map(|l| (l.db.tree.clone(), l.db.notes.clone())).unwrap_or_default();
+            self.show_notes(&notes);
+            return Ok(Catalog::memory(self.keys()?.catalog.clone(), tree));
+        }
+        let mut catalog = Catalog::open(self.catalog_path(), self.keys()?.catalog.clone())?;
+        if catalog.converted() {
+            // written in the new format once, so the conversion runs only once
+            self.show_notes(&catalog.take_notes());
+            catalog.save()?;
+        }
+        Ok(catalog)
+    }
+
+    /// What converting an older catalog format had to change.
+    fn show_notes(&self, notes: &[String]) {
+        if !self.quiet {
+            for n in notes {
+                eprintln!("note: {n}");
+            }
+        }
+    }
+
+    /// Engine with unlocked vault and catalog.
+    pub(crate) fn engine(&self) -> Result<Engine> {
+        self.engine_for(Direction::Both)
+    }
+
+    /// Engine for one direction: learned connections for uploads or downloads.
+    pub(crate) fn engine_for(&self, dir: Direction) -> Result<Engine> {
+        let keys = self.keys()?;
+        let mut engine = self.engine_with(self.catalog()?, dir)?;
+        engine.set_keys(keys);
+        Ok(engine)
+    }
+
+    /// Engine for node operations that need neither vault nor catalog.
+    pub(crate) fn engine_nodes_only(&self) -> Result<Engine> {
+        // never saved: a throw-away catalog with a random key
+        self.engine_with(Catalog::open(self.home.join("unused.catalog"), mistarcs_core::crypto::random_key())?, Direction::Both)
+    }
+
+    pub(crate) fn team_edition(&self) -> bool {
+        self.mode.professional_only() || self.policy.policy.require_professional_storage == Some(true)
+    }
+
+    /// SOCKS5/Tor proxy settings from the configuration.
+    /// Resolves `ask:` option values by prompting for them once per run (hidden
+    /// input, cached by label). `env:` values are left for the backend to
+    /// resolve. Use `ask` / `ask:Label` so a secret never sits in config.toml.
+    pub(crate) fn resolve_asks(&self, node: &str, opts: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+        let mut out = opts.clone();
+        if out.values().any(|v| v.starts_with(accounts::PREFIX)) {
+            let store = self.secret_store()?;
+            for (k, v) in out.iter_mut() {
+                if let Some(name) = v.strip_prefix(accounts::PREFIX) {
+                    *v = store
+                        .get(name)
+                        .with_context(|| format!("node '{node}': {k} = {v} is not in the vault (OAuth: `mistarcs account reauth {node}`; otherwise remove the account and add it again)"))?
+                        .clone();
+                }
+            }
+        }
+        for (k, v) in out.iter_mut() {
+            let label = if v == "ask" {
+                Some(format!("{k} for node '{node}'"))
+            } else {
+                v.strip_prefix("ask:").map(|rest| {
+                    if rest.is_empty() { format!("{k} for node '{node}'") } else { rest.to_string() }
+                })
+            };
+            if let Some(label) = label {
+                let mut cache = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+                let val = match cache.get(&label) {
+                    Some(val) => val.clone(),
+                    None => {
+                        use std::io::IsTerminal;
+                        let secret = if std::io::stdin().is_terminal() {
+                            rpassword::prompt_password(format!("Enter {label}: ")).context("cannot read secret")?
+                        } else {
+                            // non-interactive (piped/scripted): read one line from stdin
+                            use std::io::Write;
+                            eprint!("Enter {label}: ");
+                            std::io::stderr().flush().ok();
+                            let mut line = String::new();
+                            std::io::stdin().read_line(&mut line).context("cannot read secret")?;
+                            line.trim_end_matches(['\n', '\r']).to_string()
+                        };
+                        cache.insert(label.clone(), secret.clone());
+                        secret
+                    }
+                };
+                *v = val;
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn proxy(&self) -> mistarcs_backends::ProxyConfig {
+        let p = &self.config.proxy;
+        let socks5 = match (&p.socks5, p.tor) {
+            (Some(a), _) => Some(a.clone()),
+            (None, Some(true)) => Some("127.0.0.1:9050".to_string()),
+            _ => None,
+        };
+        mistarcs_backends::ProxyConfig { socks5, stream_isolation: p.stream_isolation.unwrap_or(true) }
+    }
+
+    pub(crate) fn dev_any_storage(&self) -> bool {
+        if self.policy.policy.forbid_dev_override == Some(true) {
+            return false; // the administrator disabled the override
+        }
+        self.config.dev.allow_any_storage_class.unwrap_or(false)
+            || std::env::var(DEV_ANY_STORAGE_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    /// The team edition only allows professional node kinds, unless the
+    /// development override is active.
+    pub(crate) fn check_storage_class(&self, name: &str, kind: &str) -> Result<()> {
+        let class = self.connectors.storage_class(kind);
+        if self.enforce_classes && self.team_edition() && class != StorageClass::Professional && !self.dev_any_storage() {
+            bail!(
+                "node '{name}' ({kind}) is {} storage; team/enterprise mode only allows professional storage \
+                 (S3, FTP, WebDAV, local/NAS). For tests: [dev] allow_any_storage_class = true or {DEV_ANY_STORAGE_ENV}=1",
+                class.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn engine_with(&self, catalog: Catalog, dir: Direction) -> Result<Engine> {
+        let mut nodes = Vec::new();
+        let trained = catalog.tree().settings.streams.clone();
+        for name in self.config.nodes.keys() {
+            let nc = self.config.node(name)?;
+            self.check_storage_class(name, &nc.kind)?;
+            let mut opts = self.resolve_asks(name, &nc.options)?;
+            if let Some(t) = trained.get(name) {
+                let n = match dir {
+                    Direction::Up => t.up(),
+                    Direction::Down => t.down(),
+                    Direction::Both => t.up().max(t.down()),
+                };
+                self.apply_streams(&nc.kind, &mut opts, n as usize);
+            }
+            let backend = self.connectors.build(&nc.kind, &opts, &self.proxy()).with_context(|| format!("node '{name}'"))?;
+            nodes.push((name.clone(), backend));
+        }
+        let mut options = EngineOptions::default();
+        if let Some(s) = self.config.defaults.segment_size {
+            options.segment_size = s;
+        }
+        let ram = self.policy.policy.max_ram.as_deref().or(self.config.defaults.max_ram.as_deref());
+        options.ram_budget = config::ram_budget(ram)?;
+        if let Some(p) = self.config.defaults.probe_min_segments {
+            options.probe_min_segments = p;
+        }
+        if let Some(f) = self.config.defaults.slow_factor {
+            options.slow_factor = f.max(1.0);
+        }
+        let mut engine = Engine::new(nodes, catalog, options);
+        // nodes found down a short while ago are not asked; older ones are tried again
+        let now = mistarcs_core::vfs::now_unix();
+        let down: Vec<(String, String)> = engine
+            .catalog
+            .tree()
+            .settings
+            .down
+            .iter()
+            .filter(|(n, d)| self.config.nodes.contains_key(*n) && now.saturating_sub(d.checked_unix) < RECHECK_SECS)
+            .map(|(n, d)| (n.clone(), format!("node down since {}, asked again after {}", local_time(d.since_unix), local_time(d.checked_unix + RECHECK_SECS))))
+            .collect();
+        *self.seeded_down.lock().unwrap_or_else(|e| e.into_inner()) = down.iter().map(|(n, _)| n.clone()).collect();
+        engine.set_down(&down);
+        engine.load_speeds(&SpeedChart::load(&self.speed_path())?);
+        if !self.quiet && !self.json {
+            engine.set_progress(crate::live::printer());
+        }
+        Ok(engine)
+    }
+
+    /// Nodes left out because they are down.
+    pub(crate) fn down_nodes(&self) -> std::collections::HashSet<String> {
+        self.seeded_down.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// After a command: nodes found down are recorded in the database (and
+    /// reported), nodes that answer again are taken off the list.
+    pub(crate) async fn note_node_states(&self, engine: &mut Engine) {
+        let states = engine.node_states();
+        let seeded = self.down_nodes();
+        // fragments each node still holds after this command (e.g. none after repair --replace)
+        let usage = engine.node_usage();
+        let now = mistarcs_core::vfs::now_unix();
+        let (mut changed, mut notes) = (false, Vec::new());
+        {
+            let settings = &mut engine.catalog.tree_mut().settings;
+            for (n, why) in &states.down {
+                if seeded.contains(n) {
+                    continue; // known, not asked this time
+                }
+                match settings.down.get_mut(n) {
+                    Some(d) => {
+                        d.checked_unix = now;
+                        d.error = why.clone();
+                    }
+                    None => {
+                        settings.down.insert(n.clone(), mistarcs_core::vfs::NodeDown { since_unix: now, checked_unix: now, error: why.clone() });
+                        let held = usage.get(n).map_or(0, |u| u.fragments);
+                        notes.push(if held > 0 {
+                            format!(
+                                "warning: node '{n}' is down: {why}\n  its {held} fragments are left out until it answers again (asked every {} min); to move them: repair --replace {n}=<other node>",
+                                RECHECK_SECS / 60
+                            )
+                        } else {
+                            format!("warning: node '{n}' is down: {why}\n  it holds no fragments any more; remove it with: node remove {n}")
+                        });
+                    }
+                }
+                changed = true;
+            }
+            for n in &states.answered {
+                if settings.down.remove(n).is_some() {
+                    changed = true;
+                    notes.push(format!("node '{n}' answers again"));
+                }
+            }
+        }
+        if changed {
+            let saved = engine.catalog.save();
+            let pushed = if saved.is_ok() { self.persist(&engine.catalog).await } else { saved };
+            if let Err(e) = pushed {
+                notes.push(format!("warning: node states not saved: {e:#}"));
+            }
+        }
+        if !self.json {
+            for n in notes {
+                eprintln!("{n}");
+            }
+        }
+    }
+
+    /// Parallel connections for a node: what `node train` learned (or a
+    /// level to try), never above a `streams` or `max_concurrency` option set
+    /// by the user. Sets the host's limit and, if the plugin has one, its
+    /// own (e.g. the size of a connection pool).
+    pub(crate) fn apply_streams(&self, kind: &str, opts: &mut mistarcs_backends::Options, wanted: usize) {
+        let own = ["max_concurrency", "streams"].iter().filter_map(|k| opts.get(*k).and_then(|v| v.parse::<usize>().ok())).min();
+        let n = own.map_or(wanted, |o| o.min(wanted)).max(1).to_string();
+        opts.insert("max_concurrency".into(), n.clone());
+        if self.connectors.manifest(kind).is_some_and(|m| m.options.iter().any(|o| o.name == "streams")) {
+            opts.insert("streams".into(), n);
+        }
+    }
+
+    pub(crate) fn speed_path(&self) -> PathBuf {
+        self.home.join("speed.json")
+    }
+
+    /// Persists the speed measurements collected by this run.
+    pub(crate) fn save_speeds(&self, engine: &Engine) {
+        if self.remote {
+            return; // remote mode leaves no files behind
+        }
+        if let Err(e) = engine.speeds().save(&self.speed_path()) {
+            eprintln!("warning: cannot save speed chart: {e:#}");
+        }
+    }
+
+    pub(crate) fn out(&self, value: serde_json::Value, text: impl FnOnce() -> String) {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+        } else {
+            let t = text();
+            if !t.is_empty() {
+                println!("{t}");
+            }
+        }
+    }
+}
