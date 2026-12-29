@@ -383,15 +383,25 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
         removal.orphaned.extend(r.orphaned);
         removal.kept.extend(r.kept);
     }
-    // record the removal first (remote mode: may fail on a conflict), then
-    // delete the fragments, so no catalog points to deleted data
+    // record the removal with its fragments in the deletion queue first
+    // (remote mode: may fail on a conflict), then delete, so no catalog points
+    // to deleted data and nothing is forgotten when a storage does not answer
+    engine.catalog.tree_mut().queue_delete(&removal.orphaned);
     engine.catalog.save()?;
     ctx.persist(&engine.catalog).await?;
-    // all contents in one go: one table, every storage at once
-    let report = engine.delete_contents(&removal.orphaned).await;
+    // the whole queue in one go (also what earlier commands left): one table,
+    // every storage at once; storages known to be down are left out
+    let purge = engine.purge(&ctx.down_nodes(), None).await;
     ctx.note_node_states(&mut engine).await;
+    engine.catalog.save()?;
+    if let Err(e) = ctx.persist(&engine.catalog).await {
+        // harmless: deleting a fragment twice is fine, they are tried again later
+        eprintln!("warning: the shorter deletion queue could not be written to the remote database: {e:#}");
+    }
+    let report = purge.delete.clone();
     let failed = report.failed;
-    ctx.out(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "failed_fragments": failed, "delete": report }), || {
+    let left = purge.left;
+    ctx.out(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "failed_fragments": failed, "queued_fragments": left, "delete": report }), || {
         let mut s = format!("deleted {}, {}", count(removal.files, "file", "files"), count(removal.dirs, "directory", "directories"));
         if !removal.kept.is_empty() {
             s.push_str(&format!("\nkept (immutable, attribute i): {}", removal.kept.join(", ")));
@@ -400,8 +410,14 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
             s.push('\n');
             s.push_str(&describe_delete(&report));
         }
-        if failed > 0 {
-            s.push_str(&format!("\n{failed} fragments could not be deleted (node unreachable)"));
+        if left > 0 {
+            let down: Vec<&String> = purge.skipped.keys().collect();
+            let why = if down.is_empty() {
+                String::new()
+            } else {
+                format!(" (left out: {})", down.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+            };
+            s.push_str(&format!("\nin the deletion queue{why}: {}, deleted once the storage answers (pending shows them)", count(left, "fragment", "fragments")));
         }
         s
     });
