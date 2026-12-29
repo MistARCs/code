@@ -59,8 +59,8 @@ operation, very large data sets.
   publisher verification with Microsoft is open. Google and Dropbox have no
   verified MistARCs app yet: you need your own developer app, and providers
   restrict apps in testing mode. Outlook.com and Microsoft 365 mailboxes sign
-  in with OAuth (XOAUTH2, provider `outlook`); this is tested against a
-  stand-in server, not yet against a real Outlook mailbox.
+  in with OAuth (XOAUTH2, provider `outlook`), tested live with an
+  Outlook.com mailbox; Microsoft 365 business mailboxes are not tested yet.
 
 ## Reliability limits
 
