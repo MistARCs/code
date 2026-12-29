@@ -1,0 +1,74 @@
+name: Bug report
+description: Something does not work as described
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing MistARCs. This is a public alpha: please read [ALPHA.md](https://github.com/MistARCs/code/blob/main/ALPHA.md) for the known limits first.
+
+        **Never post** passwords, tokens, keys, codewords, `vault.json`, `secrets.vault`, catalog files or private file names. Replace them with placeholders.
+        **Security problems** do not belong here: report them privately, see [SECURITY.md](https://github.com/MistARCs/code/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `mistarcs version`
+      placeholder: "mistarcs 0.1.0 (main 1a2b3c4, built 2026-12-30)"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows
+        - Linux
+        - Tails
+        - macOS
+        - other
+    validations:
+      required: true
+  - type: input
+    id: storages
+    attributes:
+      label: Storage kinds involved
+      description: e.g. s3, imap (outlook), gdrive, smb, local
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: What you ran (shell or command line)
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: What MistARCs printed, with `--json` if possible. Remove secrets and private names.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Steps to reproduce, how often it happens, network (Tor, proxy), file sizes
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send it
+      options:
+        - label: I removed passwords, tokens, keys, codewords and private file names from everything above
+          required: true
+        - label: This is not a security vulnerability (those go to private reporting, see SECURITY.md)
+          required: true

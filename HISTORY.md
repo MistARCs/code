@@ -76,3 +76,5 @@ happened before, in short:
 - Secrets hardened: no plain-text secrets in config.toml any more, `oauth`
   writes into the vault, `account secure` moves older plain-text secrets
   into the vault
+- Issue forms for bug reports and suggestions; SECURITY.md with private
+  vulnerability reporting
