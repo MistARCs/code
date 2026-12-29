@@ -10,7 +10,9 @@
 //! (required), `port` (default 993), `folder` (default `MistARCs`),
 //! `max_object_size` (default 16 MiB; base64 adds about 33 %), `streams`
 //! (default 1: parallel IMAP connections).
-//! Experimental storage: mailboxes are not meant for file storage.
+//! Consumer storage, like the big clouds: tested live against several
+//! providers. Mail providers limit mailbox and message sizes and may not
+//! expect mailboxes to be used for file storage: check their terms.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Mutex;
@@ -280,7 +282,7 @@ impl Imap {
 
 impl StorageConnector for Imap {
     fn manifest() -> Manifest {
-        Manifest::new("imap", "IMAP mailbox", env!("CARGO_PKG_VERSION"), Class::Experimental)
+        Manifest::new("imap", "IMAP mailbox", env!("CARGO_PKG_VERSION"), Class::Consumer)
             .batch_delete()
             .need(Need::Tcp)
             .need(Need::Tls)

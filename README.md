@@ -38,7 +38,7 @@ the program itself contains none. Install only the ones you use.
 | `onedrive` | consumer     | Microsoft Graph                             | OAuth refresh token required |
 | `gdrive`   | consumer     | Google Drive API v3                         | OAuth refresh token required |
 | `dropbox`  | consumer     | Dropbox API v2                              | OAuth refresh token required |
-| `imap`     | experimental | fragment = mail with base64 attachment      | `tls = implicit` (993), `starttls` or `none` (143); default 1 connection, max 16 MiB per fragment |
+| `imap`     | consumer     | fragment = mail with base64 attachment      | `tls = implicit` (993), `starttls` or `none` (143); default 1 connection, max 16 MiB per fragment |
 | `telegram` | experimental | fragment = bot document in a chat           | no listing, default max 20 MB per fragment |
 
 Options, data layout and node fingerprints are the same as in the versions
