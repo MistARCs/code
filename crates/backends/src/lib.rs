@@ -74,7 +74,7 @@ pub fn parse_size(s: &str) -> Result<u64> {
 pub fn storage_class(kind: &str) -> StorageClass {
     match kind {
         "local" | "s3" | "ftp" | "sftp" | "webdav" => StorageClass::Professional,
-        "onedrive" | "gdrive" | "dropbox" => StorageClass::Consumer,
+        "onedrive" | "gdrive" | "dropbox" | "imap" => StorageClass::Consumer,
         _ => StorageClass::Experimental,
     }
 }

@@ -19,7 +19,9 @@
 //! renewed through the host's HTTP before it expires, and once more when the
 //! server refuses it. Tokens never go into errors.
 //!
-//! Experimental storage: mailboxes are not meant for file storage.
+//! Consumer storage, like the big clouds: tested live against several
+//! providers. Mail providers limit mailbox and message sizes and may not
+//! expect mailboxes to be used for file storage: check their terms.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Mutex;
@@ -507,7 +509,7 @@ impl Imap {
 
 impl StorageConnector for Imap {
     fn manifest() -> Manifest {
-        Manifest::new("imap", "IMAP mailbox", env!("CARGO_PKG_VERSION"), Class::Experimental)
+        Manifest::new("imap", "IMAP mailbox", env!("CARGO_PKG_VERSION"), Class::Consumer)
             .batch_delete()
             .need(Need::Tcp)
             .need(Need::Tls)
