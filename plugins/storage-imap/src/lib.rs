@@ -6,10 +6,19 @@
 //! the host's certificate policy.
 //!
 //! Options (compatible with the former built-in `imap`, same mail format, so
-//! the plugin can replace it without moving data): `host`, `user`, `password`
-//! (required), `port` (default 993), `folder` (default `MistARCs`),
-//! `max_object_size` (default 16 MiB; base64 adds about 33 %), `streams`
-//! (default 1: parallel IMAP connections).
+//! the plugin can replace it without moving data): `host`, `user`, `password`,
+//! `port` (default 993), `folder` (default `MistARCs`), `max_object_size`
+//! (default 16 MiB; base64 adds about 33 %), `streams` (default 1: parallel
+//! IMAP connections).
+//!
+//! Sign-in: with `password` (LOGIN), or with OAuth (SASL XOAUTH2) for
+//! mailboxes that no longer take passwords, such as Outlook.com and
+//! Microsoft 365: `refresh_token` and `client_id` (the account assistant
+//! fills them with the `outlook` provider), optionally `client_secret`,
+//! `token_url` and `scope`; or a fixed `access_token`. The access token is
+//! renewed through the host's HTTP before it expires, and once more when the
+//! server refuses it. Tokens never go into errors.
+//!
 //! Consumer storage, like the big clouds: tested live against several
 //! providers. Mail providers limit mailbox and message sizes and may not
 //! expect mailboxes to be used for file storage: check their terms.
@@ -19,6 +28,18 @@ use std::sync::Mutex;
 
 use mistarcs_plugin_sdk::util::{base64, base64_decode};
 use mistarcs_plugin_sdk::*;
+use serde::Deserialize;
+
+/// Application (client) ID of the MistARCs app registration at Microsoft
+/// (public client, no secret; the one the OneDrive plugin uses).
+const MISTARCS_CLIENT_ID: &str = "79943fec-4f08-496d-8018-0a3ad7c9dcb4";
+/// `common`: personal as well as work and school accounts.
+const MS_DEVICE_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode";
+const MS_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+/// IMAP access to Exchange Online and Outlook.com, plus a refresh token.
+const MS_SCOPE: &str = "offline_access https://outlook.office.com/IMAP.AccessAsUser.All";
+/// Renew the access token this long before it expires.
+const REFRESH_EARLY_MS: u64 = 120_000;
 
 /// How the connection is protected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,8 +58,71 @@ struct Config {
     port: u16,
     transport: Transport,
     user: String,
-    password: String,
+    login: Login,
     folder: String,
+}
+
+/// How the plugin signs in.
+enum Login {
+    /// IMAP LOGIN with the password
+    Password(String),
+    /// SASL XOAUTH2 with a bearer token
+    OAuth(OAuth),
+}
+
+/// The OAuth client and the current tokens.
+struct OAuth {
+    token_url: String,
+    client_id: String,
+    client_secret: String,
+    scope: String,
+    /// false with a fixed `access_token`
+    refreshable: bool,
+    tokens: Mutex<Tokens>,
+}
+
+struct Tokens {
+    access: String,
+    refresh: String,
+    /// `host.now_ms()` from which the access token is renewed
+    renew_at: u64,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    #[serde(default = "one_hour")]
+    expires_in: u64,
+}
+
+fn one_hour() -> u64 {
+    3600
+}
+
+/// `user=<user>^Aauth=Bearer <token>^A^A`, base64 (the XOAUTH2 initial response).
+fn xoauth2(user: &str, token: &str) -> Result<String> {
+    if user.contains(['\x01', '\r', '\n']) || token.is_empty() || token.contains(['\x01', '\r', '\n', ' ']) {
+        return Err(Error::msg("invalid user or token for XOAUTH2"));
+    }
+    Ok(base64(format!("user={user}\x01auth=Bearer {token}\x01\x01").as_bytes()))
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    let enc = |s: &str| -> String {
+        s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    };
+    pairs.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect::<Vec<_>>().join("&")
+}
+
+/// The service's error code and description from a token answer, never tokens.
+fn token_error(status: u16, body: &[u8]) -> Error {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let code = v["error"].as_str().unwrap_or("");
+    let desc: String = v["error_description"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(200).collect();
+    let detail = [code, desc.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(": ");
+    let hint = if code == "invalid_grant" { " (the sign-in expired or was revoked: run `mistarcs account reauth <node>`)" } else { "" };
+    Error::msg(format!("IMAP OAuth token renewal failed: HTTP {status}{}{hint}", if detail.is_empty() { String::new() } else { format!(": {detail}") }))
 }
 
 /// One untagged response line, with the literals it carried.
@@ -123,7 +207,8 @@ impl Session {
         if r.ok { Ok(r) } else { Err(Error::msg(format!("IMAP {what}: {}", r.text))) }
     }
 
-    fn open(host: &Host, c: &Config) -> Result<Self> {
+    /// Connects (with TLS or STARTTLS as configured) up to the login.
+    fn connect(host: &Host, c: &Config) -> Result<Self> {
         let stream = match c.transport {
             Transport::Tls => host.tls_connect(&c.host, c.port)?,
             Transport::StartTls | Transport::Plain => host.tcp_connect(&c.host, c.port)?,
@@ -137,7 +222,49 @@ impl Session {
             s.expect("STARTTLS", "STARTTLS refused by the server").map_err(|e| Error::msg(format!("{e} (no fallback to plain text)")))?;
             s.conn.get_mut().start_tls(&c.host)?;
         }
-        s.expect(&format!("LOGIN {} {}", quoted(&c.user)?, quoted(&c.password)?), "login").map_err(|_| Error::msg("IMAP login failed"))?;
+        Ok(s)
+    }
+
+    fn login(&mut self, user: &str, password: &str) -> Result<()> {
+        self.expect(&format!("LOGIN {} {}", quoted(user)?, quoted(password)?), "login").map_err(|_| Error::msg("IMAP login failed"))?;
+        Ok(())
+    }
+
+    /// SASL XOAUTH2 (with the initial response in the command if the server
+    /// offers SASL-IR). `Ok(false)`: the server refused the token. A failure
+    /// answer ("+ <base64 JSON>") is answered with an empty line, which ends
+    /// the exchange with the tagged NO.
+    fn authenticate_xoauth2(&mut self, user: &str, token: &str) -> Result<bool> {
+        let caps = self.expect("CAPABILITY", "capability")?;
+        let caps: String = caps.untagged.iter().map(|u| u.text.to_ascii_uppercase()).collect::<Vec<_>>().join(" ");
+        if !caps.split_whitespace().any(|c| c == "AUTH=XOAUTH2") {
+            return Err(Error::msg("the IMAP server does not offer OAuth sign-in (AUTH=XOAUTH2)"));
+        }
+        let ir = xoauth2(user, token)?;
+        let tag = format!("m{}", self.next_tag);
+        self.next_tag += 1;
+        let mut pending = if caps.split_whitespace().any(|c| c == "SASL-IR") {
+            self.conn.get_mut().write_all(format!("{tag} AUTHENTICATE XOAUTH2 {ir}\r\n").as_bytes())?;
+            None
+        } else {
+            self.conn.get_mut().write_all(format!("{tag} AUTHENTICATE XOAUTH2\r\n").as_bytes())?;
+            Some(ir)
+        };
+        loop {
+            let r = self.read_response()?;
+            if let Some(rest) = r.text.strip_prefix(&format!("{tag} ")) {
+                return Ok(rest.starts_with("OK"));
+            }
+            if r.text.starts_with('+') {
+                let answer = pending.take().unwrap_or_default();
+                self.conn.get_mut().write_all(format!("{answer}\r\n").as_bytes())?;
+            }
+        }
+    }
+
+    /// Selects the fragment folder (created if missing).
+    fn select_folder(&mut self, c: &Config) -> Result<()> {
+        let s = self;
         // The former built-in connector quoted the folder name twice, so its
         // data lies in a folder whose name includes the quotes ("MistARCs").
         // If that folder exists, keep using it: existing data stays readable
@@ -145,14 +272,14 @@ impl Session {
         let legacy = format!("\"{}\"", c.folder);
         if s.command(&format!("SELECT {}", quoted(&legacy)?))?.ok {
             s.folder = legacy;
-            return Ok(s);
+            return Ok(());
         }
         let folder = quoted(&c.folder)?;
         if !s.command(&format!("SELECT {folder}"))?.ok {
             s.expect(&format!("CREATE {folder}"), "create folder")?;
             s.expect(&format!("SELECT {folder}"), "select folder")?;
         }
-        Ok(s)
+        Ok(())
     }
 
     fn append(&mut self, msg: &[u8]) -> Result<()> {
@@ -247,6 +374,44 @@ fn check_name(key: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::msg(format!("invalid object name '{key}'"))) }
 }
 
+/// The sign-in from the options: `auth`, else OAuth when a token is given,
+/// else the password (the OAuth rules are those of the OneDrive plugin).
+fn login(options: &Options) -> Result<Login> {
+    let get = |k: &str| options.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let (access, refresh) = (get("access_token"), get("refresh_token"));
+    let oauth = match get("auth").as_deref() {
+        Some("password") => false,
+        Some("xoauth2") | Some("oauth") | Some("oauth2") => true,
+        None => access.is_some() || refresh.is_some(),
+        Some(other) => return Err(Error::msg(format!("auth must be password or xoauth2, not '{other}'"))),
+    };
+    if !oauth {
+        let pw = options.get("password").cloned().filter(|p| !p.is_empty());
+        return pw.map(Login::Password).ok_or_else(|| Error::msg("missing option 'password' (or sign in with OAuth: refresh_token and client_id)"));
+    }
+    let token_url = get("token_url").unwrap_or_else(|| MS_TOKEN_URL.into());
+    if !(token_url.starts_with("https://") || token_url.starts_with("http://")) {
+        return Err(Error::msg("token_url must start with https:// or http://"));
+    }
+    let (tokens, refreshable, client_id) = match (access, refresh) {
+        (Some(access), None) => (Tokens { access, refresh: String::new(), renew_at: u64::MAX }, false, String::new()),
+        (None, Some(refresh)) => {
+            let id = get("client_id").ok_or_else(|| Error::msg("client_id must be set when refresh_token is set"))?;
+            (Tokens { access: String::new(), refresh, renew_at: 0 }, true, id)
+        }
+        (Some(_), Some(_)) => return Err(Error::msg("access_token and refresh_token cannot be set at the same time")),
+        (None, None) => return Err(Error::msg("OAuth sign-in needs refresh_token and client_id, or access_token (`mistarcs account add imap` fills them)")),
+    };
+    Ok(Login::OAuth(OAuth {
+        token_url,
+        client_id,
+        client_secret: get("client_secret").unwrap_or_default(),
+        scope: get("scope").unwrap_or_else(|| MS_SCOPE.into()),
+        refreshable,
+        tokens: Mutex::new(tokens),
+    }))
+}
+
 struct Imap {
     host: Host,
     cfg: Config,
@@ -256,16 +421,78 @@ struct Imap {
 }
 
 impl Imap {
+    /// A valid access token and whether it was renewed just now; renewed when
+    /// it is about to expire or is `stale` (the server refused it).
+    fn token(&self, o: &OAuth, stale: Option<&str>) -> Result<(String, bool)> {
+        let mut t = o.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = t.access.is_empty() || self.host.now_ms() >= t.renew_at;
+        if o.refreshable && (expired || stale == Some(t.access.as_str())) {
+            self.renew(o, &mut t)?;
+            return Ok((t.access.clone(), true));
+        }
+        Ok((t.access.clone(), false))
+    }
+
+    /// Exchanges the refresh token (the service may rotate it).
+    fn renew(&self, o: &OAuth, t: &mut Tokens) -> Result<()> {
+        let mut pairs = vec![("client_id", o.client_id.as_str())];
+        if !o.client_secret.is_empty() {
+            pairs.push(("client_secret", o.client_secret.as_str()));
+        }
+        pairs.extend([("grant_type", "refresh_token"), ("refresh_token", t.refresh.as_str())]);
+        if !o.scope.is_empty() {
+            pairs.push(("scope", o.scope.as_str()));
+        }
+        let headers = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")];
+        let r = self.host.http("POST", &o.token_url, &headers, form(&pairs).as_bytes())?;
+        if r.status != 200 {
+            return Err(token_error(r.status, &r.body));
+        }
+        let answer: TokenResponse = serde_json::from_slice(&r.body).map_err(|_| Error::msg("IMAP OAuth token renewal: invalid answer"))?;
+        t.access = answer.access_token;
+        if let Some(rt) = answer.refresh_token.filter(|rt| !rt.is_empty()) {
+            t.refresh = rt;
+        }
+        t.renew_at = (self.host.now_ms() + answer.expires_in.saturating_mul(1000)).saturating_sub(REFRESH_EARLY_MS);
+        Ok(())
+    }
+
+    /// A new signed-in session on the fragment folder. With OAuth a refused
+    /// token is renewed once (it may have been revoked or expired early).
+    fn open_session(&self) -> Result<Session> {
+        let mut s = Session::connect(&self.host, &self.cfg)?;
+        match &self.cfg.login {
+            Login::Password(pw) => s.login(&self.cfg.user, pw)?,
+            Login::OAuth(o) => {
+                let (token, renewed) = self.token(o, None)?;
+                if !s.authenticate_xoauth2(&self.cfg.user, &token)? {
+                    if renewed || !o.refreshable {
+                        return Err(Error::msg(
+                            "IMAP sign-in with OAuth refused (is IMAP enabled for this mailbox, and was the sign-in made for IMAP?)",
+                        ));
+                    }
+                    let (token, _) = self.token(o, Some(&token))?;
+                    s = Session::connect(&self.host, &self.cfg)?;
+                    if !s.authenticate_xoauth2(&self.cfg.user, &token)? {
+                        return Err(Error::msg("IMAP sign-in with OAuth refused, also with a renewed token (is IMAP enabled for this mailbox?)"));
+                    }
+                }
+            }
+        }
+        s.select_folder(&self.cfg)?;
+        Ok(s)
+    }
+
     /// Runs `op` on a pooled session; retries once on a fresh one.
     fn with<T>(&self, mut op: impl FnMut(&mut Session) -> Result<T>) -> Result<T> {
         let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let (mut s, fresh) = match pooled {
             Some(s) => (s, false),
-            None => (Session::open(&self.host, &self.cfg)?, true),
+            None => (self.open_session()?, true),
         };
         let result = match op(&mut s) {
             Err(Error::Other(_)) if !fresh => {
-                s = Session::open(&self.host, &self.cfg)?;
+                s = self.open_session()?;
                 op(&mut s)
             }
             r => r,
@@ -286,19 +513,43 @@ impl StorageConnector for Imap {
             .batch_delete()
             .need(Need::Tcp)
             .need(Need::Tls)
+            .need(Need::Http)
+            .provider(
+                "outlook",
+                "Outlook.com, Hotmail, Microsoft 365 (sign in with Microsoft, no password)",
+                &[("host", "outlook.office365.com"), ("tls", "implicit"), ("port", "993"), ("auth", "xoauth2")],
+                Auth::OauthDevice {
+                    device_url: MS_DEVICE_URL.into(),
+                    token_url: MS_TOKEN_URL.into(),
+                    scope: MS_SCOPE.into(),
+                    client_id: Some(MISTARCS_CLIENT_ID.into()),
+                    secret: false,
+                    help: "Signs in with the MistARCs app; a company may have to allow it first (admin consent), and IMAP must be enabled for the mailbox.".into(),
+                },
+            )
             .option("host", &["required", "identity"], "IMAP server")
             .option("tls", &[], "implicit (TLS from the start), starttls, or none (unencrypted: only on networks you trust)")
             .default_value("implicit")
             .option("port", &["identity"], "port (empty: 993 with implicit TLS, else 143)")
-            .option("user", &["required", "identity"], "login name")
-            .option("password", &["required", "secret"], "password (or app password)")
+            .option("user", &["required", "identity"], "login name (Outlook: the mail address)")
+            .option("password", &["secret"], "password or app password (not needed with OAuth)")
+            .option("auth", &["advanced"], "password or xoauth2 (empty: xoauth2 if a refresh_token or access_token is set)")
+            .option("refresh_token", &["secret", "advanced"], "OAuth refresh token for XOAUTH2 (needs client_id)")
+            .option("client_id", &["advanced"], "OAuth application (client) id")
+            .option("client_secret", &["secret", "advanced"], "OAuth client secret (confidential apps only)")
+            .option("access_token", &["secret", "advanced"], "fixed OAuth access token instead of refresh_token (expires after about an hour)")
+            .option("token_url", &["advanced"], "OAuth token endpoint")
+            .default_value(MS_TOKEN_URL)
+            .option("scope", &["advanced"], "OAuth scope asked for when the token is renewed")
+            .default_value(MS_SCOPE)
+            .option("provider", &["advanced"], "the preset the account assistant used (outlook)")
             .option("folder", &["identity", "advanced"], "folder for the fragments")
             .default_value("MistARCs")
             .option("max_object_size", &["advanced"], "largest fragment in bytes")
             .default_value("16777216")
             .option("streams", &["advanced"], "parallel connections")
             .default_value("1")
-            .describe("Fragments as mail attachments in an IMAP folder, over TLS (implicit or STARTTLS) or, on trusted networks, unencrypted; through the host's transport: goes through Tor like every other connector.")
+            .describe("Fragments as mail attachments in an IMAP folder, over TLS (implicit or STARTTLS) or, on trusted networks, unencrypted; signs in with a password or with OAuth (XOAUTH2, e.g. Outlook.com); through the host's transport: goes through Tor like every other connector.")
     }
 
     fn open(host: Host, options: &Options) -> Result<Self> {
@@ -318,7 +569,7 @@ impl StorageConnector for Imap {
             port: get("port").map(|p| p.parse().map_err(|_| Error::msg("invalid port"))).transpose()?.unwrap_or(if transport == Transport::Tls { 993 } else { 143 }),
             transport,
             user: get("user").ok_or_else(|| Error::msg("missing option 'user'"))?,
-            password: options.get("password").cloned().ok_or_else(|| Error::msg("missing option 'password'"))?,
+            login: login(options)?,
             folder,
         };
         let max_object_size = get("max_object_size").map(|v| v.parse().map_err(|_| Error::msg("invalid max_object_size"))).transpose()?.unwrap_or(16 << 20);
@@ -436,6 +687,49 @@ mod tests {
         // a server that turned CRLF into LF
         let lf = String::from_utf8(msg).unwrap().replace("\r\n", "\n");
         assert_eq!(extract_attachment(lf.as_bytes()).unwrap(), data);
+    }
+
+    #[test]
+    fn xoauth2_initial_response() {
+        // the example from Google's XOAUTH2 description
+        assert_eq!(
+            xoauth2("someuser@example.com", "ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg").unwrap(),
+            "dXNlcj1zb21ldXNlckBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnZGOWRmdDRxbVRjMk52YjNSbGNrQmhkSFJoZG1semRHRXVZMjl0Q2cBAQ=="
+        );
+        assert!(xoauth2("a@b", "").is_err());
+        assert!(xoauth2("a@b", "tok\r\nA1 LOGOUT").is_err());
+        assert!(xoauth2("a\x01b", "tok").is_err());
+    }
+
+    #[test]
+    fn sign_in_from_options() {
+        let o = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Options>();
+        assert!(matches!(login(&o(&[("password", "pw")])).unwrap(), Login::Password(p) if p == "pw"));
+        assert!(login(&o(&[])).err().unwrap().to_string().contains("password"));
+        match login(&o(&[("refresh_token", "rt"), ("client_id", "id")])).unwrap() {
+            Login::OAuth(a) => {
+                assert!(a.refreshable);
+                assert_eq!((a.token_url.as_str(), a.scope.as_str(), a.client_id.as_str()), (MS_TOKEN_URL, MS_SCOPE, "id"));
+            }
+            Login::Password(_) => panic!("expected OAuth"),
+        }
+        assert!(matches!(login(&o(&[("access_token", "at")])).unwrap(), Login::OAuth(a) if !a.refreshable));
+        // a password beside a token: the token wins unless auth says otherwise
+        assert!(matches!(login(&o(&[("password", "pw"), ("access_token", "at")])).unwrap(), Login::OAuth(_)));
+        assert!(matches!(login(&o(&[("password", "pw"), ("access_token", "at"), ("auth", "password")])).unwrap(), Login::Password(_)));
+        assert!(login(&o(&[("refresh_token", "rt")])).is_err(), "client_id missing");
+        assert!(login(&o(&[("auth", "xoauth2")])).is_err(), "no token");
+        assert!(login(&o(&[("access_token", "a"), ("refresh_token", "r"), ("client_id", "id")])).is_err());
+        assert!(login(&o(&[("auth", "kerberos"), ("password", "pw")])).is_err());
+        assert!(login(&o(&[("access_token", "a"), ("token_url", "ftp://x")])).is_err());
+    }
+
+    #[test]
+    fn token_errors_carry_no_tokens() {
+        let e = token_error(400, br#"{"error":"invalid_grant","error_description":"AADSTS70000: expired\r\nTrace ID: x","refresh_token":"SECRET"}"#).to_string();
+        assert!(e.contains("invalid_grant") && e.contains("AADSTS70000") && e.contains("account reauth"), "{e}");
+        assert!(!e.contains("SECRET") && !e.contains("Trace"), "{e}");
+        assert_eq!(form(&[("a", "b c"), ("scope", "x/y")]), "a=b%20c&scope=x%2Fy");
     }
 
     #[test]

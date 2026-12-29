@@ -38,7 +38,7 @@ the program itself contains none. Install only the ones you use.
 | `onedrive` | consumer     | Microsoft Graph                             | OAuth refresh token required |
 | `gdrive`   | consumer     | Google Drive API v3                         | OAuth refresh token required |
 | `dropbox`  | consumer     | Dropbox API v2                              | OAuth refresh token required |
-| `imap`     | consumer     | fragment = mail with base64 attachment      | `tls = implicit` (993), `starttls` or `none` (143); default 1 connection, max 16 MiB per fragment |
+| `imap`     | consumer     | fragment = mail with base64 attachment      | `tls = implicit` (993), `starttls` or `none` (143); password or OAuth (XOAUTH2, e.g. Outlook.com); default 1 connection, max 16 MiB per fragment |
 | `telegram` | experimental | fragment = bot document in a chat           | no listing, default max 20 MB per fragment |
 
 Options, data layout and node fingerprints are the same as in the versions
@@ -104,7 +104,7 @@ The binary is `target\release\mistarcs.exe`.
 ```powershell
 mistarcs init                                   # creates %APPDATA%\MistARCs (config + vault, asks for a master password)
 mistarcs account add gdrive                     # assistant: asks what the plugin needs, signs in, tests, keeps the secrets encrypted
-mistarcs account add imap
+mistarcs account add imap                       # provider outlook: signs in with Microsoft (XOAUTH2); other: server, user, password
 mistarcs node add disk1 --kind local --opt path=D:\nodes\disk1
 mistarcs node add disk2 --kind local --opt path=E:\nodes\disk2
 mistarcs node add mail  --kind imap --opt host=imap.example.org --opt user=me@example.org --opt password=env:MISTARCS_IMAP_PASSWORD
@@ -692,6 +692,17 @@ nothing.
   `env:` there.
 - IMAP: `tls = starttls` or `tls = none` for servers on port 143; `none`
   sends the password unencrypted and belongs only on networks you trust.
+- **IMAP with OAuth (Outlook.com, Hotmail, Microsoft 365):** these mailboxes
+  no longer take passwords or app passwords for IMAP. The assistant offers the
+  provider `outlook`: it sets the server (`outlook.office365.com`, port 993),
+  asks only for the mail address and signs in with the device code through
+  the MistARCs app registration (scope `IMAP.AccessAsUser.All`). The plugin
+  signs in with SASL XOAUTH2 and renews the access token itself before it
+  expires, and once more when the server refuses it. In a company the app may
+  need admin consent, and IMAP must be enabled for the mailbox. Without the
+  assistant: `--opt auth=xoauth2 --opt refresh_token=... --opt client_id=...`
+  (`token_url` and `scope` default to Microsoft's; another service needs its
+  own). `account reauth <name>` signs in again.
 - SMB: asks for server, share, user and password; the fragments go into the
   folder `root` (default `mistarcs`) of the share. SMB 3.1.1 only (Windows
   10 / Server 2016, Samba 4.3 and newer). Requests are signed; SMB
