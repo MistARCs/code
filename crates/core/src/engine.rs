@@ -1070,13 +1070,56 @@ impl Engine {
 
     // -- misc ----------------------------------------------------------------
 
-    /// Deletes a file; its fragments go too unless a copy still uses them
-    /// (best effort on unreachable nodes). Returns the failed deletions.
+    /// Deletes a file; its fragments go too unless a copy still uses them.
+    /// Fragments on nodes that do not answer stay in the deletion queue.
+    /// Returns how many are still queued.
     pub async fn delete_file(&mut self, vpath: &str) -> Result<usize> {
         let u = self.catalog.unlink(vpath)?;
-        let failed = if u.orphaned { self.delete_fragments(&u.manifest).await } else { 0 };
+        if u.orphaned {
+            self.catalog.tree_mut().queue_delete(std::slice::from_ref(&u.manifest));
+        }
         self.catalog.save()?;
-        Ok(failed)
+        let r = self.purge(&HashSet::new(), None).await;
+        self.catalog.save()?;
+        Ok(r.left)
+    }
+
+    /// Works through the deletion queue: deletes the queued fragments of every
+    /// configured node except those in `skip` (e.g. nodes known to be down),
+    /// or only of `only`, and takes each out of the queue once its node
+    /// confirmed it. Changes the catalog in memory; the caller saves it.
+    pub async fn purge(&mut self, skip: &HashSet<String>, only: Option<&str>) -> PurgeReport {
+        let mut shards = Vec::new();
+        let mut skipped = BTreeMap::new();
+        for (node, queue) in self.catalog.tree().pending() {
+            let wanted = only.is_none_or(|o| o == node);
+            if !wanted {
+                continue;
+            }
+            if skip.contains(node) || !self.nodes.contains_key(node) {
+                skipped.insert(node.clone(), queue.len());
+                continue;
+            }
+            shards.extend(queue.iter().map(|(locator, p)| ShardInfo {
+                index: 0,
+                node: node.clone(),
+                locator: locator.clone(),
+                hash: String::new(),
+                hint: p.hint.clone(),
+            }));
+        }
+        let mut tried: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for sh in &shards {
+            tried.entry(sh.node.clone()).or_default().push(sh.locator.clone());
+        }
+        let live = DeleteLive::new(self.progress.clone(), &self.nodes, &shards);
+        let failed = delete_shards_detailed(&self.nodes, shards, Some(&live)).await;
+        let failed_set: HashSet<(&str, &str)> = failed.iter().map(|(n, l)| (n.as_str(), l.as_str())).collect();
+        for (node, locators) in &tried {
+            let done: Vec<String> = locators.iter().filter(|l| !failed_set.contains(&(node.as_str(), l.as_str()))).cloned().collect();
+            self.catalog.tree_mut().strike_pending(node, &done);
+        }
+        PurgeReport { delete: live.report(failed.len()), left: self.catalog.tree().pending_count(), skipped }
     }
 
     /// Deletes all fragments of a file without touching the catalog
@@ -1621,6 +1664,12 @@ async fn ask_shard(nodes: &NodeMap, sh: &ShardInfo, deep: bool) -> ShardState {
 
 /// Deletes shards best effort. Returns the number of failed deletions.
 async fn delete_shards(nodes: &NodeMap, shards: Vec<ShardInfo>, live: Option<&DeleteLive>) -> usize {
+    delete_shards_detailed(nodes, shards, live).await.len()
+}
+
+/// Deletes shards best effort. Returns the ones that could not be deleted
+/// (node, locator).
+async fn delete_shards_detailed(nodes: &NodeMap, shards: Vec<ShardInfo>, live: Option<&DeleteLive>) -> Vec<(String, String)> {
     // per node, as many requests at once as it has streams; a node whose
     // plugin deletes in batches gets packages (at least one per stream),
     // every other one fragment at a time, so the progress counts each
@@ -1638,22 +1687,35 @@ async fn delete_shards(nodes: &NodeMap, shards: Vec<ShardInfo>, live: Option<&De
             jobs.push((name.clone(), (name.clone(), chunk.to_vec(), batches)));
         }
     }
-    let failed: Vec<usize> = per_node(nodes, jobs, |(name, chunk, batches)| {
+    let failed: Vec<Vec<(String, String)>> = per_node(nodes, jobs, |(name, chunk, batches)| {
         let nodes = nodes.clone();
         async move {
-            let left = match nodes.get(&name) {
-                Some(n) if batches => n.delete_many(&chunk).await.len(),
-                Some(n) => usize::from(n.delete(&chunk[0].locator, chunk[0].hint.as_deref()).await.is_err()),
-                None => chunk.len(),
+            let left: Vec<String> = match nodes.get(&name) {
+                Some(n) if batches => n.delete_many(&chunk).await,
+                Some(n) => match n.delete(&chunk[0].locator, chunk[0].hint.as_deref()).await {
+                    Ok(()) => Vec::new(),
+                    Err(_) => vec![chunk[0].locator.clone()],
+                },
+                None => chunk.iter().map(|t| t.locator.clone()).collect(),
             };
             if let Some(l) = live {
-                l.deleted(&name, chunk.len() - left, left);
+                l.deleted(&name, chunk.len() - left.len(), left.len());
             }
-            left
+            left.into_iter().map(|l| (name.clone(), l)).collect()
         }
     })
     .await;
-    failed.iter().sum()
+    failed.into_iter().flatten().collect()
+}
+
+/// What working through the deletion queue did.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct PurgeReport {
+    pub delete: DeleteReport,
+    /// fragments still queued afterwards (failed or skipped)
+    pub left: usize,
+    /// queued fragments of nodes left out (down or not configured), per node
+    pub skipped: BTreeMap<String, usize>,
 }
 
 /// What a deletion did on every node.
@@ -2140,6 +2202,87 @@ mod tests {
         let c = e.check_file("/c", false).await.unwrap();
         assert_eq!(fresh.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(c.problems.iter().all(|p| matches!(&p.state, ShardState::Unreachable(m) if m.contains("21:03"))));
+    }
+
+    /// A node that can be switched off; records what it deleted.
+    struct Switchable {
+        off: std::sync::atomic::AtomicBool,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Switchable {
+        fn kind(&self) -> &'static str {
+            "switchable"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: false, max_concurrency: 2, batch_delete: false }
+        }
+        async fn put(&self, _key: &str, _data: Bytes) -> Result<String> {
+            bail!("not used")
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("not used")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            bail!("not used")
+        }
+        async fn delete(&self, locator: &str) -> Result<()> {
+            if self.off.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("connection refused");
+            }
+            self.deleted.lock().unwrap().push(locator.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn fragments_on_an_unreachable_node_stay_queued_until_it_answers() {
+        let switch = |off: bool| Arc::new(Switchable { off: std::sync::atomic::AtomicBool::new(off), deleted: Mutex::default() });
+        let (up, flaky) = (switch(false), switch(true));
+        // one file with a fragment on each node in every segment
+        let mut m = manifest_on("up", "/a", 3);
+        for seg in &mut m.segments {
+            seg.shards.push(ShardInfo { index: 1, node: "flaky".into(), locator: format!("f{}", seg.index), hash: String::new(), hint: Some("id".into()) });
+        }
+        let mut catalog = Catalog::memory(random_key(), Default::default());
+        catalog.put(m).unwrap();
+        catalog.put(manifest_on("up", "/b", 2)).unwrap();
+        let nodes: Vec<(String, Arc<dyn Backend>)> = vec![("up".into(), up.clone()), ("flaky".into(), flaky.clone())];
+        let mut e = Engine::new(nodes, catalog, EngineOptions::default());
+
+        // the file is gone at once; what the unreachable node holds stays queued
+        assert_eq!(e.delete_file("/a").await.unwrap(), 3);
+        assert!(e.catalog.get("/a").is_none());
+        assert_eq!(up.deleted.lock().unwrap().len(), 3);
+        let q = e.catalog.tree().pending();
+        assert_eq!(q.keys().collect::<Vec<_>>(), vec!["flaky"]);
+        assert_eq!(q["flaky"]["f0"].hint.as_deref(), Some("id"), "the hint is kept for the later deletion");
+
+        // known down: left out, not asked
+        let r = e.purge(&HashSet::from(["flaky".to_string()]), None).await;
+        assert_eq!((r.left, r.skipped.get("flaky").copied(), r.delete.failed), (3, Some(3), 0));
+
+        // still unreachable: tried, still queued
+        let r = e.purge(&HashSet::new(), None).await;
+        assert_eq!((r.left, r.delete.failed), (3, 3));
+
+        // it answers again: deleted and out of the queue
+        flaky.off.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r = e.purge(&HashSet::new(), None).await;
+        assert_eq!((r.left, r.delete.failed), (0, 0));
+        let mut done = flaky.deleted.lock().unwrap().clone();
+        done.sort();
+        assert_eq!(done, vec!["f0", "f1", "f2"]);
+        assert_eq!(e.catalog.tree().pending_count(), 0);
+        assert!(e.catalog.get("/b").is_some(), "other files are untouched");
+
+        // a node that is no longer configured: kept until it is dropped by hand
+        e.catalog.tree_mut().queue_delete(&[manifest_on("gone", "/x", 2)]);
+        let r = e.purge(&HashSet::new(), None).await;
+        assert_eq!((r.left, r.skipped.get("gone").copied()), (2, Some(2)));
+        assert_eq!(e.catalog.tree_mut().drop_pending("gone"), 2);
+        assert_eq!(e.catalog.tree().pending_count(), 0);
     }
 
     #[tokio::test]

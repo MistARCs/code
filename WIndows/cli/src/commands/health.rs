@@ -212,6 +212,9 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     }
                 }
             }
+            // fragments in the deletion queue are known: they go with the queue
+            let queued = engine.catalog.tree().pending_count();
+            keep.extend(engine.catalog.tree().pending().values().flat_map(|q| q.keys().cloned()));
             let mut found = engine.orphans(&names, &keep).await;
             found.extend(skipped);
             let total: usize = found.iter().map(|f| f.orphans.len()).sum();
@@ -242,15 +245,117 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             }
             ctx.note_node_states(&mut engine).await;
             let unchecked = found.iter().any(|f| f.error.is_some());
-            ctx.out(json!({ "nodes": found, "orphans": total, "deleted": report }), || match &report {
-                Some(r) => format!("{} orphaned objects deleted, {} failed", total - r.failed, r.failed),
-                None if total > 0 && !delete => format!("{total} orphaned objects; to delete them: orphans --delete"),
-                None if total > 0 => String::new(),
-                None => "no orphaned objects".into(),
+            ctx.out(json!({ "nodes": found, "orphans": total, "deleted": report, "queued_for_deletion": queued }), || {
+                let mut s = match &report {
+                    Some(r) => format!("{} orphaned objects deleted, {} failed", total - r.failed, r.failed),
+                    None if total > 0 && !delete => format!("{total} orphaned objects; to delete them: orphans --delete"),
+                    None if total > 0 => String::new(),
+                    None => "no orphaned objects".into(),
+                };
+                if queued > 0 {
+                    s.push_str(&format!("\n{queued} fragments are in the deletion queue and not counted here (see pending)"));
+                }
+                s
             });
             Ok(match (&report, unchecked) {
                 (Some(r), _) if r.failed > 0 => 2,
                 (_, true) => 2,
+                _ => 0,
+            })
+        }
+
+        Cmd::Pending { run, node, drop, force } => {
+            let mut engine = ctx.engine()?;
+            if drop {
+                let name = node.context("--drop needs --node")?;
+                let n = engine.catalog.tree().pending().get(&name).map_or(0, |q| q.len());
+                if n == 0 {
+                    ctx.out(json!({ "node": name, "dropped": 0 }), || format!("nothing queued for '{name}'"));
+                    return Ok(0);
+                }
+                let go = force || {
+                    use std::io::IsTerminal;
+                    anyhow::ensure!(!ctx.json && std::io::stdin().is_terminal(), "forget {n} queued fragments: confirmation needed, add -f");
+                    accounts::confirm(&format!("Forget {n} queued fragments on '{name}'? They stay on that storage (orphans finds them if it comes back)."), false)?
+                };
+                if !go {
+                    ctx.out(json!({ "node": name, "dropped": 0 }), || "nothing forgotten".into());
+                    return Ok(0);
+                }
+                engine.catalog.tree_mut().drop_pending(&name);
+                engine.catalog.save()?;
+                ctx.persist(&engine.catalog).await?;
+                ctx.out(json!({ "node": name, "dropped": n }), || format!("{n} queued fragments on '{name}' forgotten"));
+                return Ok(0);
+            }
+            let down = ctx.down_nodes();
+            let mut report = None;
+            if run {
+                // a node named explicitly is tried even if it is marked down
+                let skip = if node.is_some() { std::collections::HashSet::new() } else { down.clone() };
+                let r = engine.purge(&skip, node.as_deref()).await;
+                ctx.note_node_states(&mut engine).await;
+                engine.catalog.save()?;
+                ctx.persist(&engine.catalog).await?;
+                report = Some(r);
+            }
+            let configured: std::collections::HashSet<String> = engine.node_names().into_iter().collect();
+            let down = ctx.down_nodes();
+            let rows: Vec<serde_json::Value> = engine
+                .catalog
+                .tree()
+                .pending()
+                .iter()
+                .filter(|(n, _)| node.as_ref().is_none_or(|o| o == *n))
+                .map(|(n, q)| {
+                    let state = if !configured.contains(n) {
+                        "not configured"
+                    } else if down.contains(n) {
+                        "down"
+                    } else {
+                        "reachable"
+                    };
+                    json!({ "node": n, "fragments": q.len(), "oldest_unix": q.values().map(|p| p.since_unix).min(), "state": state })
+                })
+                .collect();
+            let total: usize = rows.iter().filter_map(|r| r["fragments"].as_u64()).sum::<u64>() as usize;
+            ctx.out(json!({ "pending": rows, "total": total, "run": report }), || {
+                let mut s = String::new();
+                if let Some(r) = &report
+                    && !r.delete.nodes.is_empty()
+                {
+                    s.push_str(&describe_delete(&r.delete));
+                    s.push('\n');
+                }
+                if total == 0 {
+                    s.push_str("the deletion queue is empty");
+                    return s;
+                }
+                s.push_str(&format!("{:<16} {:>9}  {:<16} {}", "NODE", "FRAGMENTS", "QUEUED SINCE", "STATE"));
+                for r in &rows {
+                    let since = r["oldest_unix"]
+                        .as_u64()
+                        .and_then(|t| chrono::DateTime::from_timestamp(t as i64, 0))
+                        .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_default();
+                    s.push_str(&format!(
+                        "\n{:<16} {:>9}  {:<16} {}",
+                        r["node"].as_str().unwrap_or(""),
+                        r["fragments"].as_u64().unwrap_or(0),
+                        since,
+                        r["state"].as_str().unwrap_or("")
+                    ));
+                }
+                let hint = if rows.iter().any(|r| r["state"] == "not configured") {
+                    "\nnot configured: add the node again, or forget its queue with pending --drop --node NAME"
+                } else {
+                    ""
+                };
+                s.push_str(&format!("\n{} queued; pending --run deletes now{hint}", count(total, "fragment", "fragments")));
+                s
+            });
+            Ok(match &report {
+                Some(r) if r.delete.failed > 0 => 2,
                 _ => 0,
             })
         }

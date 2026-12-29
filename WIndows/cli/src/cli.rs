@@ -319,6 +319,25 @@ pub(crate) enum Cmd {
         #[arg(short, long, requires = "delete")]
         force: bool,
     },
+    /// The deletion queue: fragments of removed files that are not deleted
+    /// yet, because their storage did not answer. `rm` works through it; a
+    /// fragment leaves it only once its storage confirmed the deletion.
+    Pending {
+        /// Delete the queued fragments now (every storage not marked down,
+        /// or only --node, even if it is marked down)
+        #[arg(long, conflicts_with = "drop")]
+        run: bool,
+        /// Only this node
+        #[arg(long = "node", value_name = "NAME")]
+        node: Option<String>,
+        /// Forget the queue of a node that is gone for good (its fragments
+        /// stay where they are)
+        #[arg(long, requires = "node")]
+        drop: bool,
+        /// Do not ask before forgetting
+        #[arg(short, long, requires = "drop")]
+        force: bool,
+    },
     /// Move fragments from one node to another
     MoveFragments {
         #[arg(long)]
