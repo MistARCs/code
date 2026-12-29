@@ -25,8 +25,10 @@ use crate::oauth;
 const AAD: &[u8] = b"MistARCs account secrets v1";
 /// Option values that refer to the store.
 pub const PREFIX: &str = "vault:";
-/// Options an OAuth sign-in fills (never asked one by one).
-const OAUTH_OPTIONS: &[&str] = &["client_id", "client_secret", "refresh_token", "access_token"];
+/// Options an OAuth sign-in fills or makes needless (never asked one by one).
+const OAUTH_OPTIONS: &[&str] = &["client_id", "client_secret", "refresh_token", "access_token", "password"];
+/// The answer for "none of the providers" (ask for every option).
+const OTHER_PROVIDER: &str = "other";
 
 /// Account credentials, encrypted with the vault's secrets key.
 pub struct SecretStore {
@@ -186,7 +188,27 @@ pub async fn assistant(
     }
     let mut acc = NewAccount { name: name.clone(), options: presets.to_vec(), secrets: Vec::new() };
     let given = |acc: &NewAccount, k: &str| acc.options.iter().any(|(n, _)| n == k);
-    let oauth = !matches!(m.auth, Auth::Fields);
+
+    // a well-known service behind a generic plugin (e.g. Outlook behind IMAP)
+    let provider = match choose_provider(m, option(&acc, "provider"))? {
+        Some(p) => {
+            for (k, v) in &p.options {
+                if !given(&acc, k) {
+                    acc.options.push((k.clone(), v.clone()));
+                }
+            }
+            if !given(&acc, "provider") {
+                acc.options.push(("provider".into(), p.name.clone()));
+            }
+            Some(p.name.clone())
+        }
+        None => {
+            acc.options.retain(|(n, _)| n != "provider");
+            None
+        }
+    };
+    let auth = m.auth_for(provider.as_deref());
+    let oauth = !matches!(auth, Auth::Fields);
 
     // the options a user gives
     for opt in &m.options {
@@ -213,7 +235,7 @@ pub async fn assistant(
     }
 
     // sign-in
-    match &m.auth {
+    match auth {
         Auth::Fields => {}
         Auth::OauthDevice { device_url, token_url, scope, client_id, secret, help } => {
             let (id, sec) = client(&acc, client_id.as_deref(), *secret, help)?;
@@ -240,6 +262,35 @@ pub async fn assistant(
         acc.options.push(("transform".into(), "video".into()));
     }
     Ok(acc)
+}
+
+/// The provider for a new account: `preset` (from `--opt provider=`), or
+/// asked when the plugin offers any. `None`: no provider ("other").
+fn choose_provider(m: &Manifest, preset: Option<String>) -> Result<Option<&mistarcs_plugin_host::Provider>> {
+    let Some(first) = m.providers.first() else {
+        return Ok(None);
+    };
+    let answer = match preset {
+        Some(p) => p,
+        None => {
+            eprintln!("Providers:");
+            for p in &m.providers {
+                eprintln!("  {:<10} {}", p.name, p.label);
+            }
+            eprintln!("  {OTHER_PROVIDER:<10} any other server (asks for every setting)");
+            ask("Provider", Some(&first.name))?
+        }
+    };
+    if answer == OTHER_PROVIDER {
+        return Ok(None);
+    }
+    match m.providers.iter().find(|p| p.name == answer) {
+        Some(p) => Ok(Some(p)),
+        None => {
+            let names: Vec<&str> = m.providers.iter().map(|p| p.name.as_str()).chain([OTHER_PROVIDER]).collect();
+            bail!("unknown provider '{answer}' ({})", names.join(", "))
+        }
+    }
 }
 
 fn option(acc: &NewAccount, k: &str) -> Option<String> {
@@ -295,7 +346,7 @@ fn finish_oauth(acc: &mut NewAccount, id: String, secret: Option<Zeroizing<Strin
 pub async fn reauth(m: &Manifest, options: &BTreeMap<String, String>, secret: Option<&str>, proxy: &ProxyConfig, o: &Overrides) -> Result<String> {
     let id = options.get("client_id").context("the node has no client_id")?;
     let http = oauth::client(proxy)?;
-    match &m.auth {
+    match auth_of(m, options) {
         Auth::Fields => bail!("{} has no sign-in to renew: change its options with `account add` again", m.kind),
         Auth::OauthDevice { device_url, token_url, scope, .. } => {
             let token_url = o.token_url.clone().or_else(|| options.get("token_url").cloned()).unwrap_or_else(|| token_url.clone());
@@ -310,9 +361,14 @@ pub async fn reauth(m: &Manifest, options: &BTreeMap<String, String>, secret: Op
     }
 }
 
-/// How the plugin signs in, for `account list`.
-pub fn auth_kind(m: Option<&Manifest>) -> &'static str {
-    match m.map(|m| &m.auth) {
+/// How a node signs in: the way of its provider (option `provider`), if any.
+pub fn auth_of<'a>(m: &'a Manifest, options: &BTreeMap<String, String>) -> &'a Auth {
+    m.auth_for(options.get("provider").map(String::as_str))
+}
+
+/// How a node signs in, for `account list`.
+pub fn auth_kind(m: Option<&Manifest>, options: &BTreeMap<String, String>) -> &'static str {
+    match m.map(|m| auth_of(m, options)) {
         Some(Auth::OauthDevice { .. }) => "oauth (device code)",
         Some(Auth::OauthCode { .. }) => "oauth (code)",
         Some(Auth::Fields) => "fields",

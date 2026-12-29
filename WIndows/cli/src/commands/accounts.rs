@@ -82,7 +82,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                     .unwrap_or_default();
                 let stored = store.as_ref().map(|s| s.count(name));
                 rows.push(json!({
-                    "name": name, "kind": nc.kind, "auth": accounts::auth_kind(m), "vault_refs": refs,
+                    "name": name, "kind": nc.kind, "auth": accounts::auth_kind(m, &nc.options), "vault_refs": refs,
                     "stored_secrets": stored, "identity": identity, "plugin": m.is_some(),
                 }));
             }
@@ -130,7 +130,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         Cmd::Account(AccountCmd::Reauth { name, no_browser, auth_url, token_url }) => {
             let nc = ctx.config.node(&name)?;
             let manifest = ctx.connectors.manifest(&nc.kind).cloned().with_context(|| ctx.connectors.missing(&nc.kind))?;
-            if matches!(manifest.auth, mistarcs_plugin_host::Auth::Fields) {
+            if matches!(accounts::auth_of(&manifest, &nc.options), mistarcs_plugin_host::Auth::Fields) {
                 bail!("{} accounts have no sign-in to renew; remove the account and add it again", nc.kind);
             }
             if nc.options.get("refresh_token").is_some_and(|v| !v.starts_with(accounts::PREFIX)) {
