@@ -154,6 +154,7 @@ from.
 | `repair [path] [--replace dead=new] [--deep]` | recreate missing or broken fragments (checks like `health --quick`, `--deep` reads all) |
 | `scan [prefix] [--deep] [--max-files N] [--repair]` | scrub files oldest-first, resumable, optionally healing |
 | `orphans [--node NAME] [--delete [-f]]` | find objects on the storages no file refers to any more, delete them with `--delete` (the wandering database is never touched) |
+| `pending [--run] [--node NAME] [--drop -f]` | the deletion queue: fragments of removed files whose storage did not answer yet; `--run` deletes them now, `--drop` forgets the queue of a storage that is gone for good |
 | `move-fragments --from a --to b [--prefix /x]` | move fragments between nodes |
 
 ### Shell
@@ -268,6 +269,20 @@ and `get` (fragments per storage, fragments per second) and deletes the
 fragments of all removed files in one go. Test
 with a 30 ms round trip to the IMAP server, 115 fragments there: 37 s before,
 under 5 s now.
+
+**Deletion queue.** `rm` first records the removal together with the
+fragments to delete in the database (the deletion queue, part of the
+catalog and of the wandering database), then deletes them. A fragment leaves
+the queue only once its storage confirmed the deletion, so a storage that does
+not answer keeps its fragments queued instead of leaving them behind. Every
+`rm` works through the whole queue, also what earlier commands left; storages
+marked down are left out until they answer again. `pending` shows the queue
+per storage (fragments, queued since, state); `pending --run` deletes now
+(`--node NAME` tries that storage even if it is marked down); `pending --drop
+--node NAME` forgets the queue of a storage that is gone for good (its
+fragments stay where they are). Deleting a fragment twice is harmless, so a
+queue that could not be shortened in the remote database is simply tried
+again. `orphans` does not count queued fragments.
 
 ### Keeping data healthy
 

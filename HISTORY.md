@@ -66,3 +66,7 @@ happened before, in short:
 - Node option `site`: storages that fail together
 - Build info (`version`: branch, commit, build date)
 - ALPHA.md (what is tested, where the limits are), ROADMAP, command reference
+
+## 2026-12-30
+- Deletion queue: removed fragments stay in the database until their storage
+  confirmed the deletion; `pending` shows and works through the queue

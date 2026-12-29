@@ -43,8 +43,31 @@ use crate::factor::*;
 use crate::output::*;
 use crate::shell::*;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Stack of the thread that runs the program: Windows gives the main thread
+/// only 1 MiB, too little for a debug build (the large command set and deep
+/// futures overflow it at the start).
+const MAIN_STACK: usize = 16 << 20;
+/// Stack of the runtime's worker threads.
+const WORKER_STACK: usize = 8 << 20;
+
+fn main() -> ExitCode {
+    let main = std::thread::Builder::new().name("main".into()).stack_size(MAIN_STACK).spawn(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();
+        match rt {
+            Ok(rt) => rt.block_on(async_main()),
+            Err(e) => {
+                eprintln!("error: cannot start the async runtime: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    });
+    match main.map(|t| t.join()) {
+        Ok(Ok(code)) => code,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
     if matches!(cli.cmd, Cmd::Shell) {
         return ExitCode::from(shell(cli.json, cli.home.clone()).await);

@@ -335,12 +335,67 @@ pub struct Tree {
     contents: BTreeMap<Uuid, FileManifest>,
     #[serde(default)]
     pub settings: Settings,
+    /// the deletion queue: fragments of removed contents that are not deleted
+    /// yet, per node and locator. A fragment leaves the queue only once its
+    /// node confirmed the deletion, so a node that does not answer keeps its
+    /// fragments queued instead of leaving them behind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, BTreeMap<String, Pending>>,
     /// entries per content, rebuilt on load
     #[serde(skip)]
     refs: HashMap<Uuid, u32>,
 }
 
+/// A fragment waiting in the deletion queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// when it was queued
+    pub since_unix: u64,
+}
+
 impl Tree {
+    /// Queues the fragments of removed contents for deletion.
+    pub fn queue_delete(&mut self, contents: &[FileManifest]) -> usize {
+        let now = now_unix();
+        let mut n = 0;
+        for sh in contents.iter().flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter())) {
+            let node = self.pending.entry(sh.node.clone()).or_default();
+            if !node.contains_key(&sh.locator) {
+                node.insert(sh.locator.clone(), Pending { hint: sh.hint.clone(), since_unix: now });
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The deletion queue, per node and locator.
+    pub fn pending(&self) -> &BTreeMap<String, BTreeMap<String, Pending>> {
+        &self.pending
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.values().map(BTreeMap::len).sum()
+    }
+
+    /// Takes fragments out of the queue once their node deleted them.
+    pub fn strike_pending(&mut self, node: &str, locators: &[String]) {
+        if let Some(q) = self.pending.get_mut(node) {
+            for l in locators {
+                q.remove(l);
+            }
+            if q.is_empty() {
+                self.pending.remove(node);
+            }
+        }
+    }
+
+    /// Forgets the queue of a node (it is gone for good); returns how many.
+    pub fn drop_pending(&mut self, node: &str) -> usize {
+        self.pending.remove(node).map_or(0, |q| q.len())
+    }
+
     /// Builds the tree from the flat list of the old catalog format (path ->
     /// manifest). Returns notes about paths that had to change.
     pub fn from_files(files: BTreeMap<String, FileManifest>) -> (Self, Vec<String>) {
@@ -626,6 +681,25 @@ impl Tree {
                     out.added.push(path.clone());
                 }
             }
+        }
+        // the other side's deletion queue, but never a fragment this side
+        // still uses (a file the other side removed may live on here)
+        let used: std::collections::HashSet<(&str, &str)> = self
+            .contents
+            .values()
+            .flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter()))
+            .map(|sh| (sh.node.as_str(), sh.locator.as_str()))
+            .collect();
+        let mut queued = Vec::new();
+        for (node, q) in &other.pending {
+            for (locator, p) in q {
+                if !used.contains(&(node.as_str(), locator.as_str())) {
+                    queued.push((node.clone(), locator.clone(), p.clone()));
+                }
+            }
+        }
+        for (node, locator, p) in queued {
+            self.pending.entry(node).or_default().entry(locator).or_insert(p);
         }
         out
     }
@@ -1121,6 +1195,46 @@ mod tests {
         let back: Tree = serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap().reindexed();
         assert_eq!(back.copies("/a"), 2);
         assert!(back.settings.immutable_needs_password && !back.settings.trash);
+        assert!(!serde_json::to_string(&t).unwrap().contains("pending"), "an empty queue is not written");
+    }
+
+    #[test]
+    fn the_deletion_queue_is_kept_and_merged_safely() {
+        // a content with two fragments on node "n", locators <path>-0 and <path>-1
+        let with_shards = |path: &str| FileManifest {
+            segments: vec![crate::manifest::SegmentInfo {
+                index: 0,
+                len: 1,
+                shard_len: 1,
+                shards: (0..2)
+                    .map(|i| crate::manifest::ShardInfo { index: i, node: "n".into(), locator: format!("{path}-{i}"), hash: String::new(), hint: None })
+                    .collect(),
+            }],
+            ..manifest(path)
+        };
+        let mut t = Tree::default();
+        let m = with_shards("/a");
+        t.put(m.clone()).unwrap();
+        let removed = t.remove("/a", false).unwrap();
+        assert_eq!(t.queue_delete(&removed.orphaned), m.fragment_count());
+        assert_eq!(t.queue_delete(&removed.orphaned), 0, "queued once");
+        let back: Tree = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back.pending(), t.pending());
+        // an older database without a queue still reads
+        let old: Tree = serde_json::from_str(r#"{"dirs":{},"files":{},"contents":{}}"#).unwrap();
+        assert_eq!(old.pending_count(), 0);
+
+        // merging: the other side's queue comes along, except fragments this
+        // side still uses (here: the other side removed a file that lives on)
+        let mut here = Tree::default();
+        here.put(m.clone()).unwrap();
+        let mut there = Tree::default();
+        let gone = with_shards("/gone");
+        there.queue_delete(&[m.clone(), gone.clone()]);
+        here.merge_from(&there);
+        assert_eq!(here.pending_count(), gone.fragment_count(), "only the fragments nobody here uses");
+        let (node, locator) = (&gone.segments[0].shards[0].node, &gone.segments[0].shards[0].locator);
+        assert!(here.pending()[node].contains_key(locator));
     }
 
     #[test]
