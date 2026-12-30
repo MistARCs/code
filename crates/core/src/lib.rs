@@ -8,6 +8,7 @@ pub mod backend;
 pub mod bundle;
 pub mod catalog;
 pub mod codec;
+pub mod container;
 pub mod crypto;
 pub mod download;
 pub mod engine;

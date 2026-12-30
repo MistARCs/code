@@ -177,6 +177,10 @@ pub struct EngineOptions {
     pub hedge_factor: f64,
     /// Minimum waiting time before a request is hedged.
     pub hedge_min: Duration,
+    /// Privacy mode: the data key of a file is kept only in the catalog, not
+    /// (wrapped) in its fragment headers, so removing a file from the catalog
+    /// makes its fragments unreadable at once, also inside containers.
+    pub keys_only_in_catalog: bool,
 }
 
 impl Default for EngineOptions {
@@ -189,6 +193,7 @@ impl Default for EngineOptions {
             slow_factor: 3.0,
             hedge_factor: 2.5,
             hedge_min: Duration::from_millis(1500),
+            keys_only_in_catalog: false,
         }
     }
 }
@@ -527,6 +532,15 @@ impl Engine {
         self.keys.clone().context("the vault is locked")
     }
 
+    /// The data key for the fragment headers: wrapped with the content key,
+    /// or nothing in privacy mode (the key lives only in the catalog).
+    fn wrapped_dek(&self, keys: &Keys, file_id: Uuid, dek: &SecretKey) -> Result<[u8; WRAPPED_KEY_LEN]> {
+        if self.options.keys_only_in_catalog {
+            return Ok([0; WRAPPED_KEY_LEN]);
+        }
+        wrap_dek(&keys.content, file_id, dek)
+    }
+
     /// Context for rebuilding fragments of an existing file.
     fn file_ctx(&self, m: &FileManifest) -> Result<FileCtx> {
         let keys = self.keys()?;
@@ -537,7 +551,7 @@ impl Engine {
             file_size: m.size,
             k: m.k as usize,
             n: m.n as usize,
-            wrapped_dek: wrap_dek(&keys.content, m.file_id, &dek)?,
+            wrapped_dek: self.wrapped_dek(&keys, m.file_id, &dek)?,
             dek,
             header_key: keys.header.clone(),
         })
@@ -631,7 +645,7 @@ impl Engine {
             file_size: size,
             k,
             n,
-            wrapped_dek: wrap_dek(&keys.content, file_id, &dek)?,
+            wrapped_dek: self.wrapped_dek(&keys, file_id, &dek)?,
             dek: dek.clone(),
             header_key: keys.header.clone(),
         });
@@ -709,10 +723,16 @@ impl Engine {
         };
 
         let replaced = self.catalog.put(manifest.clone())?;
+        // the old content goes only if no other entry (a copy) still uses it,
+        // through the deletion queue (containers only once nobody uses them)
+        let old = replaced.filter(|u| u.orphaned).map(|u| u.manifest);
+        if let Some(old) = &old {
+            self.catalog.tree_mut().queue_delete(std::slice::from_ref(old));
+        }
         self.catalog.save()?;
-        // the old content goes only if no other entry (a copy) still uses it
-        if let Some(old) = replaced.filter(|u| u.orphaned) {
-            delete_shards(&self.nodes, old.manifest.segments.into_iter().flat_map(|s| s.shards).collect(), None).await;
+        if old.is_some() {
+            self.purge(&HashSet::new(), None).await;
+            self.catalog.save()?;
         }
         Ok((manifest, live.report()))
     }
@@ -853,7 +873,9 @@ impl Engine {
                 for sh in &seg.shards {
                     match listings.get(&sh.node) {
                         Some(Ok(Some(set))) => {
-                            let state = if set.contains(&sh.locator) { ShardState::Ok } else { ShardState::Missing };
+                            // a fragment in a container is there if its container is
+                            let object = crate::container::container_of(&sh.locator).unwrap_or(&sh.locator);
+                            let state = if set.contains(object) { ShardState::Ok } else { ShardState::Missing };
                             results[i].push((seg.index, sh.clone(), state));
                         }
                         Some(Err(e)) => results[i].push((seg.index, sh.clone(), ShardState::Unreachable(e.clone()))),
@@ -1159,7 +1181,8 @@ impl Engine {
         for m in self.catalog.tree().contents() {
             for seg in &m.segments {
                 for sh in &seg.shards {
-                    known.entry(sh.node.as_str()).or_default().insert(sh.locator.as_str());
+                    let object = crate::container::container_of(&sh.locator).unwrap_or(&sh.locator);
+                    known.entry(sh.node.as_str()).or_default().insert(object);
                 }
             }
         }
@@ -2020,6 +2043,48 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mistarcs-test-{name}-{}", Uuid::new_v4()));
         std::fs::write(&path, &data).unwrap();
         (path, data)
+    }
+
+    #[tokio::test]
+    async fn files_in_containers_round_trip_and_their_containers_go_with_them() {
+        use crate::container::ContainerBackend;
+        let stores: Vec<Arc<Store>> = (0..3).map(|_| Store::new(0, 4)).collect();
+        let capacity = 256 * 1024;
+        let wrapped: Vec<Arc<ContainerBackend>> = stores.iter().map(|s| Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, capacity))).collect();
+        let nodes: Vec<(String, Arc<dyn Backend>)> =
+            wrapped.iter().enumerate().map(|(i, w)| (format!("n{i}"), w.clone() as Arc<dyn Backend>)).collect();
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        let keys = Arc::new(Keys::from_master(random_key()));
+        e.set_keys(keys.clone());
+        let names: Vec<String> = (0..3).map(|i| format!("n{i}")).collect();
+
+        let (path, data) = temp_file("containers", 5 * 64 * 1024 + 1000);
+        let (m, _) = e.put_file(&path, "/c.bin", &names, 2, false).await.unwrap();
+        // every object on a storage has the container size, and fragments share them
+        for s in &stores {
+            let objects = s.data.lock().unwrap();
+            assert!(objects.values().all(|d| d.len() == capacity), "uniform size");
+            assert!(objects.len() < m.segments.len(), "{} containers for {} segments", objects.len(), m.segments.len());
+        }
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/c.bin", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+        assert!(e.check_file("/c.bin", true).await.unwrap().problems.is_empty(), "deep check through containers");
+
+        // the data key is not in the fragment headers (privacy mode)
+        let sh = &m.segments[0].shards[0];
+        let raw = wrapped[0].get(&sh.locator).await.unwrap();
+        let (header, _) = crate::format::parse_fragment(&keys.header, &raw).unwrap();
+        assert_eq!(header.wrapped_dek, [0; WRAPPED_KEY_LEN]);
+
+        // deleting the file: its containers go, nothing is left
+        assert_eq!(e.delete_file("/c.bin").await.unwrap(), 0);
+        for s in &stores {
+            assert!(s.data.lock().unwrap().is_empty(), "containers deleted");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[tokio::test]

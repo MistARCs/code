@@ -346,6 +346,21 @@ mode, `rm` waits as before and shows the live table.
 Everything is encrypted on the client; nodes only ever see random looking
 blobs named by GUIDs.
 
+**Containers (privacy mode).** In privacy mode a storage keeps only objects of
+one size: containers of 4 MiB (smaller if the storage demands it), filled
+with the fragments stored within a short time and padded with random bytes.
+A storage sees neither file sizes nor where one fragment ends; a fragment is
+`<container>@<offset>+<length>` in the catalog. Storing returns only once the
+container is written. The data key of a file is kept only in the (encrypted)
+catalog, not in the fragment headers, so removing a file makes it unreadable
+at once; its container goes when no file refers to it any more. The
+wandering database and node tests stay plain objects. Data stored before
+containers stays readable. Not yet: small files of later uploads filling an
+existing container (today each small file takes a container per storage) and
+compaction of containers with removed pieces; until then `repair --replace`
+and `move-fragments` leave the old containers behind, `orphans --delete`
+removes them.
+
 ```text
 password --Argon2id--> key encryption key --unwraps--> master key (random)
 master key --> header key (fragment headers), catalog key (local catalog)

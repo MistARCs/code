@@ -1,0 +1,370 @@
+//! Containers (privacy mode): a storage keeps only objects of one size.
+//!
+//! [`ContainerBackend`] sits between the engine and a storage. Fragments
+//! stored within a short time are packed into one container; a container is
+//! written when it is full or when nothing more came for [`LINGER`], padded
+//! with random bytes to exactly `capacity`. Fragments are encrypted and look
+//! random already, so a container is random-looking bytes of a fixed size: a
+//! storage sees neither file sizes nor where one fragment ends.
+//!
+//! A fragment's locator is `<container locator>@<offset>+<length>`; the
+//! container's hint (e.g. a cloud file id) is the fragment's hint. Storing a
+//! fragment returns only once its container is written, so the catalog never
+//! points to data that is not stored yet, and a failed write fails the upload.
+//!
+//! Deleting a single fragment does nothing on the storage: in privacy mode
+//! the data key lives only in the catalog, so a removed file is unreadable at
+//! once. The container itself goes when no file refers to it any more (see
+//! `Tree::queue_delete`). Locators without `@` (data from before containers)
+//! are passed through unchanged.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
+use bytes::Bytes;
+use tokio::sync::oneshot;
+
+use crate::backend::{Backend, Capabilities, Stored, Target};
+
+/// Size of every container (unless a storage demands smaller objects).
+pub const DEFAULT_CAPACITY: usize = 4 * 1024 * 1024;
+/// How long an open container waits for more fragments before it is written.
+pub const LINGER: Duration = Duration::from_millis(100);
+/// Containers kept in memory for reading (neighbouring fragments of a file
+/// often share one).
+const CACHE: usize = 4;
+
+/// The container part of a fragment locator, or `None` for a plain object.
+pub fn container_of(locator: &str) -> Option<&str> {
+    parse(locator).map(|(c, _, _)| c)
+}
+
+/// `<container>@<offset>+<length>`
+fn parse(locator: &str) -> Option<(&str, usize, usize)> {
+    let (container, span) = locator.rsplit_once('@')?;
+    let (offset, len) = span.split_once('+')?;
+    Some((container, offset.parse().ok()?, len.parse().ok()?))
+}
+
+type Waiter = (usize, usize, oneshot::Sender<Result<Stored, String>>);
+
+struct Open {
+    /// object key of the container
+    key: String,
+    /// counts open containers, so a late linger timer leaves a newer one alone
+    generation: u64,
+    buf: Vec<u8>,
+    waiters: Vec<Waiter>,
+}
+
+struct State {
+    open: Option<Open>,
+    next_generation: u64,
+}
+
+/// Packs fragments into containers of one size on the wrapped storage.
+pub struct ContainerBackend {
+    inner: Arc<dyn Backend>,
+    capacity: usize,
+    state: Arc<Mutex<State>>,
+    cache: Mutex<VecDeque<(String, Bytes)>>,
+}
+
+impl ContainerBackend {
+    pub fn new(inner: Arc<dyn Backend>, capacity: usize) -> Self {
+        let capacity = match inner.capabilities().max_object_size {
+            Some(max) => capacity.min(max as usize),
+            None => capacity,
+        };
+        Self { inner, capacity, state: Arc::new(Mutex::new(State { open: None, next_generation: 1 })), cache: Mutex::new(VecDeque::new()) }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Writes a closed container and tells every fragment in it where it is.
+    async fn seal(inner: Arc<dyn Backend>, capacity: usize, mut open: Open) {
+        let used = open.buf.len();
+        open.buf.resize(capacity, 0);
+        if let Err(e) = getrandom::fill(&mut open.buf[used..]) {
+            for (_, _, tx) in open.waiters {
+                let _ = tx.send(Err(format!("no random numbers for the container padding: {e}")));
+            }
+            return;
+        }
+        let result = inner.put_hinted(&open.key, Bytes::from(open.buf)).await;
+        for (offset, len, tx) in open.waiters {
+            let _ = tx.send(match &result {
+                Ok(s) => Ok(Stored { locator: format!("{}@{offset}+{len}", s.locator), hint: s.hint.clone() }),
+                Err(e) => Err(format!("{e:#}")),
+            });
+        }
+    }
+
+    /// Takes the open container out of the state if it is still `generation`.
+    fn take(state: &Mutex<State>, generation: Option<u64>) -> Option<Open> {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        match (&s.open, generation) {
+            (Some(o), Some(g)) if o.generation != g => None,
+            (Some(_), _) => s.open.take(),
+            (None, _) => None,
+        }
+    }
+
+    fn cached(&self, container: &str) -> Option<Bytes> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().find(|(k, _)| k == container).map(|(_, v)| v.clone())
+    }
+
+    fn remember(&self, container: &str, data: Bytes) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(k, _)| k != container);
+        cache.push_back((container.to_string(), data));
+        while cache.len() > CACHE {
+            cache.pop_front();
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for ContainerBackend {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut c = self.inner.capabilities();
+        c.max_object_size = Some(self.capacity as u64);
+        c
+    }
+
+    async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+        Ok(self.put_hinted(key, data).await?.locator)
+    }
+
+    async fn put_hinted(&self, _key: &str, data: Bytes) -> Result<Stored> {
+        ensure!(data.len() <= self.capacity, "fragment of {} bytes does not fit into a container of {}", data.len(), self.capacity);
+        let (tx, rx) = oneshot::channel();
+        let (full, linger) = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // no room: the open container goes as it is, a new one starts
+            let full = match &s.open {
+                Some(o) if o.buf.len() + data.len() > self.capacity => s.open.take(),
+                _ => None,
+            };
+            if s.open.is_none() {
+                let generation = s.next_generation;
+                s.next_generation += 1;
+                s.open = Some(Open { key: uuid::Uuid::new_v4().to_string(), generation, buf: Vec::with_capacity(self.capacity), waiters: Vec::new() });
+            }
+            let open = s.open.as_mut().expect("opened above");
+            let offset = open.buf.len();
+            open.buf.extend_from_slice(&data);
+            open.waiters.push((offset, data.len(), tx));
+            (full, open.generation)
+        };
+        if let Some(full) = full {
+            tokio::spawn(Self::seal(self.inner.clone(), self.capacity, full));
+        }
+        // nothing more within LINGER: written as it is
+        let (inner, capacity, state) = (self.inner.clone(), self.capacity, self.state.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(LINGER).await;
+            if let Some(open) = Self::take(&state, Some(linger)) {
+                Self::seal(inner, capacity, open).await;
+            }
+        });
+        match rx.await {
+            Ok(Ok(stored)) => Ok(stored),
+            Ok(Err(e)) => bail!("container: {e}"),
+            Err(_) => bail!("container: the write was abandoned"),
+        }
+    }
+
+    async fn get(&self, locator: &str) -> Result<Bytes> {
+        self.get_hinted(locator, None).await
+    }
+
+    async fn get_hinted(&self, locator: &str, hint: Option<&str>) -> Result<Bytes> {
+        let Some((container, offset, len)) = parse(locator) else {
+            return self.inner.get_hinted(locator, hint).await;
+        };
+        let data = match self.cached(container) {
+            Some(d) => d,
+            None => {
+                let d = self.inner.get_hinted(container, hint).await?;
+                self.remember(container, d.clone());
+                d
+            }
+        };
+        let end = offset.checked_add(len).context("invalid fragment locator")?;
+        ensure!(end <= data.len(), "container {container} is shorter than expected ({} bytes)", data.len());
+        Ok(data.slice(offset..end))
+    }
+
+    async fn exists(&self, locator: &str) -> Result<bool> {
+        self.exists_hinted(locator, None).await
+    }
+
+    async fn exists_hinted(&self, locator: &str, hint: Option<&str>) -> Result<bool> {
+        match parse(locator) {
+            Some((container, _, _)) => self.inner.exists_hinted(container, hint).await,
+            None => self.inner.exists_hinted(locator, hint).await,
+        }
+    }
+
+    async fn delete(&self, locator: &str) -> Result<()> {
+        self.delete_hinted(locator, None).await
+    }
+
+    async fn delete_hinted(&self, locator: &str, hint: Option<&str>) -> Result<()> {
+        // a fragment inside a container: unreadable without its key already;
+        // the container goes once nothing refers to it
+        if parse(locator).is_some() {
+            return Ok(());
+        }
+        self.inner.delete_hinted(locator, hint).await
+    }
+
+    async fn delete_many(&self, targets: &[Target]) -> Vec<(String, String)> {
+        let plain: Vec<Target> = targets.iter().filter(|t| parse(&t.locator).is_none()).cloned().collect();
+        if plain.is_empty() {
+            return Vec::new();
+        }
+        self.inner.delete_many(&plain).await
+    }
+
+    async fn list(&self) -> Result<Vec<String>> {
+        self.inner.list().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Mem {
+        data: Mutex<HashMap<String, Bytes>>,
+        puts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Backend for Mem {
+        fn kind(&self) -> &'static str {
+            "mem"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            self.data.lock().unwrap().insert(key.to_string(), data);
+            Ok(key.to_string())
+        }
+        async fn get(&self, locator: &str) -> Result<Bytes> {
+            self.data.lock().unwrap().get(locator).cloned().context("missing")
+        }
+        async fn exists(&self, locator: &str) -> Result<bool> {
+            Ok(self.data.lock().unwrap().contains_key(locator))
+        }
+        async fn delete(&self, locator: &str) -> Result<()> {
+            self.data.lock().unwrap().remove(locator);
+            Ok(())
+        }
+        async fn list(&self) -> Result<Vec<String>> {
+            Ok(self.data.lock().unwrap().keys().cloned().collect())
+        }
+    }
+
+    fn blob(n: usize, seed: u8) -> Bytes {
+        Bytes::from((0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect::<Vec<u8>>())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fragments_share_fixed_size_containers() {
+        let mem = Arc::new(Mem::default());
+        let c = Arc::new(ContainerBackend::new(mem.clone(), 1000));
+        // three fragments at once: 400 + 400 fit, the third starts a second container
+        let puts = (0..3u8).map(|i| {
+            let c = c.clone();
+            tokio::spawn(async move { c.put_hinted("ignored", blob(400, i)).await.unwrap() })
+        });
+        let stored: Vec<Stored> = futures::future::join_all(puts).await.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(mem.puts.load(Ordering::SeqCst), 2, "two containers");
+        assert!(mem.data.lock().unwrap().values().all(|d| d.len() == 1000), "every object has the container size");
+        let containers: std::collections::HashSet<&str> = stored.iter().map(|s| container_of(&s.locator).unwrap()).collect();
+        assert_eq!(containers.len(), 2);
+        for (i, s) in stored.iter().enumerate() {
+            assert_eq!(c.get(&s.locator).await.unwrap(), blob(400, i as u8), "fragment {i} reads back");
+            assert!(c.exists(&s.locator).await.unwrap());
+        }
+        // deleting a fragment leaves the container; deleting the container removes it
+        c.delete(&stored[0].locator).await.unwrap();
+        assert_eq!(mem.data.lock().unwrap().len(), 2);
+        c.delete(container_of(&stored[2].locator).unwrap()).await.unwrap();
+        assert_eq!(mem.data.lock().unwrap().len(), 1);
+        assert!(!c.exists(&stored[2].locator).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lone_fragment_is_written_after_the_linger_time() {
+        let mem = Arc::new(Mem::default());
+        let c = ContainerBackend::new(mem.clone(), 1000);
+        let s = c.put_hinted("k", blob(10, 7)).await.unwrap();
+        assert_eq!(mem.puts.load(Ordering::SeqCst), 1);
+        assert_eq!(c.get(&s.locator).await.unwrap(), blob(10, 7));
+        // the padding is random, not zeros
+        let raw = mem.data.lock().unwrap().values().next().unwrap().clone();
+        assert!(raw[10..].iter().any(|b| *b != 0));
+        assert!(c.put_hinted("k", blob(1001, 0)).await.is_err(), "too big for a container");
+        // plain locators (data from before containers) pass through
+        mem.put("plain", blob(5, 1)).await.unwrap();
+        assert_eq!(c.get("plain").await.unwrap(), blob(5, 1));
+        assert_eq!(container_of("plain"), None);
+        assert_eq!(container_of("abc@10+20"), Some("abc"));
+    }
+
+    struct Failing;
+
+    #[async_trait]
+    impl Backend for Failing {
+        fn kind(&self) -> &'static str {
+            "failing"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        async fn put(&self, _key: &str, _data: Bytes) -> Result<String> {
+            bail!("disk full")
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("not used")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            bail!("not used")
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            bail!("not used")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_container_write_fails_every_fragment_in_it() {
+        let c = Arc::new(ContainerBackend::new(Arc::new(Failing), 1000));
+        let a = tokio::spawn({
+            let c = c.clone();
+            async move { c.put_hinted("a", blob(100, 1)).await }
+        });
+        let b = c.put_hinted("b", blob(100, 2)).await;
+        let a = a.await.unwrap();
+        assert!(format!("{:#}", b.unwrap_err()).contains("disk full"));
+        assert!(format!("{:#}", a.unwrap_err()).contains("disk full"));
+    }
+}

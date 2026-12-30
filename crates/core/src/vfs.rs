@@ -443,14 +443,30 @@ impl Tree {
         before - self.trash.len()
     }
 
-    /// Queues the fragments of removed contents for deletion.
+    /// Queues the fragments of removed contents for deletion. A fragment in a
+    /// container (privacy mode) is not deleted on its own: its container is
+    /// queued once no content in the tree refers to it any more.
     pub fn queue_delete(&mut self, contents: &[FileManifest]) -> usize {
         let now = now_unix();
-        let mut n = 0;
+        // containers still in use by what stays in the tree
+        let used: std::collections::HashSet<(&str, &str)> = self
+            .contents
+            .values()
+            .flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter()))
+            .filter_map(|sh| crate::container::container_of(&sh.locator).map(|c| (sh.node.as_str(), c)))
+            .collect();
+        let mut queue: Vec<(String, String, Option<String>)> = Vec::new();
         for sh in contents.iter().flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter())) {
-            let node = self.pending.entry(sh.node.clone()).or_default();
-            if !node.contains_key(&sh.locator) {
-                node.insert(sh.locator.clone(), Pending { hint: sh.hint.clone(), since_unix: now });
+            match crate::container::container_of(&sh.locator) {
+                Some(c) if used.contains(&(sh.node.as_str(), c)) => {}
+                Some(c) => queue.push((sh.node.clone(), c.to_string(), sh.hint.clone())),
+                None => queue.push((sh.node.clone(), sh.locator.clone(), sh.hint.clone())),
+            }
+        }
+        let mut n = 0;
+        for (node, locator, hint) in queue {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.pending.entry(node).or_default().entry(locator) {
+                e.insert(Pending { hint, since_unix: now });
                 n += 1;
             }
         }
@@ -1283,6 +1299,27 @@ mod tests {
         assert_eq!(back.copies("/a"), 2);
         assert!(back.settings.immutable_needs_password && !back.settings.trash);
         assert!(!serde_json::to_string(&t).unwrap().contains("pending"), "an empty queue is not written");
+    }
+
+    #[test]
+    fn a_container_is_deleted_only_when_no_file_uses_it() {
+        let in_container = |path: &str, offset: u32| FileManifest {
+            segments: vec![crate::manifest::SegmentInfo {
+                index: 0,
+                len: 1,
+                shard_len: 1,
+                shards: vec![crate::manifest::ShardInfo { index: 0, node: "n".into(), locator: format!("box@{offset}+100"), hash: String::new(), hint: Some("id-box".into()) }],
+            }],
+            ..manifest(path)
+        };
+        let mut t = Tree::default();
+        t.put(in_container("/a", 0)).unwrap();
+        t.put(in_container("/b", 100)).unwrap();
+        let a = t.remove("/a", false).unwrap();
+        assert_eq!(t.queue_delete(&a.orphaned), 0, "/b still lives in the container");
+        let b = t.remove("/b", false).unwrap();
+        assert_eq!(t.queue_delete(&b.orphaned), 1);
+        assert_eq!(t.pending()["n"]["box"].hint.as_deref(), Some("id-box"), "the container itself, with its hint");
     }
 
     #[test]
