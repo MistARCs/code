@@ -200,7 +200,8 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
     let connectors = match &session.connectors {
         Some((key, c)) if *key == plugin_key => c.clone(),
         _ => {
-            let c = Arc::new(load_connectors(&config, &home, mode));
+            let show = !cli.json && !cli.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let c = Arc::new(LazyConnectors::start(&config, &home, mode, show));
             session.connectors = Some((plugin_key, c.clone()));
             c
         }

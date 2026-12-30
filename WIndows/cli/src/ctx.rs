@@ -37,7 +37,7 @@ pub(crate) struct Ctx {
     /// cache of `ask:` secrets prompted this run, keyed by their prompt label
     pub(crate) asked: std::sync::Mutex<HashMap<String, String>>,
     /// the storage connectors: the plugins found next to the binary and the activated own ones
-    pub(crate) connectors: Arc<mistarcs_plugin_host::Connectors>,
+    pub(crate) connectors: Arc<crate::connectors::LazyConnectors>,
     /// the database locator kept by a shell session (no second factor again)
     pub(crate) session_locator: Option<DbLocator>,
     /// current directory in the virtual file system (shell; otherwise `/`)

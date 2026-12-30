@@ -8,7 +8,7 @@ use crate::*;
 #[derive(Default)]
 pub(crate) struct Session {
     /// loaded plugins (compiled ones stay compiled), with what they depend on
-    pub(crate) connectors: Option<(String, Arc<mistarcs_plugin_host::Connectors>)>,
+    pub(crate) connectors: Option<(String, Arc<crate::connectors::LazyConnectors>)>,
     pub(crate) password: Option<Zeroizing<String>>,
     pub(crate) keys: Option<(PathBuf, Arc<Keys>)>,
     pub(crate) locator: Option<(PathBuf, DbLocator)>,
