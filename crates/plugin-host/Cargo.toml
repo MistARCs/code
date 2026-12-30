@@ -21,7 +21,8 @@ getrandom = "0.4"
 sysinfo = { version = "0.40.5", default-features = false, features = ["disk"] }
 # HTTP for plugins (host API 1.1), with the transport's proxy and TLS configuration
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
-wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"] }
+# parallel-compilation: a plugin's functions are compiled on all cores
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
 
 # the native loader; static musl builds (Tails) cannot load libraries and leave it out
 [target.'cfg(not(target_env = "musl"))'.dependencies]

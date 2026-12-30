@@ -195,8 +195,22 @@ impl Connectors {
         // order decides who wins a kind: official first, then the preferred format
         found.sort_by_key(|(_, official, wasm)| (!official, if prefer_wasm { !wasm } else { *wasm }));
 
-        for (path, official, wasm) in found {
-            let active = official || activated.iter().any(|a| a.eq_ignore_ascii_case(&file_name(&path)));
+        // compiling a WASM plugin takes a while: all of them at once
+        let is_active = |path: &Path, official: bool| official || activated.iter().any(|a| a.eq_ignore_ascii_case(&file_name(path)));
+        let mut compiled: Vec<Option<Result<WasmPlugin>>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = found
+                .iter()
+                .map(|(path, official, wasm)| {
+                    (*wasm && is_active(path, *official)).then(|| s.spawn(move || WasmPlugin::load(path, file_hash(path).unwrap_or_default())))
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("loading the plugin failed")))))
+                .collect()
+        });
+
+        for (i, (path, official, wasm)) in found.into_iter().enumerate() {
+            let active = is_active(&path, official);
             let file = |state, manifest| PluginFile { path: path.clone(), official, wasm, state, manifest };
             if !active {
                 me.files.push(file(PluginState::Inactive, None));
@@ -206,10 +220,10 @@ impl Connectors {
                 me.files.push(file(PluginState::Disabled("this static build has no native plugin loader; use the .wasm plugin".into()), None));
                 continue;
             }
-            let hash = file_hash(&path).unwrap_or_default();
             let loaded = if wasm {
-                WasmPlugin::load(&path, hash).map(|p| Loaded::Wasm(Arc::new(p)))
+                compiled[i].take().unwrap_or_else(|| Err(anyhow::anyhow!("plugin was not compiled"))).map(|p| Loaded::Wasm(Arc::new(p)))
             } else {
+                let hash = file_hash(&path).unwrap_or_default();
                 // SAFETY: an official plugin, or one the user activated
                 unsafe { NativePlugin::load(&path, hash) }.map(|p| Loaded::Native(Arc::new(p)))
             };
