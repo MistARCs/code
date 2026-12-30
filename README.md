@@ -164,7 +164,7 @@ from.
 | `get <path> [-o file\|-] [--repair]` | download (`-` = stdout); `--repair` heals what it finds |
 | `export <path> -o f [--password]`, `import f [--as path]` | manifest files |
 | `vault slot list / add / remove` | key slots |
-| `db push / status / pull [--merge]`, `--remote` | wandering remote database |
+| `db push [--new] / status / pull [--merge]`, `--remote` | wandering remote database |
 | `ls [-l] [-R] [-t] [-S] [path…]`, `cd`, `pwd`, `md`/`mkdir [-p]`, `rd`/`rmdir` | virtual file system: directories (see below) |
 | `mv <src…> <dst>`, `cp [-r] <src…> <dst>`, `rm [-r] [-f] <path…>` | move, copy (no upload), delete; wildcards `*` `?` |
 | `attr [+r\|-r\|+i\|-i] [--until DATE] [-R] <path…>` | attributes: read-only, immutable (optionally until a date) |
@@ -507,6 +507,14 @@ The password and the second factor are asked once and open both the node
 file and the database. Privacy mode refuses to write nodes anywhere on the
 computer.
 
+**The first database in privacy or remote mode:** with no local vault there
+is nothing to push, so `db push --new` creates a new, empty database with a
+new master key on the `[db]` nodes. It refuses if a database already answers
+to the password and second factor. Without a node file (nodes typed into the
+shell) it asks first, since a typo in the password or the codeword would make
+a second, separate database; a node file that opened has already proven
+both.
+
 ## Manifest files (restore without catalog)
 
 A manifest file holds everything needed to restore one file: the nodes (alias,
@@ -568,6 +576,7 @@ k = 2
 
 ```powershell
 mistarcs db push                 # write vault + catalog (asks for the codeword)
+mistarcs db push --new           # remote / privacy mode: create a new, empty database
 mistarcs db status               # find it and show where it is
 mistarcs --remote ls             # remote mode: nothing but config.toml on this machine
 mistarcs db pull [--merge]       # restore / merge vault.json and catalog locally

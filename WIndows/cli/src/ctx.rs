@@ -400,7 +400,7 @@ impl Ctx {
         let keys = if self.remote {
             let state = self.remote_state_blocking()?;
             let located = state.located.as_ref().context(
-                "no remote database found (wrong password or second factor, unreachable nodes, or not created yet: `mistarcs db push`)",
+                "no remote database found (wrong password or second factor, unreachable nodes, or not created yet: `mistarcs db push --new` creates an empty one)",
             )?;
             Arc::new(Keys::from_master(mistarcs_core::crypto::unhex_key(&located.db.master_key)?))
         } else {

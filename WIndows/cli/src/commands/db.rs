@@ -4,9 +4,40 @@ use crate::*;
 
 pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8> {
     match cmd {
-        Cmd::Db(DbCmd::Push) => {
+        Cmd::Db(DbCmd::Push { new }) => {
             // local mode: vault + local catalog; remote mode: the current database
+            if new && !ctx.remote {
+                bail!("--new is for remote and privacy mode; in local mode `db push` writes the vault and catalog you have");
+            }
             let state = ctx.remote_state().await?;
+            if new {
+                if state.located.is_some() {
+                    bail!("a database already exists for this password and second factor; nothing created");
+                }
+                // an encrypted node file that opened proves password and second
+                // factor; without one a typo would create a second, separate database
+                if ctx.nodes_file.is_none()
+                    && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && !ctx.json
+                    && !crate::accounts::confirm(
+                        "No database answers to this password and second factor. Create a new, empty one? (a typo in either would make a second, separate database)",
+                        false,
+                    )?
+                {
+                    bail!("nothing created");
+                }
+                // privacy and remote mode keep no local vault: the new
+                // database brings its own master key
+                let keys = Arc::new(mistarcs_core::crypto::Keys::from_master(mistarcs_core::crypto::random_key()));
+                let _ = ctx.keys.set(keys);
+                let tree = mistarcs_core::Tree::default();
+                let (v, _) = ctx.push_db(&tree).await?;
+                let nodes: Vec<&str> = v.objects.iter().map(|(n, _)| n.as_str()).collect();
+                ctx.out(json!({ "created": true, "generation": v.generation, "nodes": nodes }), || {
+                    format!("new database created on {}: empty, generation {}", nodes.join(", "), v.generation.unwrap_or(0))
+                });
+                return Ok(0);
+            }
             let mut catalog = ctx.catalog()?;
             if !ctx.remote
                 && let Some(l) = &state.located
@@ -38,7 +69,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         Cmd::Db(DbCmd::Status) => {
             let state = ctx.remote_state().await?;
             let Some(l) = &state.located else {
-                bail!("no remote database found (wrong password or second factor, unreachable nodes, or not created yet)");
+                bail!("no remote database found (wrong password or second factor, unreachable nodes, or not created yet: `mistarcs db push --new`)");
             };
             let nodes: Vec<&str> = l.current.objects.iter().map(|(n, _)| n.as_str()).collect();
             ctx.out(
@@ -81,7 +112,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             let located = state
                 .located
                 .as_ref()
-                .context("no database found with the current factor (wrong password or second factor, or none written yet: mistarcs db push)")?;
+                .context("no database found with the current factor (wrong password or second factor, or none written yet: mistarcs db push, or db push --new in remote and privacy mode)")?;
             if !ctx.quiet {
                 eprintln!("found generation {}; now the new factor ({})", located.db.generation, new.describe());
             }
@@ -173,7 +204,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 let nodes = engine.node_handles(&ctx.db_nodes()?)?;
                 remote_db::locate(&locator, &nodes)
                     .await?
-                    .context("this second factor finds no database (wrong one, or none written yet: mistarcs db push); nothing sealed")?;
+                    .context("this second factor finds no database (wrong one, or none written yet: mistarcs db push, or db push --new in remote and privacy mode); nothing sealed")?;
                 provider.call("enroll", &answer.sealed())?;
                 config::set_db_unlock(&config_path, Some("tpm"))?;
                 ctx.out(json!({ "unlock": "tpm", "factor": factor.describe() }), || {
