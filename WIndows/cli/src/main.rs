@@ -18,6 +18,7 @@ mod factor;
 mod live;
 mod output;
 mod shell;
+mod tails;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

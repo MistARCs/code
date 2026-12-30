@@ -27,6 +27,23 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
                  Privacy mode is meant for Linux / Tails; use it on Windows only for testing."
             );
         }
+        // Tails lets only its desktop user reach Tor; as root every storage
+        // fails with "proxy unreachable"
+        static TAILS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let tails_once = crate::tails::is_tails() && !TAILS_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if tails_once && ctx.proxy().socks5.is_some() && crate::tails::running_as_root() {
+            eprintln!(
+                "WARNING: running as root in Tails: Tails lets only the user amnesia reach Tor ({}), so every storage will fail \
+                 with \"proxy unreachable\". Run MistARCs as amnesia (leave the root shell with `exit`).",
+                crate::tails::TOR_SOCKS
+            );
+        }
+        if tails_once && ctx.config.proxy.tor == Some(false) && ctx.config.proxy.socks5.is_none() && !ctx.quiet {
+            eprintln!(
+                "note: [proxy] tor = false in Tails: Tails still sends everything through Tor, but without the SOCKS port \
+                 the storages share circuits instead of getting one each"
+            );
+        }
         if ctx.team_edition() && ctx.dev_any_storage() {
             eprintln!("DEV OVERRIDE: consumer and experimental storage allowed in {} mode (not for production)", ctx.mode.as_str());
         }
