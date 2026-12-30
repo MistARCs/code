@@ -21,6 +21,16 @@ struct Dav {
     streams: u32,
 }
 
+/// RFC 4331: `quota-used-bytes` and `quota-available-bytes` of a collection.
+fn dav_quota(xml: &str) -> Option<Quota> {
+    let first = |tag: &str| util::xml_values(xml, tag).into_iter().find_map(|v| v.trim().parse::<u64>().ok());
+    let (used, free) = (first("quota-used-bytes"), first("quota-available-bytes"));
+    if used.is_none() && free.is_none() {
+        return None;
+    }
+    Some(Quota { total: used.zip(free).map(|(u, f)| u.saturating_add(f)), used, free })
+}
+
 fn check_name(key: &str) -> Result<()> {
     let ok = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !key.starts_with('.');
     if ok { Ok(()) } else { Err(Error::msg(format!("invalid object name '{key}'"))) }
@@ -127,6 +137,19 @@ impl StorageConnector for Dav {
         if r.is_success() || r.status == 404 { Ok(()) } else { Err(Self::fail("delete", &r)) }
     }
 
+    /// The collection's quota (RFC 4331), if the server reports it.
+    fn quota(&self) -> Result<Option<Quota>> {
+        let body = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:quota-available-bytes/><d:quota-used-bytes/></d:prop></d:propfind>"#;
+        let r = self.send("PROPFIND", &self.base, &[("Depth", "0"), ("Content-Type", "application/xml")], body)?;
+        if r.status == 404 {
+            return Ok(None); // nothing stored yet
+        }
+        if r.status != 207 {
+            return Err(Self::fail("quota", &r));
+        }
+        Ok(dav_quota(&r.text()))
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         let body = br#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
         let r = self.send("PROPFIND", &self.base, &[("Depth", "1"), ("Content-Type", "application/xml")], body)?;
@@ -146,3 +169,16 @@ impl StorageConnector for Dav {
 }
 
 export_storage_plugin!(Dav);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_properties() {
+        let xml = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/mistarcs/</d:href><d:propstat><d:prop><d:quota-available-bytes>750</d:quota-available-bytes><d:quota-used-bytes>250</d:quota-used-bytes></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(dav_quota(xml), Some(Quota { total: Some(1000), used: Some(250), free: Some(750) }));
+        let unknown = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:quota-used-bytes/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(dav_quota(unknown), None);
+    }
+}

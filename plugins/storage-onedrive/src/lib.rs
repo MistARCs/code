@@ -48,6 +48,23 @@ struct TokenResponse {
 }
 
 #[derive(Deserialize)]
+struct DriveQuota {
+    #[serde(default)]
+    quota: Option<GraphQuota>,
+}
+
+#[derive(Deserialize)]
+struct GraphQuota {
+    total: Option<u64>,
+    used: Option<u64>,
+    remaining: Option<u64>,
+}
+
+fn drive_quota(d: DriveQuota) -> Option<Quota> {
+    d.quota.map(|q| Quota { total: q.total, used: q.used, free: q.remaining })
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadSession {
     upload_url: String,
@@ -431,6 +448,16 @@ impl StorageConnector for OneDrive {
         failed
     }
 
+    /// The drive's quota (`/me/drive?$select=quota`).
+    fn quota(&self) -> Result<Option<Quota>> {
+        let r = self.send("GET", &format!("{}/me/drive?$select=quota", self.api), &[], &[])?;
+        if r.status != 200 {
+            return Err(fail("quota", &r));
+        }
+        let d: DriveQuota = serde_json::from_slice(&r.body).map_err(|_| Error::msg("OneDrive quota: invalid response"))?;
+        Ok(drive_quota(d))
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         let api_origin = format!("{}/", origin(&self.api));
         let mut url = children_url(&self.api, &self.root);
@@ -461,6 +488,14 @@ export_storage_plugin!(OneDrive);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_from_the_drive() {
+        let d: DriveQuota = serde_json::from_str(r#"{"quota":{"deleted":0,"remaining":750,"state":"normal","total":1000,"used":250}}"#).unwrap();
+        assert_eq!(drive_quota(d), Some(Quota { total: Some(1000), used: Some(250), free: Some(750) }));
+        let none: DriveQuota = serde_json::from_str("{}").unwrap();
+        assert_eq!(drive_quota(none), None);
+    }
 
     #[test]
     fn roots() {

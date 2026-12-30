@@ -1992,6 +1992,7 @@ dependencies = [
  "pcsc",
  "reqwest",
  "serde_json",
+ "sysinfo",
  "tokio",
  "wasmtime",
 ]

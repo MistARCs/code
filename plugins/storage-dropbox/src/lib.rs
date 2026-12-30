@@ -251,6 +251,22 @@ impl Dropbox {
     }
 }
 
+#[derive(Deserialize)]
+struct SpaceUsage {
+    used: u64,
+    allocation: Allocation,
+}
+
+/// individual: `allocated`; team: `allocated` for the team (and `used` of it)
+#[derive(Deserialize)]
+struct Allocation {
+    allocated: Option<u64>,
+}
+
+fn space_quota(s: &SpaceUsage) -> Quota {
+    Quota { total: s.allocation.allocated, used: Some(s.used), free: None }
+}
+
 impl StorageConnector for Dropbox {
     fn manifest() -> Manifest {
         Manifest::new("dropbox", "Dropbox", env!("CARGO_PKG_VERSION"), Class::Consumer)
@@ -359,6 +375,16 @@ impl StorageConnector for Dropbox {
         }
     }
 
+    /// The account's space (`users/get_space_usage`).
+    fn quota(&self) -> Result<Option<Quota>> {
+        let r = self.rpc("users/get_space_usage", &Value::Null)?;
+        if !r.is_success() {
+            return Err(self.fail("space usage", &r));
+        }
+        let s: SpaceUsage = serde_json::from_slice(&r.body).map_err(|_| Error::msg("invalid Dropbox space usage"))?;
+        Ok(Some(space_quota(&s)))
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut r = self.rpc("files/list_folder", &json!({ "path": folder_path(&self.root), "recursive": false, "limit": 1000 }))?;
@@ -382,6 +408,14 @@ export_storage_plugin!(Dropbox);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_from_space_usage() {
+        let individual: SpaceUsage = serde_json::from_str(r#"{"used":314,"allocation":{".tag":"individual","allocated":2000}}"#).unwrap();
+        assert_eq!(space_quota(&individual), Quota { total: Some(2000), used: Some(314), free: None });
+        let team: SpaceUsage = serde_json::from_str(r#"{"used":5,"allocation":{".tag":"team","used":900,"allocated":10000,"user_within_team_space_allocated":0}}"#).unwrap();
+        assert_eq!(space_quota(&team).total, Some(10000));
+    }
 
     #[test]
     fn roots_and_paths() {

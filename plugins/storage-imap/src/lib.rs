@@ -144,6 +144,19 @@ struct Session {
     folder: String,
 }
 
+/// `* QUOTA "<root>" (STORAGE <used> <limit> ...)`: the storage resource,
+/// counted in units of 1024 bytes (RFC 2087 / 9208).
+fn parse_quota(r: &Reply) -> Option<Quota> {
+    r.untagged.iter().filter(|u| u.text.to_ascii_uppercase().starts_with("* QUOTA ")).find_map(|u| {
+        let upper = u.text.to_ascii_uppercase();
+        let at = upper.find("STORAGE")?;
+        let mut nums = upper[at + "STORAGE".len()..].split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|s| !s.is_empty());
+        let used = nums.next()?.parse::<u64>().ok()? * 1024;
+        let limit = nums.next()?.parse::<u64>().ok()? * 1024;
+        Some(Quota { total: Some(limit), used: Some(used), free: None })
+    })
+}
+
 /// An IMAP quoted string.
 fn quoted(s: &str) -> Result<String> {
     if s.contains(['\r', '\n']) {
@@ -642,6 +655,19 @@ impl StorageConnector for Imap {
         }
     }
 
+    /// The mailbox quota, if the server offers the QUOTA extension.
+    fn quota(&self) -> Result<Option<Quota>> {
+        self.with(|s| {
+            let caps = s.expect("CAPABILITY", "capability")?;
+            if !caps.untagged.iter().any(|u| u.text.to_ascii_uppercase().split_whitespace().any(|c| c == "QUOTA")) {
+                return Ok(None);
+            }
+            let folder = quoted(&s.folder)?;
+            let r = s.command(&format!("GETQUOTAROOT {folder}"))?;
+            Ok(if r.ok { parse_quota(&r) } else { None })
+        })
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         self.with(|s| {
             s.expect("NOOP", "noop")?;
@@ -730,6 +756,15 @@ mod tests {
         assert!(e.contains("invalid_grant") && e.contains("AADSTS70000") && e.contains("account reauth"), "{e}");
         assert!(!e.contains("SECRET") && !e.contains("Trace"), "{e}");
         assert_eq!(form(&[("a", "b c"), ("scope", "x/y")]), "a=b%20c&scope=x%2Fy");
+    }
+
+    #[test]
+    fn quota_answer() {
+        let line = |t: &str| Untagged { text: t.into(), literals: Vec::new() };
+        let r = Reply { ok: true, text: "OK".into(), untagged: vec![line("* QUOTAROOT MistARCs ROOT"), line("* QUOTA ROOT (STORAGE 1024 15728640 MESSAGE 3 1000)")] };
+        assert_eq!(parse_quota(&r), Some(Quota { total: Some(15_728_640 * 1024), used: Some(1024 * 1024), free: None }));
+        let none = Reply { ok: true, text: "OK".into(), untagged: vec![line("* QUOTA ROOT (MESSAGE 3 1000)")] };
+        assert_eq!(parse_quota(&none), None);
     }
 
     #[test]
