@@ -286,8 +286,8 @@ impl StorageConnector for Ftp {
             .option("user", &["identity"], "login name (empty: anonymous)")
             .option("password", &["secret"], "password")
             .option("root", &["identity", "advanced"], "directory for the fragments")
-            .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .default_value("/mistarcs")
+            .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .option("streams", &["advanced"], "parallel connections")
             .default_value("2")
             .describe("FTP and FTPS through the host's transport: goes through Tor like every other connector.")
@@ -365,6 +365,14 @@ export_storage_plugin!(Ftp);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_is_asked_without_a_default_and_root_keeps_its_own() {
+        let m = <Ftp as StorageConnector>::manifest();
+        let opt = |n: &str| m.options.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("option {n}"));
+        assert!(opt("size").required && opt("size").default.is_none());
+        assert_eq!(opt("root").default.as_deref(), Some("/mistarcs"));
+    }
 
     #[test]
     fn endpoints() {
