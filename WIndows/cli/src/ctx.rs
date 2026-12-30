@@ -48,6 +48,10 @@ pub(crate) struct Ctx {
     pub(crate) in_shell: bool,
     /// nodes handed to the engine as down (known and recently checked)
     pub(crate) seeded_down: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// background deletions this command started (handed to the shell)
+    pub(crate) started: std::sync::Mutex<Vec<crate::shell::Background>>,
+    /// fragments the shell's background deletions are deleting right now
+    pub(crate) busy: std::collections::HashSet<(String, String)>,
 }
 
 /// What a command mostly does: picks the learned connections per node.

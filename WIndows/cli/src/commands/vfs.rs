@@ -389,6 +389,34 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
     engine.catalog.tree_mut().queue_delete(&removal.orphaned);
     engine.catalog.save()?;
     ctx.persist(&engine.catalog).await?;
+    // in the shell (local mode) the deletion runs in the background and the
+    // prompt comes back at once; its result goes into the catalog before a
+    // later command (fragments another background job deletes are left out)
+    if ctx.in_shell && !ctx.remote {
+        let job = engine.purge_job(&ctx.down_nodes(), None, &ctx.busy);
+        let n = job.len();
+        if n > 0 {
+            let targets = job.targets();
+            let handle = tokio::spawn(job.run(None));
+            ctx.started.lock().unwrap_or_else(|e| e.into_inner()).push(crate::shell::Background { home: ctx.home.clone(), targets, handle });
+        }
+        let queued = engine.catalog.tree().pending_count();
+        ctx.out(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "background_fragments": n, "queued_fragments": queued }), || {
+            let mut s = format!("deleted {}, {}", count(removal.files, "file", "files"), count(removal.dirs, "directory", "directories"));
+            if !removal.kept.is_empty() {
+                s.push_str(&format!("\nkept (immutable, attribute i): {}", removal.kept.join(", ")));
+            }
+            if n > 0 {
+                s.push_str(&format!("\n{} deleted in the background (pending shows the queue)", count(n, "fragment is", "fragments are")));
+            }
+            let waiting = queued.saturating_sub(n).saturating_sub(ctx.busy.len());
+            if waiting > 0 {
+                s.push_str(&format!("\n{} wait for their storage to answer", count(waiting, "fragment", "fragments")));
+            }
+            s
+        });
+        return Ok(0);
+    }
     // the whole queue in one go (also what earlier commands left): one table,
     // every storage at once; storages known to be down are left out
     let purge = engine.purge(&ctx.down_nodes(), None).await;

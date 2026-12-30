@@ -78,3 +78,4 @@ happened before, in short:
   into the vault
 - Issue forms for bug reports and suggestions; SECURITY.md with private
   vulnerability reporting
+- Shell: `rm` gives the prompt back at once and deletes in the background

@@ -32,7 +32,7 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         }
         // once per run (a shell warns at its first command)
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let skip = matches!(cli.cmd, Cmd::Init { .. } | Cmd::Version | Cmd::Plugins(_) | Cmd::Account(AccountCmd::Secure { .. }));
+        let skip = matches!(cli.cmd, Cmd::Init { .. } | Cmd::Version | Cmd::FinishBackground | Cmd::Plugins(_) | Cmd::Account(AccountCmd::Secure { .. }));
         if !ctx.quiet && !skip && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             let plain = ctx.plain_secrets();
             if !plain.is_empty() {
@@ -57,7 +57,7 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
     }
     let needs_vault = !matches!(
         cli.cmd,
-        Cmd::Init { .. } | Cmd::Version | Cmd::Node(_) | Cmd::Account(_) | Cmd::Db(_) | Cmd::Vault(_) | Cmd::Plugins(_) | Cmd::Oauth { .. } | Cmd::Pwd | Cmd::Lcd { .. } | Cmd::Lpwd | Cmd::Lls { .. }
+        Cmd::Init { .. } | Cmd::Version | Cmd::FinishBackground | Cmd::Node(_) | Cmd::Account(_) | Cmd::Db(_) | Cmd::Vault(_) | Cmd::Plugins(_) | Cmd::Oauth { .. } | Cmd::Pwd | Cmd::Lcd { .. } | Cmd::Lpwd | Cmd::Lls { .. }
     );
     if needs_vault {
         ctx.prepare().await?;
@@ -65,6 +65,8 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
 
     match cli.cmd {
         Cmd::Shell => bail!("already in a shell"),
+        // the shell already put finished background deletions into the catalog
+        Cmd::FinishBackground => Ok(0),
         Cmd::Version => {
             ctx.out(
                 json!({ "version": env!("CARGO_PKG_VERSION"), "commit": env!("MISTARCS_COMMIT"), "built": env!("MISTARCS_BUILT") }),
