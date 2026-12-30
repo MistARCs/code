@@ -218,6 +218,14 @@ impl Ctx {
     /// The configured nodes. Local mode: the encrypted node file (needs the
     /// vault unlocked); remote mode: `[nodes]` in config.toml, since there is
     /// no local vault there. In team mode every node must be allowed.
+    /// Whether a node lacks the `size` its plugin asks for (S3, FTP): its
+    /// space is then unknown, whatever the storage reports.
+    pub(crate) fn lacks_size(&self, name: &str) -> bool {
+        let Ok(nc) = self.nodes().and_then(|s| s.node(name)) else { return false };
+        let required = self.connectors.manifest(&nc.kind).is_some_and(|m| m.options.iter().any(|o| o.name == "size" && o.required));
+        required && nc.options.get("size").is_none_or(|v| v.trim().is_empty())
+    }
+
     pub(crate) fn nodes(&self) -> Result<&config::NodeSet> {
         if let Some(set) = self.node_set.get() {
             return Ok(set);

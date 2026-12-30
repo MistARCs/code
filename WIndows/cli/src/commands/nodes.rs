@@ -113,7 +113,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         Some((code, auto)) => (code, auto),
                         None => ("-".into(), false),
                     };
-                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error, "size": size })
+                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error, "size": size, "size_missing": ctx.lacks_size(name) })
                 })
                 .collect();
             ctx.out(json!(rows), || {
@@ -137,6 +137,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     ));
                 }
                 let mut unknown = Vec::new();
+                let mut no_size = Vec::new();
                 for r in &rows {
                     let name = r["name"].as_str().unwrap_or("");
                     if let Some(e) = r["space_error"].as_str() {
@@ -144,10 +145,18 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     }
                     if r["space"].as_str() == Some("no quota") || r["space"].as_str().is_some_and(|s| s.ends_with("no quota")) {
                         unknown.push(name.to_string());
+                    } else if r["size_missing"].as_bool().unwrap_or(false) {
+                        no_size.push(name.to_string());
                     }
                     if r["quota"]["used_share"].as_f64().is_some_and(|x| x >= NEARLY_FULL) {
                         s.push_str(&format!("\nwarning: {name} is nearly full: {}", r["space"].as_str().unwrap_or("")));
                     }
+                }
+                if !no_size.is_empty() {
+                    s.push_str(&format!(
+                        "\nno size: {} (these storages have no limit of their own: give each a size with account set <name> size=...; until then their space counts as unknown)",
+                        no_size.join(", ")
+                    ));
                 }
                 if !unknown.is_empty() {
                     let policy = engine.catalog.tree().settings.unknown_space.as_str();

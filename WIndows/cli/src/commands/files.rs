@@ -128,7 +128,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 use mistarcs_core::vfs::UnknownSpace;
                 let unknown: Vec<String> = quotas
                     .iter()
-                    .filter(|(n, q)| distinct.contains(n) && !matches!(q, Ok(Some(q)) if q.known()))
+                    .filter(|(n, q)| distinct.contains(n) && (ctx.lacks_size(n) || !matches!(q, Ok(Some(q)) if q.known())))
                     .map(|(n, _)| n.clone())
                     .collect();
                 let policy = engine.catalog.tree().settings.unknown_space;
