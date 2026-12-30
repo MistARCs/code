@@ -146,7 +146,7 @@ pub(crate) fn read_secret(prompt: &str, env: &str) -> Result<Zeroizing<String>> 
     if let Some(p) = mistarcs_backends::secrets::var(env) {
         return Ok(Zeroizing::new(p));
     }
-    Ok(Zeroizing::new(rpassword::prompt_password(prompt).context("cannot read password")?))
+    Ok(Zeroizing::new(crate::accounts::hidden(prompt).context("cannot read password")?))
 }
 
 pub(crate) fn read_new_password() -> Result<Zeroizing<String>> {
@@ -159,8 +159,8 @@ pub(crate) fn read_new_secret(what: &str, env: &str) -> Result<Zeroizing<String>
         eprintln!("note: the new {what} is taken from {env}, not asked for");
         return Ok(Zeroizing::new(p));
     }
-    let a = Zeroizing::new(rpassword::prompt_password(format!("New {what}: "))?);
-    let b = Zeroizing::new(rpassword::prompt_password(format!("Repeat {what}: "))?);
+    let a = Zeroizing::new(crate::accounts::hidden(format!("New {what}: "))?);
+    let b = Zeroizing::new(crate::accounts::hidden(format!("Repeat {what}: "))?);
     if *a != *b {
         bail!("the passwords do not match");
     }
@@ -449,7 +449,7 @@ impl Ctx {
             Ok(r) => Ok(Zeroizing::new(r)),
             Err(e) if std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
                 eprintln!("YubiKey: {e:#}");
-                let text = Zeroizing::new(rpassword::prompt_password("Backup secret instead (40 hex digits, empty to cancel): ")?);
+                let text = Zeroizing::new(crate::accounts::hidden("Backup secret instead (40 hex digits, empty to cancel): ")?);
                 if text.trim().is_empty() {
                     bail!("cancelled");
                 }
@@ -882,14 +882,14 @@ impl Ctx {
                     None => {
                         use std::io::IsTerminal;
                         let secret = if std::io::stdin().is_terminal() {
-                            rpassword::prompt_password(format!("Enter {label}: ")).context("cannot read secret")?
+                            crate::accounts::hidden(format!("Enter {label}: ")).context("cannot read secret")?
                         } else {
                             // non-interactive (piped/scripted): read one line from stdin
                             use std::io::Write;
                             eprint!("Enter {label}: ");
                             std::io::stderr().flush().ok();
                             let mut line = String::new();
-                            std::io::stdin().read_line(&mut line).context("cannot read secret")?;
+                            crate::accounts::read_answer_line(&mut line).context("cannot read secret")?;
                             line.trim_end_matches(['\n', '\r']).to_string()
                         };
                         cache.insert(label.clone(), secret.clone());
