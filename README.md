@@ -679,8 +679,13 @@ mistarcs db yubikey restore      # program a replacement key from the backup sec
   instead: HMAC-SHA1 **without touch**, because over the smart card interface
   a YubiKey refuses a touch-protected OTP slot at once (seen on firmware
   5.4.3). A slot in use is never overwritten.
-- Built in on Windows and macOS; on Linux (and in the static Tails build)
-  only the backup secret works for now.
+- Works on Windows, macOS and Linux. On Linux MistARCs talks to the smart
+  card service `pcscd` over its socket itself, so the static Tails build needs
+  no library (Tails ships `pcscd` and the CCID driver). pcscd lets only the
+  user of the active desktop session use the key: run MistARCs in a terminal
+  on the desktop, not as root and not in a login over SSH. GnuPG's
+  `scdaemon` can hold the key; MistARCs waits 10 seconds, then names it
+  (`gpgconf --kill scdaemon` releases it).
 
 ### Unlock aid on a fixed PC: TPM
 
