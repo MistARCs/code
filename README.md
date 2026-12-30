@@ -434,6 +434,13 @@ before containers stays readable.
   same on every storage, so encoded segments are still shared in RAM), and
   every container is written after a random wait of up to 250 ms, so neither
   the order nor the rhythm of the stored objects follows the file.
+- **Decoy containers (chaff):** `settings containers.chaff PERCENT` (default
+  0: none) mixes containers of pure random bytes into every upload, at random
+  places, so the number and the times of the real containers cannot be read
+  off a storage. They look exactly like real ones, count against `size`, are
+  known to the catalog (so `orphans` keeps them) and stay at that share of the
+  containers: the excess, chosen at random, is deleted after an upload; with
+  0 the next upload removes them all.
 - Still to come: mixed upload order, chaff and the database in size
   classes. `repair --replace` and `move-fragments` leave the old containers
   behind; `orphans --delete` removes them.

@@ -726,12 +726,13 @@ fn ask_password_again(ctx: &Ctx, prompt: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- settings
 
-const SETTINGS: [(&str, &str); 5] = [
+const SETTINGS: [(&str, &str); 6] = [
     ("immutable.password", "removing attribute i asks for the master password again"),
     ("trash", "rm moves files and directories to /.trash instead of deleting them"),
     ("trash.days", "days before the trash deletes an entry for good (0: only by hand, trash empty)"),
     ("space.unknown", "storages that do not tell their space: last (only when needed), normal, explicit (only with --nodes)"),
     ("placement.balance", "uploads prefer the emptiest storages (in percent), so all fill up evenly"),
+    ("containers.chaff", "privacy mode: decoy containers of random bytes, percent of the containers (0: none)"),
 ];
 
 async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Result<u8> {
@@ -740,12 +741,14 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
     let Some(key) = key else {
         let s = &catalog.tree().settings;
         let days = s.trash_days.to_string();
+        let chaff = format!("{}%", s.chaff);
         let rows = [
             ("immutable.password", show(s.immutable_needs_password)),
             ("trash", show(s.trash)),
             ("trash.days", days.as_str()),
             ("space.unknown", s.unknown_space.as_str()),
             ("placement.balance", show(s.balance)),
+            ("containers.chaff", chaff.as_str()),
         ];
         ctx.out(json!(rows.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect::<Vec<_>>()), || {
             rows.iter()
@@ -800,6 +803,18 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
             };
             let days: u32 = value.trim().parse().map_err(|_| anyhow::anyhow!("trash.days must be a number of days (0: only by hand)"))?;
             catalog.tree_mut().settings.trash_days = days;
+        }
+        "containers.chaff" => {
+            let Some(value) = value else {
+                let v = catalog.tree().settings.chaff;
+                ctx.out(json!({ "key": key, "value": v }), || format!("{v}%"));
+                return Ok(0);
+            };
+            let pct: u8 = value.trim().trim_end_matches('%').parse().ok().filter(|p| *p <= 100).context("containers.chaff is a percentage from 0 to 100")?;
+            if pct > 0 && ctx.mode != Mode::Privacy && !ctx.json {
+                eprintln!("note: decoy containers are used in privacy mode only");
+            }
+            catalog.tree_mut().settings.chaff = pct;
         }
         "placement.balance" => {
             let Some(value) = value else {

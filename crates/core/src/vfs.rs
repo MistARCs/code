@@ -175,6 +175,10 @@ pub struct Settings {
     /// uploads prefer the storages that are emptiest (in percent)
     #[serde(default = "yes")]
     pub balance: bool,
+    /// privacy mode: decoy containers of random bytes, in percent of the
+    /// containers there are (0: none)
+    #[serde(default)]
+    pub chaff: u8,
 }
 
 /// Storages that do not tell how much space they have left (older plugins,
@@ -264,7 +268,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self { immutable_needs_password: true, trash: false, trash_days: 30, streams: BTreeMap::new(),
             unknown_space: UnknownSpace::default(),
-            balance: true, down: BTreeMap::new() }
+            balance: true,
+            chaff: 0, down: BTreeMap::new() }
     }
 }
 
@@ -385,6 +390,9 @@ pub struct Tree {
     /// what lies in the trash (`/.trash/<id>/<name>`), by id
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     trash: BTreeMap<String, Trashed>,
+    /// decoy containers (privacy mode), per node: container -> hint
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chaff: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// entries per content, rebuilt on load
     #[serde(skip)]
     refs: HashMap<Uuid, u32>,
@@ -543,6 +551,25 @@ impl Tree {
     }
 
     /// Queues one object for deletion (a container nothing refers to any more).
+    /// The decoy containers per node (container -> hint).
+    pub fn chaff(&self) -> &BTreeMap<String, BTreeMap<String, Option<String>>> {
+        &self.chaff
+    }
+
+    /// Records a decoy container.
+    pub fn add_chaff(&mut self, node: &str, container: &str, hint: Option<String>) {
+        self.chaff.entry(node.to_string()).or_default().insert(container.to_string(), hint);
+    }
+
+    /// Takes a decoy container out and queues it for deletion.
+    pub fn retire_chaff(&mut self, node: &str, container: &str) {
+        let hint = self.chaff.get_mut(node).and_then(|c| c.remove(container));
+        if let Some(hint) = hint {
+            self.queue_object(node, container, hint);
+        }
+        self.chaff.retain(|_, c| !c.is_empty());
+    }
+
     pub fn queue_object(&mut self, node: &str, locator: &str, hint: Option<String>) {
         self.pending.entry(node.to_string()).or_default().entry(locator.to_string()).or_insert(Pending { hint, since_unix: now_unix() });
     }
