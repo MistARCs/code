@@ -105,6 +105,30 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             if old == new && new != Factor::Codeword {
                 bail!("the database already uses the {}", new.describe());
             }
+            if ctx.stick() {
+                // the stick file is sealed with a key from password + factor:
+                // sealed again with the new one (the database must be on it)
+                let path = ctx.nodes_file.as_ref().context("no node file given (--nodes-file)")?;
+                let (file, _) = config::load_stick(path, &ctx.locator()?.node_file_key(), config::PRIVATE_NODE_FILE_AAD)?;
+                ensure!(file.database.is_some(), "the database is stored on the storages: move it to the stick first (`mistarcs db fetch`), then change the factor");
+                let password = ctx.password()?.clone();
+                let new_answer = match new {
+                    Factor::Codeword => Answer::Codeword(read_new_secret("codeword", NEW_CODEWORD_ENV)?),
+                    Factor::YubiKey(hw) => Answer::Hardware(ctx.hardware_response(hw, password.as_bytes())?),
+                };
+                let new_key = new_answer.locator(password.as_bytes())?.node_file_key();
+                config::save_stick(path, &new_key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+                let (name, slot) = match new {
+                    Factor::Codeword => ("codeword", None),
+                    Factor::YubiKey(Hw::Oath) => ("yubikey", None),
+                    Factor::YubiKey(Hw::Slot(s)) => ("yubikey", Some(s)),
+                };
+                config::set_db_factor(&config_path, name, slot)?;
+                ctx.out(json!({ "factor": new.describe(), "stick": path }), || {
+                    format!("the stick file ({}) now opens with password + {}; config.toml updated", path.display(), new.describe())
+                });
+                return Ok(0);
+            }
             if !ctx.quiet {
                 eprintln!("finding the database with the current factor ({})...", old.describe());
             }

@@ -88,7 +88,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
         }
 
         Cmd::Node(NodeCmd::List) => {
-            if ctx.remote {
+            if ctx.remote && !ctx.stick() {
                 ctx.remote_state().await?; // usage counts come from the remote database
             }
             let engine = ctx.engine()?;

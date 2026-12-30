@@ -65,7 +65,15 @@ pub(crate) struct Ctx {
     /// the database generation this run wrote last (a second write in the
     /// same run expects it, not the one found at the start)
     pub(crate) written_generation: std::sync::Mutex<Option<u64>>,
+    /// the stick file (privacy and remote mode with --nodes-file), read once per run
+    pub(crate) stick_cache: std::sync::OnceLock<config::StickFile>,
+    /// the database on the stick (privacy mode), parsed once per run
+    pub(crate) stick_db_cache: std::sync::OnceLock<Option<RemoteDb>>,
 }
+
+/// Privacy mode with a stick file, but no database on it.
+pub(crate) const NO_STICK_DB: &str =
+    "no database on the stick: `mistarcs db fetch` brings it from the storages, `mistarcs db new` creates an empty one";
 
 /// An in-use marker held by this run: renewed in the background until released.
 pub(crate) struct HeldLock {
@@ -231,8 +239,8 @@ impl Ctx {
             return Ok(set);
         }
         let set = if self.remote {
-            if let Some(path) = &self.nodes_file {
-                config::load_node_file_with(path, &self.locator()?.node_file_key(), config::PRIVATE_NODE_FILE_AAD)?
+            if self.nodes_file.is_some() {
+                self.stick_file()?.nodes.clone()
             } else if let Some(set) = self.ram_nodes.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 set
             } else {
@@ -291,10 +299,11 @@ impl Ctx {
     /// Changes the nodes of privacy/remote mode where they are kept.
     fn change_remote_nodes(&self, change: impl FnOnce(&mut config::NodeSet) -> Result<()>) -> Result<()> {
         if let Some(path) = &self.nodes_file {
+            // the stick file: the database part stays as it is
             let key = self.locator()?.node_file_key();
-            let mut set = config::load_node_file_with(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
-            change(&mut set)?;
-            return config::save_node_file_with(path, &key, config::PRIVATE_NODE_FILE_AAD, &set);
+            let (mut file, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
+            change(&mut file.nodes)?;
+            return config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file);
         }
         if self.in_shell {
             let mut ram = self.ram_nodes.lock().unwrap_or_else(|e| e.into_inner());
@@ -334,6 +343,60 @@ impl Ctx {
             None => self.factor_answer(self.db_factor()?)?.locator(self.password()?.as_bytes())?,
         };
         Ok(self.locator_cache.get_or_init(|| l))
+    }
+
+    /// Privacy mode with a stick file: the database lives on the stick while
+    /// the user works (written after every change), and on the storages only
+    /// when moved there (`db store`).
+    pub(crate) fn stick(&self) -> bool {
+        self.mode == Mode::Privacy && self.nodes_file.is_some()
+    }
+
+    /// The stick file (nodes and, in privacy mode, the database), read once
+    /// per run; an interrupted write is recovered and reported.
+    pub(crate) fn stick_file(&self) -> Result<&config::StickFile> {
+        if let Some(f) = self.stick_cache.get() {
+            return Ok(f);
+        }
+        let path = self.nodes_file.as_ref().context("no node file given (--nodes-file)")?;
+        let (file, note) = config::load_stick(path, &self.locator()?.node_file_key(), config::PRIVATE_NODE_FILE_AAD)?;
+        if let Some(n) = note
+            && !self.quiet
+        {
+            eprintln!("note: {n}");
+        }
+        Ok(self.stick_cache.get_or_init(|| file))
+    }
+
+    /// The database on the stick, if it is there (privacy mode).
+    pub(crate) fn stick_db(&self) -> Result<Option<&RemoteDb>> {
+        if let Some(d) = self.stick_db_cache.get() {
+            return Ok(d.as_ref());
+        }
+        let db = match &self.stick_file()?.database {
+            Some(json) => Some(RemoteDb::from_json(json)?),
+            None => None,
+        };
+        Ok(self.stick_db_cache.get_or_init(|| db).as_ref())
+    }
+
+    /// Writes the database to the stick (privacy mode), one generation up.
+    pub(crate) fn write_stick_db(&self, tree: &mistarcs_core::Tree) -> Result<u64> {
+        let keys = self.keys()?;
+        let path = self.nodes_file.as_ref().context("no node file given (--nodes-file)")?;
+        let key = self.locator()?.node_file_key();
+        let (mut file, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
+        let on_stick = match &file.database {
+            Some(json) => Some(RemoteDb::from_json(json)?.generation),
+            None => None,
+        };
+        let written = *self.written_generation.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = written.max(on_stick).map_or(1, |g| g + 1);
+        let db = RemoteDb::new(keys.master(), tree.clone(), generation);
+        file.database = Some(Zeroizing::new(db.to_json()?));
+        config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+        *self.written_generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
+        Ok(generation)
     }
 
     /// Where `save_node` keeps the nodes (for messages).
@@ -397,7 +460,10 @@ impl Ctx {
         if let Some(k) = self.keys.get() {
             return Ok(k.clone());
         }
-        let keys = if self.remote {
+        let keys = if self.stick() {
+            let db = self.stick_db()?.context(NO_STICK_DB)?;
+            Arc::new(Keys::from_master(mistarcs_core::crypto::unhex_key(&db.master_key)?))
+        } else if self.remote {
             let state = self.remote_state_blocking()?;
             let located = state.located.as_ref().context(
                 "no remote database found (wrong password or second factor, unreachable nodes, or not created yet: `mistarcs db push --new` creates an empty one)",
@@ -682,7 +748,8 @@ impl Ctx {
 
     /// Loads the remote database before a command runs (remote mode).
     pub(crate) async fn prepare(&self) -> Result<()> {
-        if self.remote {
+        // privacy mode with a stick: the database is read from the stick when needed
+        if self.remote && !self.stick() {
             self.remote_state().await?;
         }
         Ok(())
@@ -724,7 +791,9 @@ impl Ctx {
     /// After a command that changed the catalog: in remote mode, move the
     /// database to a new location. (In local mode the catalog is already saved.)
     pub(crate) async fn persist(&self, catalog: &Catalog) -> Result<()> {
-        if self.remote {
+        if self.stick() {
+            self.write_stick_db(catalog.tree())?;
+        } else if self.remote {
             let (_, failed) = self.push_db(catalog.tree()).await?;
             if failed > 0 && !self.quiet {
                 eprintln!("warning: {failed} fragments of the previous database version could not be deleted yet");
@@ -794,6 +863,11 @@ impl Ctx {
     }
 
     pub(crate) fn catalog(&self) -> Result<Catalog> {
+        if self.stick() {
+            let db = self.stick_db()?.context(NO_STICK_DB)?;
+            self.show_notes(&db.notes);
+            return Ok(Catalog::memory(self.keys()?.catalog.clone(), db.tree.clone()));
+        }
         if self.remote {
             let state = self.remote_state_blocking()?;
             let (tree, notes) = state.located.as_ref().map(|l| (l.db.tree.clone(), l.db.notes.clone())).unwrap_or_default();

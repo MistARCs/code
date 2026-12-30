@@ -236,6 +236,8 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         locator_cache: Default::default(),
         held_lock: Default::default(),
         written_generation: Default::default(),
+        stick_cache: Default::default(),
+        stick_db_cache: Default::default(),
     };
     // what a shell session kept
     if let Some(pw) = session.password.clone() {
@@ -257,8 +259,9 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
     let forget = matches!(cli.cmd, Cmd::Init { .. } | Cmd::Vault(_) | Cmd::Db(DbCmd::Factor { .. } | DbCmd::Unlock { .. }));
     // a command that writes the database marks it as in use while it runs
     // (remote and privacy mode, where the database is the catalog; db push
-    // and db factor in every mode)
-    let lock = (ctx.remote && writes_database(&cli.cmd)) || matches!(cli.cmd, Cmd::Db(DbCmd::Push { .. } | DbCmd::Factor { .. }));
+    // and db factor in every mode). Not with a stick: it sits in one device
+    // at a time, and the database is on it.
+    let lock = !ctx.stick() && ((ctx.remote && writes_database(&cli.cmd)) || matches!(cli.cmd, Cmd::Db(DbCmd::Push { .. } | DbCmd::Factor { .. })));
     let take_over = cli.take_over;
     let result = match if lock { ctx.take_lock(take_over).await } else { Ok(()) } {
         Ok(()) => commands::exec(cli, &ctx, home.clone(), config_path).await,
@@ -293,7 +296,7 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         }
         // a locator that opened the node file is right, even before a database exists
         if ctx.nodes_file.is_some()
-            && ctx.node_set.get().is_some()
+            && (ctx.node_set.get().is_some() || ctx.stick_cache.get().is_some())
             && let Some(l) = ctx.locator_cache.get()
         {
             session.locator = Some((home.clone(), l.clone()));
