@@ -590,6 +590,142 @@ impl Engine {
         self.nodes.get(name).cloned().with_context(|| format!("node '{name}' is not configured"))
     }
 
+    /// The containers on `node` as the catalog sees them: per container its
+    /// hint and the live pieces in it (fragment locator, offset, length).
+    pub fn container_use(&self, node: &str) -> BTreeMap<String, ContainerUse> {
+        let mut out: BTreeMap<String, ContainerUse> = BTreeMap::new();
+        for m in self.catalog.tree().contents() {
+            for sh in m.segments.iter().flat_map(|s| s.shards.iter()).filter(|sh| sh.node == node) {
+                if let Some((container, offset, len)) = crate::container::parse_locator(&sh.locator) {
+                    let e = out.entry(container.to_string()).or_default();
+                    e.hint = sh.hint.clone();
+                    e.pieces.push((sh.locator.clone(), offset, len));
+                }
+            }
+        }
+        for e in out.values_mut() {
+            e.pieces.sort_by_key(|(_, offset, _)| *offset);
+        }
+        out
+    }
+
+    /// How full the containers of every node with containers are.
+    pub fn container_stats(&self) -> BTreeMap<String, ContainerStats> {
+        let mut out = BTreeMap::new();
+        for (name, node) in self.nodes.iter() {
+            let Some(cb) = node.backend.as_container() else { continue };
+            let uses = self.container_use(name);
+            if uses.is_empty() {
+                continue;
+            }
+            let live_bytes = uses.values().map(|u| u.live() as u64).sum();
+            out.insert(name.clone(), ContainerStats { containers: uses.len(), live_bytes, capacity: cb.capacity() as u64 });
+        }
+        out
+    }
+
+    /// Packs the live pieces of partly used containers into full ones, in a
+    /// random order (on every node with containers, or only `only`); the
+    /// catalog points to the new places and the old containers are queued
+    /// for deletion. Nodes where packing would not save a container are left
+    /// alone. The caller saves the catalog and works through the queue.
+    pub async fn defrag(&mut self, only: Option<&str>) -> Result<Vec<DefragNode>> {
+        let mut report = Vec::new();
+        let names: Vec<String> = self.nodes.keys().filter(|n| only.is_none_or(|o| o == n.as_str())).cloned().collect();
+        for name in names {
+            let node = self.node(&name)?;
+            let Some(cb) = node.backend.as_container() else { continue };
+            let capacity = cb.capacity();
+            let mut partial: Vec<(String, ContainerUse)> = self.container_use(&name).into_iter().filter(|(_, u)| u.live() < capacity).collect();
+            let live: usize = partial.iter().map(|(_, u)| u.live()).sum();
+            if partial.len() <= live.div_ceil(capacity.max(1)) {
+                continue; // nothing to save
+            }
+            shuffle(&mut partial)?;
+            let mut out = DefragNode { node: name.clone(), ..Default::default() };
+            let mut moved: HashMap<String, (String, Option<String>)> = HashMap::new();
+            let mut retired = Vec::new();
+            let mut batch: Vec<(String, Bytes)> = Vec::new();
+            let mut batch_len = 0;
+            for (container, u) in partial {
+                let Ok(data) = cb.read_container(&container, u.hint.as_deref()).await else {
+                    out.unreadable += 1;
+                    continue;
+                };
+                let mut pieces = Vec::new();
+                for (locator, offset, len) in &u.pieces {
+                    let Some(end) = offset.checked_add(*len).filter(|end| *end <= data.len()) else { continue };
+                    pieces.push((locator.clone(), data.slice(*offset..end)));
+                }
+                if pieces.len() != u.pieces.len() {
+                    out.unreadable += 1;
+                    continue; // shorter than the catalog says: leave it as it is
+                }
+                for (locator, piece) in pieces {
+                    if batch_len + piece.len() > capacity {
+                        write_batch(cb, &mut batch, &mut moved, &mut out).await?;
+                        batch_len = 0;
+                    }
+                    batch_len += piece.len();
+                    out.bytes_moved += piece.len() as u64;
+                    batch.push((locator, piece));
+                }
+                retired.push((container, u.hint));
+                out.before += 1;
+            }
+            write_batch(cb, &mut batch, &mut moved, &mut out).await?;
+            self.catalog.tree_mut().relocate(&name, &moved);
+            for (container, hint) in retired {
+                self.catalog.tree_mut().queue_object(&name, &container, hint);
+            }
+            report.push(out);
+        }
+        Ok(report)
+    }
+
+    /// Before an upload in containers: on every node, the fullest container
+    /// the new fragments still fit into is filled instead of a new one.
+    fn seed_containers(&self, nodes: &[Arc<Node>], size: u64, segment_size: usize, segment_count: u32, k: usize) {
+        // the bytes one node gets: one fragment per segment
+        let per_node: usize = (0..segment_count)
+            .map(|i| {
+                let (_, len) = segment_span(i, segment_size, size);
+                crate::codec::shard_len(len + TAG_LEN, k) + HEADER_LEN
+            })
+            .sum();
+        for node in nodes {
+            let Some(cb) = node.backend.as_container() else { continue };
+            if per_node >= cb.capacity() {
+                continue; // fills containers of its own
+            }
+            let best = self
+                .container_use(&node.name)
+                .into_iter()
+                .filter(|(_, u)| u.live() + per_node <= cb.capacity())
+                .max_by_key(|(_, u)| u.live());
+            if let Some((container, u)) = best {
+                cb.seed(crate::container::Seed { container, hint: u.hint, pieces: u.pieces });
+            }
+        }
+    }
+
+    /// Takes in what filling containers did: the moved pieces get their new
+    /// place in the catalog, the old containers are queued for deletion.
+    /// Returns the number of old containers.
+    fn apply_rewrites(&mut self, nodes: &[Arc<Node>]) -> usize {
+        let mut retired = 0;
+        for node in nodes {
+            let Some(cb) = node.backend.as_container() else { continue };
+            for r in cb.take_rewrites() {
+                let moved: HashMap<String, (String, Option<String>)> = r.moved.into_iter().map(|(old, s)| (old, (s.locator, s.hint))).collect();
+                self.catalog.tree_mut().relocate(&node.name, &moved);
+                self.catalog.tree_mut().queue_object(&node.name, &r.retired.0, r.retired.1);
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Largest segment that keeps every fragment within all nodes' object size limits.
     fn effective_segment_size(&self, nodes: &[Arc<Node>], k: usize) -> usize {
         let mut seg = self.options.segment_size;
@@ -657,6 +793,8 @@ impl Engine {
             tokio::task::spawn_blocking(move || UploadPlan::make(&file, size, segment_size, segment_count)).await??
         };
         let file_hash = plan.file_hash.clone();
+        // containers (privacy mode): a small file fills a partly used container
+        self.seed_containers(&nodes, size, segment_size, segment_count, k);
         let live = Arc::new(UploadLive::new(self.progress.clone(), &nodes, segment_count, segment_size as u64, size));
         let source = Arc::new(UploadSource::new(file, ctx.clone(), plan, segment_size, self.options.ram_budget));
 
@@ -708,6 +846,8 @@ impl Engine {
         for s in &mut segments {
             s.shards.sort_by_key(|i| i.index);
         }
+        // filled containers: the other files' pieces moved, the old containers go
+        let retired = self.apply_rewrites(&nodes);
 
         let manifest = FileManifest {
             file_id,
@@ -730,7 +870,7 @@ impl Engine {
             self.catalog.tree_mut().queue_delete(std::slice::from_ref(old));
         }
         self.catalog.save()?;
-        if old.is_some() {
+        if old.is_some() || retired > 0 {
             self.purge(&HashSet::new(), None).await;
             self.catalog.save()?;
         }
@@ -1790,6 +1930,98 @@ pub struct PurgeOutcome {
     pub report: DeleteReport,
 }
 
+/// A container as the catalog sees it.
+#[derive(Debug, Default, Clone)]
+pub struct ContainerUse {
+    pub hint: Option<String>,
+    /// live pieces: (fragment locator, offset, length)
+    pub pieces: Vec<(String, usize, usize)>,
+}
+
+impl ContainerUse {
+    pub fn live(&self) -> usize {
+        self.pieces.iter().map(|(_, _, len)| len).sum()
+    }
+}
+
+/// `defrag` is suggested when it saves at least this many containers on a node
+pub const DEFRAG_MIN_SAVED: usize = 3;
+/// ... and the containers are filled less than this.
+pub const DEFRAG_MAX_FILL: f64 = 0.75;
+
+/// How full the containers of one node are.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContainerStats {
+    pub containers: usize,
+    pub live_bytes: u64,
+    pub capacity: u64,
+}
+
+impl ContainerStats {
+    /// containers the live pieces would need if packed
+    pub fn needed(&self) -> usize {
+        self.live_bytes.div_ceil(self.capacity.max(1)) as usize
+    }
+
+    pub fn saveable(&self) -> usize {
+        self.containers.saturating_sub(self.needed())
+    }
+
+    /// share of the containers' space that live pieces use
+    pub fn fill(&self) -> f64 {
+        let total = self.containers as f64 * self.capacity as f64;
+        if total == 0.0 { 1.0 } else { self.live_bytes as f64 / total }
+    }
+
+    pub fn suggests_defrag(&self) -> bool {
+        self.saveable() >= DEFRAG_MIN_SAVED && self.fill() < DEFRAG_MAX_FILL
+    }
+}
+
+/// What `defrag` did on one node.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct DefragNode {
+    pub node: String,
+    /// containers packed (read and replaced)
+    pub before: usize,
+    /// containers written instead
+    pub after: usize,
+    pub bytes_moved: u64,
+    /// containers that could not be read (left as they are)
+    pub unreadable: usize,
+}
+
+/// Writes collected pieces as one new container and notes their new places.
+async fn write_batch(
+    cb: &crate::container::ContainerBackend,
+    batch: &mut Vec<(String, Bytes)>,
+    moved: &mut HashMap<String, (String, Option<String>)>,
+    out: &mut DefragNode,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let pieces: Vec<Bytes> = batch.iter().map(|(_, b)| b.clone()).collect();
+    let (stored, offsets) = cb.write_container(&pieces).await?;
+    for ((locator, piece), offset) in batch.drain(..).zip(offsets) {
+        moved.insert(locator, (format!("{}@{offset}+{}", stored.locator, piece.len()), stored.hint.clone()));
+    }
+    out.after += 1;
+    Ok(())
+}
+
+/// Shuffles in place (Fisher-Yates with OS randomness): containers are packed
+/// in a random order, so pieces of one file do not stay together.
+fn shuffle<T>(items: &mut [T]) -> Result<()> {
+    for i in (1..items.len()).rev() {
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
+        let j = (u64::from_le_bytes(b) % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
+    Ok(())
+}
+
 /// What working through the deletion queue did.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct PurgeReport {
@@ -2085,6 +2317,67 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[tokio::test]
+    async fn small_files_fill_containers_and_defrag_packs_them() {
+        use crate::container::ContainerBackend;
+        let stores: Vec<Arc<Store>> = (0..2).map(|_| Store::new(0, 4)).collect();
+        let capacity = 256 * 1024;
+        let nodes: Vec<(String, Arc<dyn Backend>)> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("n{i}"), Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, capacity)) as Arc<dyn Backend>))
+            .collect();
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        let names: Vec<String> = vec!["n0".into(), "n1".into()];
+
+        // 16 files of ~60 KiB, one after the other: each fills the containers
+        // there are (a full copy per node with k = 1, four fit into one)
+        let mut files = Vec::new();
+        for i in 0..16 {
+            let (path, data) = temp_file(&format!("fill{i}"), 60 * 1024 + i * 10);
+            e.put_file(&path, &format!("/f{i}"), &names, 1, false).await.unwrap();
+            files.push((path, data));
+        }
+        for s in &stores {
+            let objects = s.data.lock().unwrap();
+            assert_eq!(objects.len(), 4, "16 files in 4 containers, not 16");
+            assert!(objects.values().all(|d| d.len() == capacity));
+        }
+        let stats = e.container_stats();
+        assert_eq!(stats["n0"].containers, 4);
+        assert!(!stats["n0"].suggests_defrag(), "full containers: nothing to suggest");
+
+        // remove three files of every container: four containers, each a quarter full
+        for i in (0..16).filter(|i| i % 4 != 0) {
+            e.delete_file(&format!("/f{i}")).await.unwrap();
+        }
+        let stats = e.container_stats();
+        assert_eq!((stats["n0"].containers, stats["n0"].needed(), stats["n0"].saveable()), (4, 1, 3));
+        assert!(stats["n0"].fill() < 0.3 && stats["n0"].suggests_defrag(), "{:?}", stats["n0"]);
+
+        // defrag: one container per node, every file still readable, the old ones go
+        let report = e.defrag(None).await.unwrap();
+        assert_eq!(report.len(), 2);
+        assert!(report.iter().all(|r| r.before == 4 && r.after == 1 && r.unreadable == 0), "{report:?}");
+        e.purge(&HashSet::new(), None).await;
+        for s in &stores {
+            assert_eq!(s.data.lock().unwrap().len(), 1, "one container left");
+        }
+        assert_eq!(e.container_stats()["n0"].containers, 1);
+        for i in (0..16).filter(|i| i % 4 == 0) {
+            let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+            e.get_file(&format!("/f{i}"), &out).await.unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), files[i].1, "file {i} after defrag");
+            let _ = std::fs::remove_file(&out);
+        }
+        assert!(e.defrag(None).await.unwrap().is_empty(), "nothing left to pack");
+        for (path, _) in files {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[tokio::test]

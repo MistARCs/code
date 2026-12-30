@@ -363,6 +363,14 @@ pub(crate) enum Cmd {
         #[arg(short, long, requires = "drop")]
         force: bool,
     },
+    /// Containers (privacy mode): pack the live pieces of partly used
+    /// containers into full ones, in a random order, and delete the old
+    /// containers; suggested when it saves containers
+    Defrag {
+        /// Only this node
+        #[arg(long = "node", value_name = "NAME")]
+        node: Option<String>,
+    },
     /// Move fragments from one node to another
     MoveFragments {
         #[arg(long)]

@@ -92,7 +92,7 @@ GROUPS = [
     ("STORAGE NODES AND ACCOUNTS", ["account", "node", "oauth"]),
     ("FILES", ["put", "get", "info", "export", "import"]),
     ("VIRTUAL FILE SYSTEM", ["ls", "cd", "pwd", "md", "rd", "mv", "cp", "rm", "trash", "attr", "tree", "du", "find", "settings", "lcd", "lpwd", "lls"]),
-    ("HEALTH", ["health", "scan", "repair", "orphans", "pending", "move-fragments"]),
+    ("HEALTH", ["health", "scan", "repair", "orphans", "pending", "defrag", "move-fragments"]),
     ("WANDERING DATABASE", ["db"]),
 ]
 

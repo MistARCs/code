@@ -184,6 +184,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     )
                 },
             );
+            ctx.report_containers(&engine, false);
             Ok(0)
         }
 

@@ -355,11 +355,25 @@ container is written. The data key of a file is kept only in the (encrypted)
 catalog, not in the fragment headers, so removing a file makes it unreadable
 at once; its container goes when no file refers to it any more. The
 wandering database and node tests stay plain objects. Data stored before
-containers stays readable. Not yet: small files of later uploads filling an
-existing container (today each small file takes a container per storage) and
-compaction of containers with removed pieces; until then `repair --replace`
-and `move-fragments` leave the old containers behind, `orphans --delete`
-removes them.
+containers stays readable.
+
+- **Filling:** a new file first fills the fullest container its fragments
+  still fit into; only then a new one starts. The catalog knows every live
+  piece of every container (position and length), so the free space is
+  always known. A storage cannot extend an object, so filling reads the
+  container, puts its live pieces first (pieces of removed files drop out on
+  the way), adds the new fragments and writes the whole under a new name (at
+  most 4 MiB down and up per storage); the catalog then points to the new
+  places and the old container goes.
+- **Fill level and `defrag`:** `health` shows per storage how many
+  containers there are and how full they are. When packing would save at
+  least 3 containers on a storage and they are filled less than 75 %, `put`,
+  `rm`, `trash empty` and `health` suggest `mistarcs defrag`: it packs the
+  live pieces of partly used containers into full ones, in a random order,
+  and deletes the old containers (`--node NAME` for one storage).
+- Still to come: mixed upload order, chaff and the database in size
+  classes. `repair --replace` and `move-fragments` leave the old containers
+  behind; `orphans --delete` removes them.
 
 ```text
 password --Argon2id--> key encryption key --unwraps--> master key (random)
