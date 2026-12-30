@@ -746,7 +746,8 @@ impl Engine {
     /// for deletion. Nodes where packing would not save a container are left
     /// alone. The caller saves the catalog and works through the queue.
     pub async fn defrag(&mut self, only: Option<&str>) -> Result<Vec<DefragNode>> {
-        let mut report = Vec::new();
+        // what to pack on every node, in a random order
+        let mut plans = Vec::new();
         let names: Vec<String> = self.nodes.keys().filter(|n| only.is_none_or(|o| o == n.as_str())).cloned().collect();
         for name in names {
             let node = self.node(&name)?;
@@ -758,41 +759,21 @@ impl Engine {
                 continue; // nothing to save
             }
             shuffle(&mut partial)?;
-            let mut out = DefragNode { node: name.clone(), ..Default::default() };
-            let mut moved: HashMap<String, (String, Option<String>)> = HashMap::new();
-            let mut retired = Vec::new();
-            let mut batch: Vec<(String, Bytes)> = Vec::new();
-            let mut batch_len = 0;
-            for (container, u) in partial {
-                let Ok(data) = cb.read_container(&container, u.hint.as_deref()).await else {
-                    out.unreadable += 1;
-                    continue;
-                };
-                let mut pieces = Vec::new();
-                for (locator, offset, len) in &u.pieces {
-                    let Some(end) = offset.checked_add(*len).filter(|end| *end <= data.len()) else { continue };
-                    pieces.push((locator.clone(), data.slice(*offset..end)));
-                }
-                if pieces.len() != u.pieces.len() {
-                    out.unreadable += 1;
-                    continue; // shorter than the catalog says: leave it as it is
-                }
-                for (locator, piece) in pieces {
-                    if batch_len + piece.len() > capacity {
-                        write_batch(cb, &mut batch, &mut moved, &mut out).await?;
-                        batch_len = 0;
-                    }
-                    batch_len += piece.len();
-                    out.bytes_moved += piece.len() as u64;
-                    batch.push((locator, piece));
-                }
-                retired.push((container, u.hint));
-                out.before += 1;
-            }
-            write_batch(cb, &mut batch, &mut moved, &mut out).await?;
-            self.catalog.tree_mut().relocate(&name, &moved);
+            plans.push((node, partial));
+        }
+        // all nodes at once, each container counted as it is read
+        let ticker = Ticker::new(self.progress.clone(), "defrag: container", plans.iter().map(|(_, p)| p.len()).sum());
+        let packed = join_all(plans.into_iter().map(|(node, partial)| {
+            let ticker = ticker.clone();
+            async move { defrag_node(&node, partial, &ticker).await }
+        }))
+        .await;
+        let mut report = Vec::new();
+        for result in packed {
+            let (out, moved, retired) = result?;
+            self.catalog.tree_mut().relocate(&out.node, &moved);
             for (container, hint) in retired {
-                self.catalog.tree_mut().queue_object(&name, &container, hint);
+                self.catalog.tree_mut().queue_object(&out.node, &container, hint);
             }
             report.push(out);
         }
@@ -2272,6 +2253,50 @@ pub struct DefragNode {
     pub unreadable: usize,
 }
 
+/// A node's partly used containers packed into as few as possible: the new
+/// places of the pieces and the containers to delete.
+type Packed = (DefragNode, HashMap<String, (String, Option<String>)>, Vec<(String, Option<String>)>);
+
+async fn defrag_node(node: &Node, partial: Vec<(String, ContainerUse)>, ticker: &Ticker) -> Result<Packed> {
+    let cb = node.backend.as_container().context("not a container storage")?;
+    let capacity = cb.capacity();
+    let mut out = DefragNode { node: node.name.clone(), ..Default::default() };
+    let mut moved: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut retired = Vec::new();
+    let mut batch: Vec<(String, Bytes)> = Vec::new();
+    let mut batch_len = 0;
+    for (container, u) in partial {
+        let read = cb.read_container(&container, u.hint.as_deref()).await;
+        ticker.tick();
+        let Ok(data) = read else {
+            out.unreadable += 1;
+            continue;
+        };
+        let mut pieces = Vec::new();
+        for (locator, offset, len) in &u.pieces {
+            let Some(end) = offset.checked_add(*len).filter(|end| *end <= data.len()) else { continue };
+            pieces.push((locator.clone(), data.slice(*offset..end)));
+        }
+        if pieces.len() != u.pieces.len() {
+            out.unreadable += 1;
+            continue; // shorter than the catalog says: leave it as it is
+        }
+        for (locator, piece) in pieces {
+            if batch_len + piece.len() > capacity {
+                write_batch(cb, &mut batch, &mut moved, &mut out).await?;
+                batch_len = 0;
+            }
+            batch_len += piece.len();
+            out.bytes_moved += piece.len() as u64;
+            batch.push((locator, piece));
+        }
+        retired.push((container, u.hint));
+        out.before += 1;
+    }
+    write_batch(cb, &mut batch, &mut moved, &mut out).await?;
+    Ok((out, moved, retired))
+}
+
 /// Writes collected pieces as one new container and notes their new places.
 async fn write_batch(
     cb: &crate::container::ContainerBackend,
@@ -2849,8 +2874,19 @@ mod tests {
         assert_eq!((stats["n0"].containers, stats["n0"].needed(), stats["n0"].saveable()), (4, 1, 3));
         assert!(stats["n0"].fill() < 0.3 && stats["n0"].suggests_defrag(), "{:?}", stats["n0"]);
 
-        // defrag: one container per node, every file still readable, the old ones go
+        // defrag: one container per node, every file still readable, the old ones go;
+        // both nodes at once, every container read is reported
+        let ticks: Arc<Mutex<Vec<(u32, u32)>>> = Arc::default();
+        let seen = ticks.clone();
+        e.set_progress(Arc::new(move |p| {
+            if let Progress::Task { what: "defrag: container", done, total } = p {
+                seen.lock().unwrap().push((done, total));
+            }
+        }));
         let report = e.defrag(None).await.unwrap();
+        let ticks = ticks.lock().unwrap().clone();
+        assert_eq!(ticks.first(), Some(&(0, 8)), "8 containers to read on two nodes: {ticks:?}");
+        assert_eq!(ticks.iter().map(|(d, _)| *d).max(), Some(8), "{ticks:?}");
         assert_eq!(report.len(), 2);
         assert!(report.iter().all(|r| r.before == 4 && r.after == 1 && r.unreadable == 0), "{report:?}");
         e.purge(&HashSet::new(), None).await;
