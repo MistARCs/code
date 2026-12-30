@@ -2155,8 +2155,10 @@ where
     join_all(workers).await.into_iter().flatten().collect()
 }
 
-/// A quota with a size but no reported use: what MistARCs keeps there is
-/// the use, and the free space is at most what is left of the size.
+/// A quota with a size but no reported use (the host's `size` cap, FTP): what
+/// MistARCs keeps there is the use, and the free space is at most what is
+/// left of the size. A storage reporting its total must report its use too
+/// (or this takes MistARCs' share for it).
 fn with_catalog_use(mut q: crate::backend::Quota, ours: u64) -> crate::backend::Quota {
     if let (Some(total), None) = (q.total, q.used) {
         q.used = Some(ours);

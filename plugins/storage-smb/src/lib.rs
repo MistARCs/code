@@ -234,7 +234,8 @@ impl StorageConnector for Smb {
             let closed = c.close(&id);
             let (total, free) = size?;
             closed?;
-            Ok(Some(Quota { total: Some(total), used: None, free: Some(free), unlimited: false }))
+            // used: the whole volume, not only MistARCs (as a drive reports it)
+            Ok(Some(Quota { total: Some(total), used: Some(total.saturating_sub(free)), free: Some(free), unlimited: false }))
         })
     }
 
