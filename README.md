@@ -165,6 +165,7 @@ from.
 | `export <path> -o f [--password]`, `import f [--as path]` | manifest files |
 | `vault slot list / add / remove` | key slots |
 | `db push / status / pull [--merge]`, `--remote` | wandering remote database |
+| `db new / store / fetch / copy` | privacy mode: the database on the stick |
 | `ls [-l] [-R] [-t] [-S] [path…]`, `cd`, `pwd`, `md`/`mkdir [-p]`, `rd`/`rmdir` | virtual file system: directories (see below) |
 | `mv <src…> <dst>`, `cp [-r] <src…> <dst>`, `rm [-r] [-f] <path…>` | move, copy (no upload), delete; wildcards `*` `?` |
 | `attr [+r\|-r\|+i\|-i] [--until DATE] [-R] <path…>` | attributes: read-only, immutable (optionally until a date) |
@@ -506,6 +507,44 @@ about the nodes may stay on the computer. The nodes come from one of:
 The password and the second factor are asked once and open both the node
 file and the database. Privacy mode refuses to write nodes anywhere on the
 computer.
+
+### Privacy mode: the database on the stick
+
+With a node file (`--nodes-file`) privacy mode keeps the **database on the
+stick** while you work, and in **exactly one place at a time**: on the stick
+or on the storages. Every change is written to the stick at once; nothing of
+the database travels over the network while you work, so commands stay fast
+over Tor however large the collection grows.
+
+```text
+mistarcs db new              # a new, empty database on the stick
+mistarcs db status           # where it is: stick, storages (or both after an interrupted move)
+mistarcs db store            # move it to the storages: written once, read back, removed from the stick
+mistarcs db fetch            # move it back: written to the stick, read back, deleted on the storages
+mistarcs db copy <path>      # a copy of the stick file, e.g. on a second stick
+```
+
+- **Dead man's switch:** while the database is on the stick there is no other
+  copy. Without the stick, the master password and the second factor nobody
+  can restore the files. `db new` says so and asks. For a way back keep a
+  second stick (`db copy`) or `db store` when you finish.
+- **Safe writes:** the new version goes to `<file>.new`, the old one becomes
+  `<file>.prev`, the new one takes its place and is read back; then
+  `<file>.prev` is overwritten with random bytes and deleted, so no older
+  version (with the keys of files removed meanwhile) stays behind. A write
+  that was interrupted is recovered at the next start. On flash memory
+  overwriting is best effort; what may remain is encrypted.
+- **A lost node file is no loss** while the database is stored on the
+  storages: the database carries all nodes. Create the accounts that hold it
+  again (same names and the same bucket, `root`, folder or endpoint; enough to
+  read it), then `db fetch` restores the other accounts. An account that
+  points elsewhere than the database expects is named.
+- `db store` and `db fetch` take as long as the database is large, once.
+  While the database is stored, password and second factor find it as before.
+- `db push` and `db pull` are refused there; `db factor` seals the stick file
+  with the new factor (the database must be on the stick).
+- Without a node file (nodes typed into the shell) privacy mode works with the
+  wandering database as before.
 
 ## Manifest files (restore without catalog)
 

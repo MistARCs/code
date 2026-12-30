@@ -20,7 +20,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use zeroize::Zeroizing;
 use serde::Deserialize;
 
 #[derive(Debug, Default, Deserialize)]
@@ -323,6 +324,139 @@ pub fn save_node_file_with(path: &Path, key: &mistarcs_core::crypto::SecretKey, 
     Ok(())
 }
 
+/// The stick file of privacy mode (the node file given with `--nodes-file`):
+/// the nodes and, while the user works, the database (its JSON). Sealed like
+/// the node file, with the key from password + second factor.
+#[derive(Default, Clone)]
+pub struct StickFile {
+    pub nodes: NodeSet,
+    /// the database as JSON (`RemoteDb`); `None` while it is stored on the
+    /// storages, or before one exists
+    pub database: Option<Zeroizing<String>>,
+}
+
+impl StickFile {
+    fn to_text(&self) -> Result<Zeroizing<String>> {
+        let mut root = toml::Table::new();
+        root.insert("nodes".into(), toml::Value::Table(self.nodes.nodes.iter().map(|(k, v)| (k.clone(), toml::Value::Table(v.clone()))).collect()));
+        if let Some(db) = &self.database {
+            root.insert("database".into(), toml::Value::String(db.to_string()));
+        }
+        Ok(Zeroizing::new(toml::to_string(&root)?))
+    }
+
+    fn from_text(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            nodes: BTreeMap<String, toml::Table>,
+            #[serde(default)]
+            database: Option<String>,
+        }
+        let raw: Raw = toml::from_str(text).context("not valid TOML")?;
+        let nodes = NodeSet { nodes: raw.nodes };
+        for name in nodes.names() {
+            nodes.node(name)?;
+        }
+        Ok(Self { nodes, database: raw.database.map(Zeroizing::new) })
+    }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn open_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8]) -> Result<Option<StickFile>> {
+    let blob = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let plain = Zeroizing::new(
+        mistarcs_core::crypto::open_blob(key, aad, &blob).with_context(|| format!("cannot decrypt {name} (wrong password or second factor, or another vault?)"))?,
+    );
+    let text = std::str::from_utf8(&plain).with_context(|| format!("{name} is damaged"))?;
+    StickFile::from_text(text).map(Some).with_context(|| format!("{name} is damaged"))
+}
+
+/// Reads the stick file. A write that was interrupted leaves `<file>.new`
+/// (complete, newer) or `<file>.prev` (the generation before): the newest
+/// that opens is taken, and the second value says so. A missing file is an
+/// empty one.
+pub fn load_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8]) -> Result<(StickFile, Option<String>)> {
+    let (new, prev) = (sibling(path, ".new"), sibling(path, ".prev"));
+    if new.exists()
+        && let Ok(Some(f)) = open_stick(&new, key, aad)
+    {
+        return Ok((f, Some(format!("{} was not finished; its new version is used", path.display()))));
+    }
+    match open_stick(path, key, aad) {
+        Ok(Some(f)) => Ok((f, None)),
+        Ok(None) if !prev.exists() => Ok((StickFile::default(), None)),
+        result => match open_stick(&prev, key, aad) {
+            Ok(Some(f)) => Ok((f, Some(format!("{} is missing or damaged; its previous version is used", path.display())))),
+            _ => result.map(|f| (f.unwrap_or_default(), None)),
+        },
+    }
+}
+
+/// Writes the stick file so that an interruption never destroys it: the new
+/// version goes to `<file>.new` and is flushed, the old one becomes
+/// `<file>.prev`, the new one takes its place and is read back; only then is
+/// `<file>.prev` overwritten with random bytes and deleted, so no older
+/// version (with keys of files removed meanwhile) stays behind. On flash
+/// memory overwriting is best effort; what may remain is encrypted.
+pub fn save_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8], file: &StickFile) -> Result<()> {
+    use std::io::Write;
+    let plain = file.to_text()?;
+    let blob = mistarcs_core::crypto::seal_blob(key, aad, plain.as_bytes())?;
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)?;
+    }
+    let (new, prev) = (sibling(path, ".new"), sibling(path, ".prev"));
+    {
+        let mut f = std::fs::File::create(&new).with_context(|| format!("cannot write {}", new.display()))?;
+        f.write_all(&blob).with_context(|| format!("cannot write {}", new.display()))?;
+        f.sync_all().with_context(|| format!("cannot write {}", new.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))?;
+    }
+    if prev.exists() {
+        wipe(&prev)?;
+    }
+    if path.exists() {
+        std::fs::rename(path, &prev).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    std::fs::rename(&new, path).with_context(|| format!("cannot write {}", path.display()))?;
+    // read back before the previous version goes
+    let back = std::fs::read(path).with_context(|| format!("cannot read {} back", path.display()))?;
+    let check = Zeroizing::new(mistarcs_core::crypto::open_blob(key, aad, &back).with_context(|| format!("{} does not read back correctly; the previous version is kept as {}", path.display(), prev.display()))?);
+    ensure!(check.as_slice() == plain.as_bytes(), "{} does not read back correctly; the previous version is kept as {}", path.display(), prev.display());
+    if prev.exists() {
+        wipe(&prev)?;
+    }
+    Ok(())
+}
+
+/// Overwrites a file with random bytes of the same length, flushes, deletes it.
+fn wipe(path: &Path) -> Result<()> {
+    use std::io::Write;
+    let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).with_context(|| format!("cannot overwrite {}", path.display()))?;
+        f.write_all(&mistarcs_core::crypto::random_bytes_vec(len))?;
+        f.sync_all()?;
+    }
+    std::fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))
+}
 
 pub struct NodeConfig {
     pub kind: String,
@@ -666,6 +800,71 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stick_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mistarcs-stick-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_nodes() -> NodeSet {
+        NodeSet::from_toml("[nodes.a]\nkind = \"local\"\npath = \"/x\"\n").unwrap()
+    }
+
+    #[test]
+    fn the_stick_file_keeps_nodes_and_database_and_leaves_no_previous_version() {
+        let dir = stick_dir("round");
+        let path = dir.join("nodes.mistarcs");
+        let key = mistarcs_core::crypto::random_key();
+        let (empty, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();
+        assert!(empty.nodes.nodes.is_empty() && empty.database.is_none() && note.is_none(), "no file: empty");
+
+        let file = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("{\"db\":\"one \\\"quoted\\\"\"}".into())) };
+        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &file).unwrap();
+        let second = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("{\"db\":2}".into())) };
+        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &second).unwrap();
+        assert!(!sibling(&path, ".prev").exists(), "the previous version is wiped after the write");
+        assert!(!sibling(&path, ".new").exists());
+
+        let (back, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();
+        assert!(note.is_none());
+        assert_eq!(back.database.as_deref().map(|s| s.as_str()), Some("{\"db\":2}"));
+        assert!(back.nodes.contains("a"));
+        // a node file of before (nodes only) still opens, as the node part
+        assert!(load_node_file_with(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap().contains("a"));
+        // another key does not open it
+        assert!(load_stick(&path, &mistarcs_core::crypto::random_key(), PRIVATE_NODE_FILE_AAD).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_stick_write_is_recovered() {
+        let dir = stick_dir("recover");
+        let path = dir.join("nodes.mistarcs");
+        let key = mistarcs_core::crypto::random_key();
+        let old = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("old".into())) };
+        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &old).unwrap();
+        // crashed after the old file became .prev, before .new took its place
+        let new = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("new".into())) };
+        save_stick(&sibling(&path, ".new"), &key, PRIVATE_NODE_FILE_AAD, &new).unwrap();
+        std::fs::rename(&path, sibling(&path, ".prev")).unwrap();
+        let (back, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();
+        assert_eq!(back.database.as_deref().map(|s| s.as_str()), Some("new"), "the complete new version wins");
+        assert!(note.is_some());
+
+        // .new broken (cut off), the file itself missing: the previous version
+        std::fs::write(sibling(&path, ".new"), b"cut").unwrap();
+        let (back, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();
+        assert_eq!(back.database.as_deref().map(|s| s.as_str()), Some("old"));
+        assert!(note.unwrap().contains("previous"));
+
+        // the next write cleans up after it
+        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &new).unwrap();
+        assert!(!sibling(&path, ".prev").exists() && !sibling(&path, ".new").exists());
+        assert_eq!(load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap().0.database.as_deref().map(|s| s.as_str()), Some("new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_node_file_is_encrypted_and_round_trips() {
