@@ -97,3 +97,8 @@ happened before, in short:
 - Containers step 2: new files fill partly used containers first; fill level
   per storage; `defrag` packs half-empty containers and is suggested when
   it saves at least 3 of them
+
+## Thanks
+- [u/carwash2016](https://www.reddit.com/user/carwash2016/) on Reddit, for the
+  security review of the public alpha that prompted the hardened secrets, the
+  encrypted node file and the private node file of the privacy mode
