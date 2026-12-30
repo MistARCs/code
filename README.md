@@ -685,7 +685,9 @@ mistarcs db yubikey restore      # program a replacement key from the backup sec
   user of the active desktop session use the key: run MistARCs in a terminal
   on the desktop, not as root and not in a login over SSH. GnuPG's
   `scdaemon` can hold the key; MistARCs waits 10 seconds, then names it
-  (`gpgconf --kill scdaemon` releases it).
+  (`gpgconf --kill scdaemon` releases it). Tails refuses USB devices that
+  are plugged in while the screen is locked: plug the key in with Tails
+  unlocked.
 
 ### Unlock aid on a fixed PC: TPM
 
