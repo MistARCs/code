@@ -40,7 +40,8 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, home: PathBuf, config_path: PathBuf
             }
             // nodes that were down when last asked
             if !ctx.json {
-                for (n, d) in &catalog.tree().settings.down {
+                let configured = |n: &str| ctx.nodes().is_ok_and(|s| s.contains(n));
+                for (n, d) in catalog.tree().settings.down.iter().filter(|(n, _)| configured(n)) {
                     eprintln!("warning: node '{n}' is down since {} ({})", local_time(d.since_unix), d.error);
                 }
             }

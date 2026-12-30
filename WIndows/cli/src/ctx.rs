@@ -829,6 +829,12 @@ impl Ctx {
                     notes.push(format!("node '{n}' answers again"));
                 }
             }
+            // nodes that were removed meanwhile: their state goes too
+            if let Ok(set) = self.nodes() {
+                let before = settings.down.len();
+                settings.down.retain(|n, _| set.contains(n));
+                changed |= settings.down.len() != before;
+            }
         }
         if changed {
             let saved = engine.catalog.save();
