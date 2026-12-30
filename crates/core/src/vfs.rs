@@ -341,9 +341,23 @@ pub struct Tree {
     /// fragments queued instead of leaving them behind.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, BTreeMap<String, Pending>>,
+    /// what lies in the trash (`/.trash/<id>/<name>`), by id
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    trash: BTreeMap<String, Trashed>,
     /// entries per content, rebuilt on load
     #[serde(skip)]
     refs: HashMap<Uuid, u32>,
+}
+
+/// The trash directory (setting `trash`).
+pub const TRASH_DIR: &str = "/.trash";
+
+/// A file or directory in the trash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trashed {
+    /// where it was
+    pub original: String,
+    pub deleted_unix: u64,
 }
 
 /// A fragment waiting in the deletion queue.
@@ -356,6 +370,79 @@ pub struct Pending {
 }
 
 impl Tree {
+    /// Where a trash entry keeps its item: `/.trash/<id>/<name>`.
+    pub fn trashed_path(&self, id: &str) -> Option<String> {
+        self.trash.get(id).map(|t| format!("{TRASH_DIR}/{id}/{}", name(&t.original)))
+    }
+
+    /// The trash, by id (oldest first: ids start with the deletion time).
+    pub fn trash(&self) -> &BTreeMap<String, Trashed> {
+        &self.trash
+    }
+
+    /// Moves a file or directory into the trash; returns its id. Immutable
+    /// files refuse, as they do for every move.
+    pub fn move_to_trash(&mut self, path: &str) -> Result<String> {
+        let path = normalize_path(path);
+        ensure!(!is_within(&path, TRASH_DIR), "{path} is in the trash already");
+        let now = now_unix();
+        let id = (1u32..)
+            .map(|n| format!("{now}-{n}"))
+            .find(|id| !self.trash.contains_key(id) && !self.dirs.contains_key(&format!("{TRASH_DIR}/{id}")))
+            .expect("a free id");
+        self.rename(&path, &format!("{TRASH_DIR}/{id}/{}", name(&path)))?;
+        self.trash.insert(id.clone(), Trashed { original: path, deleted_unix: now });
+        Ok(id)
+    }
+
+    /// Puts a trash entry back (to `to`, else where it was); returns the path.
+    pub fn restore(&mut self, id: &str, to: Option<&str>) -> Result<String> {
+        let t = self.trash.get(id).cloned().with_context(|| format!("{id} is not in the trash"))?;
+        let from = format!("{TRASH_DIR}/{id}/{}", name(&t.original));
+        ensure!(self.files.contains_key(&from) || self.dirs.contains_key(&from), "{id}: the item is no longer in {TRASH_DIR}");
+        let to = to.map(normalize_path).unwrap_or(t.original);
+        self.rename(&from, &to).with_context(|| format!("cannot restore to {to} (use --to)"))?;
+        let _ = self.rmdir(&format!("{TRASH_DIR}/{id}"));
+        self.trash.remove(id);
+        Ok(to)
+    }
+
+    /// Trash entries deleted more than `days` days ago (`days` 0: none).
+    pub fn expired_trash(&self, now: u64, days: u32) -> Vec<String> {
+        if days == 0 {
+            return Vec::new();
+        }
+        let limit = u64::from(days) * 86_400;
+        self.trash.iter().filter(|(_, t)| now.saturating_sub(t.deleted_unix) >= limit).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Removes trash entries for good: their item and directory leave the
+    /// tree; returns what became of the contents (orphaned ones to delete).
+    pub fn empty_trash(&mut self, ids: &[String]) -> Result<Removal> {
+        let mut out = Removal::default();
+        for id in ids {
+            let dir = format!("{TRASH_DIR}/{id}");
+            if self.dirs.contains_key(&dir) {
+                let r = self.remove(&dir, true)?;
+                out.files += r.files;
+                out.dirs += r.dirs.saturating_sub(1);
+                out.orphaned.extend(r.orphaned);
+                out.kept.extend(r.kept);
+            }
+            self.trash.remove(id);
+        }
+        Ok(out)
+    }
+
+    /// Forgets trash entries whose directory is gone (removed or moved by
+    /// hand); returns how many.
+    pub fn prune_trash(&mut self) -> usize {
+        let before = self.trash.len();
+        let dirs = &self.dirs;
+        self.trash.retain(|id, _| dirs.contains_key(&format!("{TRASH_DIR}/{id}")));
+        before - self.trash.len()
+    }
+
     /// Queues the fragments of removed contents for deletion.
     pub fn queue_delete(&mut self, contents: &[FileManifest]) -> usize {
         let now = now_unix();
@@ -1196,6 +1283,49 @@ mod tests {
         assert_eq!(back.copies("/a"), 2);
         assert!(back.settings.immutable_needs_password && !back.settings.trash);
         assert!(!serde_json::to_string(&t).unwrap().contains("pending"), "an empty queue is not written");
+    }
+
+    #[test]
+    fn the_trash_keeps_restores_and_empties() {
+        let mut t = Tree::default();
+        t.put(manifest("/docs/a.txt")).unwrap();
+        t.put(manifest("/docs/sub/b.txt")).unwrap();
+        t.put(manifest("/c.txt")).unwrap();
+
+        // a file and a directory go into the trash; nothing is orphaned yet
+        let a = t.move_to_trash("/c.txt").unwrap();
+        let d = t.move_to_trash("/docs").unwrap();
+        assert!(!t.is_file("/c.txt") && !t.is_dir("/docs"));
+        assert_eq!(t.trashed_path(&a).unwrap(), format!("{TRASH_DIR}/{a}/c.txt"));
+        assert!(t.is_file(&format!("{TRASH_DIR}/{d}/docs/sub/b.txt")));
+        assert_eq!(t.trash().len(), 2);
+        assert!(t.move_to_trash(&format!("{TRASH_DIR}/{a}/c.txt")).is_err(), "not twice");
+
+        // back where it was; an occupied place needs --to
+        assert_eq!(t.restore(&a, None).unwrap(), "/c.txt");
+        assert!(t.is_file("/c.txt") && !t.is_dir(&format!("{TRASH_DIR}/{a}")));
+        t.mkdir("/docs", false).unwrap();
+        assert!(t.restore(&d, None).is_err(), "/docs exists again");
+        assert_eq!(t.restore(&d, Some("/old-docs")).unwrap(), "/old-docs");
+        assert!(t.is_file("/old-docs/sub/b.txt"));
+        assert!(t.trash().is_empty());
+
+        // expiry and emptying: the contents are free only now
+        let e = t.move_to_trash("/old-docs").unwrap();
+        let deleted = t.trash()[&e].deleted_unix;
+        assert!(t.expired_trash(deleted + 86_399, 1).is_empty());
+        assert_eq!(t.expired_trash(deleted + 86_400, 1), vec![e.clone()]);
+        assert!(t.expired_trash(deleted + 10_000_000, 0).is_empty(), "0 days: only by hand");
+        let r = t.empty_trash(&[e]).unwrap();
+        assert_eq!((r.files, r.orphaned.len()), (2, 2));
+        assert!(t.trash().is_empty());
+
+        // removed by hand inside the trash: the entry is forgotten
+        let f = t.move_to_trash("/c.txt").unwrap();
+        t.remove(&format!("{TRASH_DIR}/{f}"), true).unwrap();
+        assert_eq!(t.prune_trash(), 1);
+        let back: Tree = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert!(back.trash().is_empty());
     }
 
     #[test]

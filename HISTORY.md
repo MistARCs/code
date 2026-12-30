@@ -82,3 +82,5 @@ happened before, in short:
 - Encrypted node file: in local mode the nodes live in `nodes.vault`, no
   longer in `config.toml` (a `[nodes]` section from older versions is not read
   any more)
+- Trash as an option: `rm` moves to `/.trash`, `trash list/restore/empty`,
+  emptied after `trash.days` (0: only by hand)

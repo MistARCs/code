@@ -86,7 +86,8 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             Ok(0)
         }
 
-        Cmd::Rm { paths, recursive, force } => rm(ctx, paths, recursive, force).await,
+        Cmd::Rm { paths, recursive, force, purge } => rm(ctx, paths, recursive, force, purge).await,
+        Cmd::Trash(cmd) => trash(ctx, cmd).await,
 
         Cmd::Attr { args } => attr(ctx, args).await,
 
@@ -335,7 +336,7 @@ fn draw_tree(tree: &Tree, dir: &str, indent: &str, lines: &mut Vec<String>, dirs
 
 // ---------------------------------------------------------------- rm
 
-async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Result<u8> {
+async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool, purge: bool) -> Result<u8> {
     let mut engine = ctx.engine()?;
     let targets = expand_all(engine.catalog.tree(), &ctx.cwd(), &paths)?;
     // look first, ask once, then change
@@ -352,13 +353,18 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
         read_only.extend(p.read_only);
         immutable.extend(p.immutable);
     }
+    // with the trash on, rm moves there (not what is in the trash already)
+    let settings = engine.catalog.tree().settings.clone();
+    let to_trash = |t: &str| settings.trash && !purge && !vfs::is_within(t, vfs::TRASH_DIR);
+    let all_to_trash = targets.iter().all(|t| to_trash(t));
     if !force {
         let has_dir = targets.iter().any(|t| engine.catalog.tree().is_dir(t));
+        let verb = if all_to_trash { "Move to the trash:" } else { "Delete" };
         let ro = if read_only.is_empty() { String::new() } else { format!(", {} of them read-only", read_only.len()) };
         let question = if has_dir {
-            Some(format!("Delete {} ({}){ro} and {}?", count(files, "file", "files"), human(bytes), count(dirs, "directory", "directories")))
+            Some(format!("{verb} {} ({}){ro} and {}?", count(files, "file", "files"), human(bytes), count(dirs, "directory", "directories")))
         } else if !read_only.is_empty() {
-            Some(format!("Delete read-only {}?", if read_only.len() == 1 { read_only[0].clone() } else { format!("files ({})", read_only.len()) }))
+            Some(format!("{verb} read-only {}?", if read_only.len() == 1 { read_only[0].clone() } else { format!("files ({})", read_only.len()) }))
         } else {
             None
         };
@@ -369,12 +375,31 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
             return Ok(1);
         }
     }
+    let now = vfs::now_unix();
     let mut removal = vfs::Removal::default();
+    let (mut trashed_files, mut trashed_dirs) = (0usize, 0usize);
     for t in &targets {
         let tree = engine.catalog.tree();
         // an immutable file named directly stays, like one inside a directory
-        if tree.entry(t).is_some_and(|e| e.attr.is_immutable(vfs::now_unix())) {
+        if tree.entry(t).is_some_and(|e| e.attr.is_immutable(now)) {
             removal.kept.push(t.clone());
+            continue;
+        }
+        if to_trash(t) {
+            let p = tree.preview(t)?;
+            if p.immutable.is_empty() {
+                engine.catalog.tree_mut().move_to_trash(t)?;
+                trashed_files += p.files;
+                trashed_dirs += p.dirs;
+            } else {
+                // a directory with immutable files: everything else goes, one file at a time
+                let movable: Vec<String> = tree.files_under(t).into_iter().map(|m| m.path).filter(|f| !p.immutable.contains(f)).collect();
+                for f in &movable {
+                    engine.catalog.tree_mut().move_to_trash(f)?;
+                }
+                trashed_files += movable.len();
+                removal.kept.extend(p.immutable);
+            }
             continue;
         }
         let r = engine.catalog.tree_mut().remove(t, recursive)?;
@@ -383,6 +408,43 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
         removal.orphaned.extend(r.orphaned);
         removal.kept.extend(r.kept);
     }
+    // what was removed inside the trash by hand, and what expired, leaves it
+    engine.catalog.tree_mut().prune_trash();
+    let expired = engine.catalog.tree().expired_trash(now, settings.trash_days);
+    let mut expired_files = 0;
+    if !expired.is_empty() {
+        let r = engine.catalog.tree_mut().empty_trash(&expired)?;
+        expired_files = r.files;
+        removal.orphaned.extend(r.orphaned);
+    }
+    let mut head = Vec::new();
+    if trashed_files + trashed_dirs > 0 {
+        head.push(format!(
+            "moved to the trash: {}, {} (trash list, trash restore)",
+            count(trashed_files, "file", "files"),
+            count(trashed_dirs, "directory", "directories")
+        ));
+    }
+    if removal.files + removal.dirs > 0 || head.is_empty() {
+        head.push(format!("deleted {}, {}", count(removal.files, "file", "files"), count(removal.dirs, "directory", "directories")));
+    }
+    if !expired.is_empty() {
+        head.push(format!("trash: {} older than {} days deleted for good ({})", count(expired.len(), "entry", "entries"), settings.trash_days, count(expired_files, "file", "files")));
+    }
+    let info = json!({ "trashed_files": trashed_files, "trashed_directories": trashed_dirs, "expired_trash_entries": expired.len() });
+    delete_removed(ctx, &mut engine, removal, head.join("\n"), info).await
+}
+
+/// Deletes the fragments of removed contents: records them in the deletion
+/// queue first, then deletes (in the shell in the background). `head` is the
+/// first part of the message, `info` goes into the JSON answer.
+async fn delete_removed(ctx: &Ctx, engine: &mut Engine, removal: vfs::Removal, head: String, info: serde_json::Value) -> Result<u8> {
+    let extra = |mut v: serde_json::Value| {
+        if let (Some(obj), Some(more)) = (v.as_object_mut(), info.as_object()) {
+            obj.extend(more.clone());
+        }
+        v
+    };
     // record the removal with its fragments in the deletion queue first
     // (remote mode: may fail on a conflict), then delete, so no catalog points
     // to deleted data and nothing is forgotten when a storage does not answer
@@ -401,8 +463,8 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
             ctx.started.lock().unwrap_or_else(|e| e.into_inner()).push(crate::shell::Background { home: ctx.home.clone(), targets, handle });
         }
         let queued = engine.catalog.tree().pending_count();
-        ctx.out(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "background_fragments": n, "queued_fragments": queued }), || {
-            let mut s = format!("deleted {}, {}", count(removal.files, "file", "files"), count(removal.dirs, "directory", "directories"));
+        ctx.out(extra(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "background_fragments": n, "queued_fragments": queued })), || {
+            let mut s = head.clone();
             if !removal.kept.is_empty() {
                 s.push_str(&format!("\nkept (immutable, attribute i): {}", removal.kept.join(", ")));
             }
@@ -420,7 +482,7 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
     // the whole queue in one go (also what earlier commands left): one table,
     // every storage at once; storages known to be down are left out
     let purge = engine.purge(&ctx.down_nodes(), None).await;
-    ctx.note_node_states(&mut engine).await;
+    ctx.note_node_states(engine).await;
     engine.catalog.save()?;
     if let Err(e) = ctx.persist(&engine.catalog).await {
         // harmless: deleting a fragment twice is fine, they are tried again later
@@ -429,8 +491,8 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
     let report = purge.delete.clone();
     let failed = report.failed;
     let left = purge.left;
-    ctx.out(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "failed_fragments": failed, "queued_fragments": left, "delete": report }), || {
-        let mut s = format!("deleted {}, {}", count(removal.files, "file", "files"), count(removal.dirs, "directory", "directories"));
+    ctx.out(extra(json!({ "files": removal.files, "directories": removal.dirs, "kept": removal.kept, "failed_fragments": failed, "queued_fragments": left, "delete": report })), || {
+        let mut s = head.clone();
         if !removal.kept.is_empty() {
             s.push_str(&format!("\nkept (immutable, attribute i): {}", removal.kept.join(", ")));
         }
@@ -450,6 +512,103 @@ async fn rm(ctx: &Ctx, paths: Vec<String>, recursive: bool, force: bool) -> Resu
         s
     });
     Ok(if failed == 0 { 0 } else { 2 })
+}
+
+
+// ---------------------------------------------------------------- trash
+
+async fn trash(ctx: &Ctx, cmd: TrashCmd) -> Result<u8> {
+    let now = vfs::now_unix();
+    match cmd {
+        TrashCmd::List => {
+            let mut catalog = ctx.catalog()?;
+            if catalog.tree_mut().prune_trash() > 0 {
+                catalog.save()?;
+                ctx.persist(&catalog).await?;
+            }
+            let tree = catalog.tree();
+            let (on, days) = (tree.settings.trash, tree.settings.trash_days);
+            let rows: Vec<serde_json::Value> = tree
+                .trash()
+                .iter()
+                .map(|(id, t)| {
+                    let p = tree.trashed_path(id).and_then(|path| tree.preview(&path).ok()).unwrap_or_default();
+                    let expires = (days > 0).then(|| t.deleted_unix + u64::from(days) * 86_400);
+                    json!({ "id": id, "original": t.original, "deleted_unix": t.deleted_unix, "files": p.files, "bytes": p.bytes, "expires_unix": expires })
+                })
+                .collect();
+            ctx.out(json!({ "trash": on, "days": days, "entries": rows }), || {
+                let mut s = format!(
+                    "trash is {}; {}",
+                    if on { "on" } else { "off" },
+                    if days == 0 { "emptied only by hand (trash empty)".to_string() } else { format!("entries go for good after {days} days") }
+                );
+                if rows.is_empty() {
+                    s.push_str("\nthe trash is empty");
+                    return s;
+                }
+                s.push_str(&format!("\n{:<14} {:<16} {:>6} {:>10}  {:<16} {}", "ID", "DELETED", "FILES", "SIZE", "GOES", "WAS"));
+                for r in &rows {
+                    let at = |k: &str| r[k].as_u64().map(local_time).unwrap_or_else(|| "by hand".into());
+                    s.push_str(&format!(
+                        "\n{:<14} {:<16} {:>6} {:>10}  {:<16} {}",
+                        r["id"].as_str().unwrap_or(""),
+                        at("deleted_unix"),
+                        r["files"].as_u64().unwrap_or(0),
+                        human(r["bytes"].as_u64().unwrap_or(0)),
+                        at("expires_unix"),
+                        r["original"].as_str().unwrap_or("")
+                    ));
+                }
+                s
+            });
+            Ok(0)
+        }
+
+        TrashCmd::Restore { entries, to } => {
+            ensure!(to.is_none() || entries.len() == 1, "--to needs a single entry");
+            let mut catalog = ctx.catalog()?;
+            catalog.tree_mut().prune_trash();
+            let mut restored = Vec::new();
+            for e in &entries {
+                let tree = catalog.tree();
+                // an id, or the original path (the newest entry of that path)
+                let id = if tree.trash().contains_key(e) {
+                    e.clone()
+                } else {
+                    let path = ctx.resolve(e);
+                    tree.trash().iter().rev().find(|(_, t)| t.original == path).map(|(id, _)| id.clone()).with_context(|| format!("{e} is not in the trash (trash list shows it)"))?
+                };
+                let to = to.as_deref().map(|p| ctx.resolve(p));
+                restored.push(catalog.tree_mut().restore(&id, to.as_deref())?);
+            }
+            catalog.save()?;
+            ctx.persist(&catalog).await?;
+            ctx.out(json!({ "restored": restored }), || format!("restored: {}", restored.join(", ")));
+            Ok(0)
+        }
+
+        TrashCmd::Empty { expired, force } => {
+            let mut engine = ctx.engine()?;
+            engine.catalog.tree_mut().prune_trash();
+            let tree = engine.catalog.tree();
+            let ids: Vec<String> = if expired { tree.expired_trash(now, tree.settings.trash_days) } else { tree.trash().keys().cloned().collect() };
+            if ids.is_empty() {
+                ctx.out(json!({ "emptied": 0 }), || if expired { "nothing in the trash has expired".into() } else { "the trash is empty".into() });
+                return Ok(0);
+            }
+            if !force {
+                let (files, bytes) = ids.iter().filter_map(|id| tree.trashed_path(id)).filter_map(|p| tree.preview(&p).ok()).fold((0, 0), |(f, b), p| (f + p.files, b + p.bytes));
+                if !confirm(ctx, &format!("Delete {} in the trash ({}, {}) for good?", count(ids.len(), "entry", "entries"), count(files, "file", "files"), human(bytes)))? {
+                    ctx.out(json!({ "emptied": 0 }), || "nothing deleted".into());
+                    return Ok(1);
+                }
+            }
+            let removal = engine.catalog.tree_mut().empty_trash(&ids)?;
+            let head = format!("trash emptied: {}, {} deleted for good", count(ids.len(), "entry", "entries"), count(removal.files, "file", "files"));
+            delete_removed(ctx, &mut engine, removal, head, json!({ "emptied": ids.len() })).await
+        }
+    }
 }
 
 // ---------------------------------------------------------------- attr
@@ -542,14 +701,19 @@ fn ask_password_again(ctx: &Ctx, prompt: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- settings
 
-const SETTINGS: [(&str, &str); 1] = [("immutable.password", "removing attribute i asks for the master password again")];
+const SETTINGS: [(&str, &str); 3] = [
+    ("immutable.password", "removing attribute i asks for the master password again"),
+    ("trash", "rm moves files and directories to /.trash instead of deleting them"),
+    ("trash.days", "days before the trash deletes an entry for good (0: only by hand, trash empty)"),
+];
 
 async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Result<u8> {
     let mut catalog = ctx.catalog()?;
     let show = |v: bool| if v { "on" } else { "off" };
     let Some(key) = key else {
         let s = &catalog.tree().settings;
-        let rows = [("immutable.password", show(s.immutable_needs_password))];
+        let days = s.trash_days.to_string();
+        let rows = [("immutable.password", show(s.immutable_needs_password)), ("trash", show(s.trash)), ("trash.days", days.as_str())];
         ctx.out(json!(rows.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect::<Vec<_>>()), || {
             rows.iter()
                 .zip(SETTINGS)
@@ -577,6 +741,32 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
                 ask_password_again(ctx, "Master password (to switch this protection off): ")?;
             }
             catalog.tree_mut().settings.immutable_needs_password = on;
+        }
+        "trash" => {
+            let Some(value) = value else {
+                let v = show(catalog.tree().settings.trash);
+                ctx.out(json!({ "key": key, "value": v }), || v.to_string());
+                return Ok(0);
+            };
+            let on = match value.to_lowercase().as_str() {
+                "on" | "yes" | "true" | "an" | "ja" => true,
+                "off" | "no" | "false" | "aus" | "nein" => false,
+                _ => bail!("use on or off"),
+            };
+            catalog.tree_mut().settings.trash = on;
+            let left = catalog.tree().trash().len();
+            if !on && left > 0 && !ctx.json {
+                eprintln!("note: {} still in the trash (trash list; trash empty deletes them)", count(left, "entry is", "entries are"));
+            }
+        }
+        "trash.days" => {
+            let Some(value) = value else {
+                let v = catalog.tree().settings.trash_days;
+                ctx.out(json!({ "key": key, "value": v }), || v.to_string());
+                return Ok(0);
+            };
+            let days: u32 = value.trim().parse().map_err(|_| anyhow::anyhow!("trash.days must be a number of days (0: only by hand)"))?;
+            catalog.tree_mut().settings.trash_days = days;
         }
         _ => bail!("unknown setting '{key}' (known: {known})"),
     }
