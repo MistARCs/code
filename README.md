@@ -652,6 +652,22 @@ only a hint: it shows as `DE?` in `node list` and `node add` prints it, so you
 can set `jurisdiction=` to confirm. Generic hosts (`.com`, `.io`, …) stay
 unknown.
 
+### Filling storages evenly
+
+With `settings placement.balance on` (the default) an upload prefers the
+storages that are emptiest in percent, so a small and a large storage fill up
+at the same pace instead of the small one running full first. Jurisdictions and
+sites still come first; between storages that are equally full (same percent)
+the faster one wins. A storage whose fill is unknown (no quota, or S3 without
+`size`) comes after those with a known fill. With weighted placement (`put
+--shards`) an emptier storage gets a bigger share.
+
+Balancing needs a choice: it only acts when a file goes to fewer storages than
+there are (`[defaults] n` smaller than the number of storages, or `--shards`).
+With one fragment per storage on every storage, each gets the same amount and
+the fill levels follow their sizes. `settings placement.balance off` goes back
+to choosing by speed only.
+
 ### Sites (failure domains)
 
 Storages on the same server or at the same provider fail together: an S3

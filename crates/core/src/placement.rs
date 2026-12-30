@@ -31,6 +31,15 @@ pub struct Candidate {
     pub weight: f64,
     /// failure domain (server or provider); None = a site of its own
     pub site: Option<String>,
+    /// share of the storage in use (0..1) when placement balances by fill
+    /// level; None = unknown or not balancing
+    pub fill: Option<f64>,
+}
+
+/// Fill level in steps of 1 %: storages that are as full count as equal,
+/// and speed decides between them.
+fn fill_step(c: &Candidate) -> Option<u32> {
+    c.fill.map(|f| (f.clamp(0.0, 1.0) * 100.0).floor() as u32)
 }
 
 fn site_of(c: &Candidate) -> String {
@@ -68,12 +77,21 @@ pub fn choose(candidates: &[Candidate], n: usize, k: usize, random: bool) -> Res
     if random {
         shuffle(&mut pool);
     } else {
-        // fastest first; unmeasured nodes after measured ones
-        pool.sort_by(|a, b| match (a.capacity, b.capacity) {
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.name.cmp(&b.name),
+        // emptiest first (in 1 % steps; unknown fill after known), then
+        // fastest; unmeasured nodes after measured ones
+        pool.sort_by(|a, b| {
+            let by_fill = match (fill_step(a), fill_step(b)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            by_fill.then(match (a.capacity, b.capacity) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.name.cmp(&b.name),
+            })
         });
     }
 
@@ -170,6 +188,12 @@ pub fn spread(candidates: &[Candidate], n: usize, k: usize, random: bool) -> Res
     let cap = n - k; // max fragments one node or jurisdiction may hold
 
     let mut pool: Vec<Candidate> = candidates.to_vec();
+    // balancing by fill level: an emptier storage gets a bigger share
+    for c in &mut pool {
+        if let Some(f) = c.fill {
+            c.weight *= (1.0 - f.clamp(0.0, 1.0)).max(0.05);
+        }
+    }
     if random {
         shuffle(&mut pool);
     } else {
@@ -266,15 +290,37 @@ mod tests {
     use super::*;
 
     fn c(name: &str, j: Option<&str>, cap: Option<f64>) -> Candidate {
-        Candidate { name: name.into(), jurisdiction: j.map(Into::into), capacity: cap, weight: 1.0, site: None }
+        Candidate { name: name.into(), jurisdiction: j.map(Into::into), capacity: cap, weight: 1.0, site: None, fill: None }
     }
 
     fn cw(name: &str, j: Option<&str>, weight: f64) -> Candidate {
-        Candidate { name: name.into(), jurisdiction: j.map(Into::into), capacity: None, weight, site: None }
+        Candidate { name: name.into(), jurisdiction: j.map(Into::into), capacity: None, weight, site: None, fill: None }
+    }
+
+    fn cf(name: &str, fill: Option<f64>, cap: Option<f64>) -> Candidate {
+        Candidate { name: name.into(), jurisdiction: None, capacity: cap, weight: 1.0, site: None, fill }
+    }
+
+    #[test]
+    fn the_emptiest_storages_are_chosen_first() {
+        let pool = [cf("full", Some(0.80), Some(9e9)), cf("half", Some(0.50), None), cf("empty", Some(0.10), None), cf("unknown", None, Some(9e9))];
+        let p = choose(&pool, 2, 1, false).unwrap();
+        assert_eq!(p.nodes, vec!["empty", "half"]);
+        // as full (same 1 % step): the faster one wins
+        let pool = [cf("slow", Some(0.421), Some(1.0)), cf("fast", Some(0.428), Some(5.0)), cf("other", Some(0.90), Some(9.0))];
+        assert_eq!(choose(&pool, 1, 1, false).unwrap().nodes, vec!["fast"]);
+    }
+
+    #[test]
+    fn weighted_placement_gives_emptier_storages_more() {
+        let pool = [cf("empty", Some(0.0), None), cf("full", Some(0.75), None), cf("mid", Some(0.5), None)];
+        let p = spread(&pool, 8, 4, false).unwrap();
+        let count = |n: &str| p.nodes.iter().filter(|x| *x == n).count();
+        assert!(count("empty") >= count("mid") && count("mid") >= count("full"), "{:?}", p.nodes);
     }
 
     fn cs(name: &str, site: Option<&str>) -> Candidate {
-        Candidate { name: name.into(), jurisdiction: None, capacity: None, weight: 1.0, site: site.map(Into::into) }
+        Candidate { name: name.into(), jurisdiction: None, capacity: None, weight: 1.0, site: site.map(Into::into), fill: None }
     }
 
     #[test]

@@ -703,11 +703,12 @@ fn ask_password_again(ctx: &Ctx, prompt: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- settings
 
-const SETTINGS: [(&str, &str); 4] = [
+const SETTINGS: [(&str, &str); 5] = [
     ("immutable.password", "removing attribute i asks for the master password again"),
     ("trash", "rm moves files and directories to /.trash instead of deleting them"),
     ("trash.days", "days before the trash deletes an entry for good (0: only by hand, trash empty)"),
     ("space.unknown", "storages that do not tell their space: last (only when needed), normal, explicit (only with --nodes)"),
+    ("placement.balance", "uploads prefer the emptiest storages (in percent), so all fill up evenly"),
 ];
 
 async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Result<u8> {
@@ -721,6 +722,7 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
             ("trash", show(s.trash)),
             ("trash.days", days.as_str()),
             ("space.unknown", s.unknown_space.as_str()),
+            ("placement.balance", show(s.balance)),
         ];
         ctx.out(json!(rows.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect::<Vec<_>>()), || {
             rows.iter()
@@ -775,6 +777,18 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
             };
             let days: u32 = value.trim().parse().map_err(|_| anyhow::anyhow!("trash.days must be a number of days (0: only by hand)"))?;
             catalog.tree_mut().settings.trash_days = days;
+        }
+        "placement.balance" => {
+            let Some(value) = value else {
+                let v = show(catalog.tree().settings.balance);
+                ctx.out(json!({ "key": key, "value": v }), || v.to_string());
+                return Ok(0);
+            };
+            catalog.tree_mut().settings.balance = match value.to_lowercase().as_str() {
+                "on" | "yes" | "true" | "an" | "ja" => true,
+                "off" | "no" | "false" | "aus" | "nein" => false,
+                _ => bail!("use on or off"),
+            };
         }
         "space.unknown" => {
             let Some(value) = value else {

@@ -172,6 +172,9 @@ pub struct Settings {
     /// what an upload does with storages that do not tell their space
     #[serde(default)]
     pub unknown_space: UnknownSpace,
+    /// uploads prefer the storages that are emptiest (in percent)
+    #[serde(default = "yes")]
+    pub balance: bool,
 }
 
 /// Storages that do not tell how much space they have left (older plugins,
@@ -260,7 +263,8 @@ fn thirty() -> u32 {
 impl Default for Settings {
     fn default() -> Self {
         Self { immutable_needs_password: true, trash: false, trash_days: 30, streams: BTreeMap::new(),
-            unknown_space: UnknownSpace::default(), down: BTreeMap::new() }
+            unknown_space: UnknownSpace::default(),
+            balance: true, down: BTreeMap::new() }
     }
 }
 
