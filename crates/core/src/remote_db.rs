@@ -354,7 +354,27 @@ async fn read_version(locator: &DbLocator, slot: u16, objects: &[(Arc<Node>, u16
 /// it and returns the written version. `avoid` are the slots of versions
 /// that exist (they are deleted afterwards, so the new one must not share
 /// their names).
-pub async fn write(locator: &DbLocator, db: &RemoteDb, targets: &[Arc<Node>], k: usize, avoid: &[u16]) -> Result<DbVersion> {
+/// The plaintext length that makes every database fragment exactly `object`
+/// bytes (header included) when split into `k`: the fragments then look like
+/// containers. None if the database is larger already.
+pub fn padded_len(plain: usize, object: usize, k: usize) -> Option<usize> {
+    let shard = object.checked_sub(crate::format::HEADER_LEN)? & !1; // shards are even
+    let blob = shard.checked_mul(k)?;
+    let want = blob.checked_sub(crate::crypto::NONCE_LEN + crate::crypto::TAG_LEN)?;
+    (want >= plain).then_some(want)
+}
+
+/// Writes a new version of the database. `pad_to`: in privacy mode every
+/// fragment is filled up to the container size (with spaces inside the
+/// encrypted JSON), so it cannot be told apart from a container.
+pub async fn write(
+    locator: &DbLocator,
+    db: &RemoteDb,
+    targets: &[Arc<Node>],
+    k: usize,
+    avoid: &[u16],
+    pad_to: Option<usize>,
+) -> Result<DbVersion> {
     let n = targets.len();
     validate_params(k, n)?;
     ensure!(avoid.len() < SLOTS as usize, "no free database slot");
@@ -364,7 +384,14 @@ pub async fn write(locator: &DbLocator, db: &RemoteDb, targets: &[Arc<Node>], k:
             break s;
         }
     };
-    let plain = Zeroizing::new(serde_json::to_vec(db)?);
+    let mut plain = Zeroizing::new(serde_json::to_vec(db)?);
+    if let Some(cap) = pad_to {
+        // as large as a container on every target (a storage may allow less)
+        let object = targets.iter().filter_map(|t| t.backend.capabilities().max_object_size).fold(cap as u64, u64::min) as usize;
+        if let Some(len) = padded_len(plain.len(), object, k) {
+            plain.resize(len, b' '); // JSON allows trailing whitespace
+        }
+    }
     let blob = seal_blob(&locator.data_key(slot), DB_AAD, &plain)?;
     let shards = encode_segment(&blob, k, n)?;
     let header_key = locator.header_key(slot);
@@ -498,12 +525,41 @@ mod tests {
         let mut tree = Tree::default();
         tree.mkdir("/docs", true).unwrap();
         let db = RemoteDb::new(&[7; KEY_LEN], tree, 3);
-        write(&locator, &db, &nodes, 2, &[]).await.unwrap();
+        write(&locator, &db, &nodes, 2, &[], None).await.unwrap();
         let found = locate(&locator, &nodes).await.unwrap().expect("the database is found");
         assert_eq!(found.db.generation, 3);
         assert!(found.db.tree.is_dir("/docs"));
         // another codeword finds nothing
         assert!(locate(&DbLocator::derive(b"pw", "beta").unwrap(), &nodes).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn in_privacy_mode_database_fragments_are_as_large_as_containers() {
+        let stores: Vec<Arc<Listed>> = (0..4).map(|_| Arc::new(Listed::default())).collect();
+        let nodes: Vec<Arc<Node>> = stores.iter().enumerate().map(|(i, s)| Arc::new(Node::new(format!("n{i}"), s.clone()))).collect();
+        let locator = DbLocator::derive(b"pw", "alpha").unwrap();
+        let mut tree = Tree::default();
+        tree.mkdir("/docs", true).unwrap();
+        let db = RemoteDb::new(&[7; KEY_LEN], tree, 5);
+        let capacity = 256 * 1024;
+        write(&locator, &db, &nodes, 2, &[], Some(capacity)).await.unwrap();
+        for s in &stores {
+            let objects = s.0.lock().unwrap();
+            assert_eq!(objects.len(), 1);
+            assert_eq!(objects.values().next().unwrap().len(), capacity, "a database fragment looks like a container");
+        }
+        let found = locate(&locator, &nodes).await.unwrap().expect("the padded database is read");
+        assert_eq!(found.db.generation, 5);
+        assert!(found.db.tree.is_dir("/docs"));
+    }
+
+    #[test]
+    fn padding_fits_the_fragments_exactly() {
+        let (object, k) = (4 * 1024 * 1024, 3);
+        let len = padded_len(1000, object, k).unwrap();
+        let blob = len + crate::crypto::NONCE_LEN + crate::crypto::TAG_LEN;
+        assert_eq!(crate::codec::shard_len(blob, k) + crate::format::HEADER_LEN, object);
+        assert_eq!(padded_len(20 * 1024 * 1024, object, k), None, "a database larger than that stays as it is");
     }
 
     #[tokio::test]
