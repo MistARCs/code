@@ -205,6 +205,18 @@ pub struct Overrides {
     pub open_browser: bool,
 }
 
+/// Shown before every new account.
+pub const DEDICATED_HINT: &str = "note: best use an account only for MistARCs, not one you use day to day: MistARCs fills it with \
+fragments, and a full storage can stop its other use (a full mailbox receives no mail). Know the account's quota beforehand \
+and enter it below as size (later: account set <name> size=...).";
+
+/// Shown before a new account in privacy mode, where an account in daily (or
+/// decoy) use hides the fragments among its other data.
+pub const PRIVACY_SHARED_HINT: &str = "privacy mode: an account you also use for your own (or decoy) data hides the fragments \
+among them, but they share its quota. Keep size well below what is free there, so your own use never runs out of space. \
+At Outlook.com, for example, mail attachments (and so the fragments) count against the 5 GB Microsoft storage that OneDrive \
+uses too; when it is full, the mailbox neither sends nor receives.";
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
