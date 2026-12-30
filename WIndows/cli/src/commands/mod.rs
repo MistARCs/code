@@ -32,7 +32,8 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         // fails with "proxy unreachable"
         static TAILS_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let tails_once = crate::tails::is_tails() && !TAILS_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed);
-        if tails_once && ctx.proxy().socks5.is_some() && crate::tails::running_as_root() {
+        // config.toml alone: this must not open the stick file before the command
+        if tails_once && Ctx::proxy_from(&ctx.config.proxy).socks5.is_some() && crate::tails::running_as_root() {
             eprintln!(
                 "WARNING: running as root in Tails: Tails lets only the user amnesia reach Tor ({}), so every storage will fail \
                  with \"proxy unreachable\". Run MistARCs as amnesia (leave the root shell with `exit`).",
@@ -88,9 +89,11 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         }
         cmd @ (Cmd::Init { .. } | Cmd::Unlock | Cmd::Vault(_)) => vault::run(cmd, ctx, home, config_path).await,
         // privacy mode with a stick: the database lives on the stick
-        cmd @ Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Status | DbCmd::Copy { .. }) if ctx.stick() => stick::run(cmd, ctx).await,
-        Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Copy { .. }) => {
-            bail!("db new, store, fetch and copy are for privacy mode with a stick file (--nodes-file)")
+        cmd @ Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Status | DbCmd::Copy { .. } | DbCmd::Config { .. }) if ctx.stick() => {
+            stick::run(cmd, ctx).await
+        }
+        Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Copy { .. } | DbCmd::Config { .. }) => {
+            bail!("db new, store, fetch, copy and config are for privacy mode with a stick file (--nodes-file)")
         }
         Cmd::Db(DbCmd::Push { .. } | DbCmd::Pull { .. }) if ctx.stick() => {
             bail!("privacy mode keeps the database on the stick: `db store` moves it to the storages, `db fetch` back")

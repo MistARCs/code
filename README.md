@@ -165,7 +165,7 @@ from.
 | `export <path> -o f [--password]`, `import f [--as path]` | manifest files |
 | `vault slot list / add / remove` | key slots |
 | `db push [--new] / status / pull [--merge]`, `--remote` | wandering remote database |
-| `db new / store / fetch / copy` | privacy mode: the database on the stick |
+| `db new / store / fetch / copy / config` | privacy mode: the database and its settings on the stick |
 | `ls [-l] [-R] [-t] [-S] [path…]`, `cd`, `pwd`, `md`/`mkdir [-p]`, `rd`/`rmdir` | virtual file system: directories (see below) |
 | `mv <src…> <dst>`, `cp [-r] <src…> <dst>`, `rm [-r] [-f] <path…>` | move, copy (no upload), delete; wildcards `*` `?` |
 | `attr [+r\|-r\|+i\|-i] [--until DATE] [-R] <path…>` | attributes: read-only, immutable (optionally until a date) |
@@ -531,7 +531,26 @@ mistarcs db status           # where it is: stick, storages (or both after an in
 mistarcs db store            # move it to the storages: written once, read back, removed from the stick
 mistarcs db fetch            # move it back: written to the stick, read back, deleted on the storages
 mistarcs db copy <path>      # a copy of the stick file, e.g. on a second stick
+mistarcs db config           # the settings the stick file keeps (see below)
 ```
+
+**Settings in the stick file.** The settings privacy mode needs lie in the
+encrypted stick file, not in `config.toml` where they would be plain text and
+name your accounts: `[db] nodes / n / k`, `[defaults]` (n, k, nodes,
+segment_size, max_ram, probe_min_segments, slow_factor) and `[proxy]`.
+
+```text
+mistarcs db config db.nodes=aws,gd,od,s3,mail db.n=5 db.k=3
+mistarcs db config proxy.tor=true         # an empty value removes a key
+mistarcs db config --import               # take them from config.toml, then delete them there
+```
+
+Only the mode and the second factor stay outside: the second factor must be
+known before the stick file can be opened. In Tails even that is not needed
+with a codeword: privacy is the default mode there, Tor is used without a
+`[proxy]` section, and no `config.toml` is required at all. The stick file's
+settings win over `config.toml`; when `config.toml` still holds some of them,
+MistARCs points to `db config --import`.
 
 - **Dead man's switch:** while the database is on the stick there is no other
   copy. Without the stick, the master password and the second factor nobody
@@ -544,10 +563,12 @@ mistarcs db copy <path>      # a copy of the stick file, e.g. on a second stick
   that was interrupted is recovered at the next start. On flash memory
   overwriting is best effort; what may remain is encrypted.
 - **A lost node file is no loss** while the database is stored on the
-  storages: the database carries all nodes. Create the accounts that hold it
-  again (same names and the same bucket, `root`, folder or endpoint; enough to
-  read it), then `db fetch` restores the other accounts. An account that
-  points elsewhere than the database expects is named.
+  storages: the database carries all nodes and the settings. Create the
+  accounts that hold it again (same names and the same bucket, `root`, folder
+  or endpoint; enough to read it), tell MistARCs where it lies (`db config
+  db.nodes=...`), then `db fetch` restores the other accounts and the
+  settings (a value set on the new stick wins). An account that points
+  elsewhere than the database expects is named.
 - `db store` and `db fetch` take as long as the database is large, once.
   While the database is stored, password and second factor find it as before.
 - `db push` and `db pull` are refused there; `db factor` seals the stick file

@@ -238,6 +238,7 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         written_generation: Default::default(),
         stick_cache: Default::default(),
         stick_db_cache: Default::default(),
+        effective: Default::default(),
     };
     // what a shell session kept
     if let Some(pw) = session.password.clone() {

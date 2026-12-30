@@ -193,7 +193,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             // factor right; otherwise its nodes are not checked at all.
             let mut keep = std::collections::HashSet::new();
             let mut skipped = Vec::new();
-            let db_nodes = ctx.config.db.nodes.clone().unwrap_or_default();
+            let db_nodes = ctx.cfg().db.nodes.clone().unwrap_or_default();
             if ctx.stick() {
                 // the stick file opened, so the locator is right: every name a
                 // stored database (or a leftover of an interrupted move) could use
