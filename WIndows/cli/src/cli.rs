@@ -535,6 +535,16 @@ pub(crate) enum AccountCmd {
         #[arg(short, long)]
         force: bool,
     },
+    /// Change options of an account: `account set aws size=50G jurisdiction=SE`;
+    /// `option=` removes one. Secret values go into the vault. Options that say
+    /// where the fragments lie (bucket, host, root …) cannot be changed: the
+    /// stored fragments would not be found any more
+    Set {
+        name: String,
+        /// option=value pairs
+        #[arg(required = true, value_parser = parse_pair)]
+        options: Vec<(String, String)>,
+    },
     /// Remove an account: the node and its secrets in the vault
     Remove {
         name: String,

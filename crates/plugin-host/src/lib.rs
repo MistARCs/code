@@ -51,7 +51,8 @@ pub fn embed_manifest(path: &Path) -> Result<String> {
 }
 
 /// Options handled by the host for every node, never passed to a plugin.
-const HOST_OPTIONS: &[&str] = &["max_concurrency", "throttle_kbps", "jurisdiction", "data_location", "weight", "transform", "max_file_size", "site", "size"];
+/// Options every node may have; the host handles them, the plugin never sees them.
+pub const HOST_OPTIONS: &[&str] = &["max_concurrency", "throttle_kbps", "jurisdiction", "data_location", "weight", "transform", "max_file_size", "site", "size"];
 
 /// Smallest `max_file_size`: below it the engine's smallest segment would not fit.
 const MIN_FILE_SIZE: u64 = 128 * 1024;

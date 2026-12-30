@@ -218,7 +218,7 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         remote,
         mode,
         policy,
-        enforce_classes: !matches!(cli.cmd, Cmd::Node(NodeCmd::List) | Cmd::Node(NodeCmd::Remove { .. }) | Cmd::Init { .. } | Cmd::Plugins(_) | Cmd::Oauth { .. } | Cmd::Account(AccountCmd::List | AccountCmd::Remove { .. })),
+        enforce_classes: !matches!(cli.cmd, Cmd::Node(NodeCmd::List) | Cmd::Node(NodeCmd::Remove { .. }) | Cmd::Init { .. } | Cmd::Plugins(_) | Cmd::Oauth { .. } | Cmd::Account(AccountCmd::List | AccountCmd::Remove { .. } | AccountCmd::Set { .. })),
         keys: Default::default(),
         password: Default::default(),
         remote_state: Default::default(),

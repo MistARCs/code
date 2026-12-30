@@ -262,6 +262,74 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             Ok(0)
         }
 
+        Cmd::Account(AccountCmd::Set { name, options }) => {
+            let nc = ctx.nodes()?.node(&name)?;
+            let manifest = ctx.connectors.manifest(&nc.kind).with_context(|| ctx.connectors.missing(&nc.kind))?;
+            let spec = |k: &str| manifest.options.iter().find(|o| o.name == k);
+            for (k, _) in &options {
+                match spec(k) {
+                    Some(o) if o.identity => bail!(
+                        "'{k}' says where the fragments lie; changing it would lose them (add a new account and move the fragments there)"
+                    ),
+                    Some(_) => {}
+                    None if mistarcs_plugin_host::HOST_OPTIONS.contains(&k.as_str()) => {}
+                    None => {
+                        let mut known: Vec<&str> = manifest.options.iter().filter(|o| !o.identity).map(|o| o.name.as_str()).collect();
+                        known.extend(mistarcs_plugin_host::HOST_OPTIONS);
+                        bail!("{} has no option '{k}' (can be set: {})", nc.kind, known.join(", "));
+                    }
+                }
+            }
+            // the new options: `key=` removes one
+            let mut merged = nc.options.clone();
+            for (k, v) in &options {
+                if v.is_empty() {
+                    merged.remove(k);
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            // secret values given in plain text go into the vault (or stay inside an encrypted node file)
+            let inline = ctx.inline_secrets();
+            let plain: Vec<String> = options
+                .iter()
+                .filter(|(k, v)| spec(k).is_some_and(|o| o.secret) && !v.is_empty() && !accounts::is_reference(v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !plain.is_empty() && !inline && (ctx.remote || !ctx.vault_path().exists()) {
+                bail!("{} would be stored in plain text: give it as ask or env:VARIABLE", plain.join(", "));
+            }
+            // check the result before writing it
+            let resolved = ctx.resolve_asks(&name, &merged)?;
+            ctx.connectors.build(&nc.kind, &resolved, &ctx.proxy()).context("invalid node options")?;
+            if !plain.is_empty() && !inline {
+                let mut store = ctx.secret_store()?;
+                for k in &plain {
+                    let key = format!("{name}/{k}");
+                    store.set(&key, &merged[k]);
+                    merged.insert(k.clone(), format!("{}{key}", accounts::PREFIX));
+                }
+                store.save()?;
+            }
+            let list: Vec<(String, String)> = merged.into_iter().collect();
+            ctx.save_node(&name, &nc.kind, &list)?;
+            let shown = |k: &str, v: &str| {
+                if v.is_empty() {
+                    "removed".to_string()
+                } else if spec(k).is_some_and(|o| o.secret) {
+                    "(secret)".to_string()
+                } else {
+                    v.to_string()
+                }
+            };
+            let changed: serde_json::Map<String, serde_json::Value> = options.iter().map(|(k, v)| (k.clone(), json!(shown(k, v)))).collect();
+            ctx.out(json!({ "account": name, "changed": changed }), || {
+                let what: Vec<String> = options.iter().map(|(k, v)| format!("{k} = {}", shown(k, v))).collect();
+                format!("account '{name}': {}", what.join(", "))
+            });
+            Ok(0)
+        }
+
         Cmd::Account(AccountCmd::Remove { name, force }) => {
             let nc = ctx.nodes()?.node(&name)?;
             let refs = nc.options.values().any(|v| v.starts_with(accounts::PREFIX));

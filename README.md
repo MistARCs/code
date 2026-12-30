@@ -785,6 +785,7 @@ mistarcs account add gdrive        # or onedrive, dropbox, imap, smb, s3, sftp, 
 mistarcs account list
 mistarcs account test <name>
 mistarcs account reauth <name>     # OAuth: sign in again (revoked or expired access)
+mistarcs account set <name> size=50G jurisdiction=SE   # change options; size= removes one
 mistarcs account remove <name>     # the node and its secrets
 ```
 
@@ -795,6 +796,12 @@ asks whether the fragments should be stored as videos, tests the node (write,
 read, delete a small object) and only then saves it. A failed test saves
 nothing.
 
+- **Changing an account:** `account set` changes options of an existing
+  account, e.g. its `size`, `jurisdiction`, `site`, `weight` or a password
+  (secret values go into the vault). `option=` removes one. Options that say
+  where the fragments lie (bucket, host, path, root …) cannot be changed: the
+  stored fragments would not be found any more; add a new account and move
+  the fragments there instead.
 - **Sign-in without a browser on this machine:** Google Drive and OneDrive use
   the device code: the assistant shows an address and a code; open it on any
   device (phone, another computer) and sign in there. Dropbox shows a code
