@@ -684,6 +684,41 @@ only a hint: it shows as `DE?` in `node list` and `node add` prints it, so you
 can set `jurisdiction=` to confirm. Generic hosts (`.com`, `.io`, …) stay
 unknown.
 
+### Choosing storages: four storages in four legal areas
+
+MistARCs does not force a choice of jurisdictions, but the protection against
+one authority or one provider getting at enough fragments depends on it. Our
+recommendation:
+
+- **Use at least four storages in four different legal areas.** With `k`
+  fragments needed to restore, no legal area should hold `k` or more of them.
+  Placement already spreads as evenly as it can and warns when one area could
+  restore a file alone; the arithmetic sets the limit: with `z` legal areas a
+  warning can only be avoided while `n <= z x (k - 1)` (3 areas: `n=5 k=3`
+  works, `n=4 k=2` does not). The same holds for the database (`[db] n` and
+  `k`).
+- **The company's seat counts more than the data centre.** A provider is
+  bound by the law of the country it is based in, wherever it keeps the data;
+  a US company with a data centre in Frankfurt is, in our assessment, still a
+  US company (see the US CLOUD Act). Set `jurisdiction=` to the seat of the
+  company, not to the location of the data.
+- **Some countries form one legal area in practice.** MistARCs compares
+  country codes only. Our assessment, not legal advice:
+  - **EU / EEA:** member states share instruments such as the European
+    Investigation Order, so Germany and Sweden are hardly two separate areas;
+    Norway, Iceland and Liechtenstein (EEA) are close to them.
+  - **Five Eyes:** the USA, the United Kingdom, Canada, Australia and New
+    Zealand work together closely on intelligence; treat them as one area
+    when the threat is a state.
+  - Further alliances and mutual legal assistance treaties tie other
+    countries together; spreading over continents and political blocs is
+    safer than spreading over neighbours.
+- **Use dedicated accounts** (see "Storage accounts" below) and know their quotas.
+
+A non-binding list of providers in different legal areas, with sources and
+the date they were checked, is in [docs/PROVIDERS.md](docs/PROVIDERS.md).
+Providers without a plugin yet can be added: see "Plugins".
+
 ### Filling storages evenly
 
 With `settings placement.balance on` (the default) an upload prefers the
