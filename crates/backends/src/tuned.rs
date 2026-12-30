@@ -109,6 +109,10 @@ impl Backend for Tuned {
     async fn list(&self) -> Result<Vec<String>> {
         self.inner.list().await
     }
+
+    async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
+        self.inner.quota().await
+    }
 }
 
 #[cfg(test)]

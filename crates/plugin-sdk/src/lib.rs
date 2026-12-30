@@ -456,10 +456,24 @@ pub trait StorageConnector: Sized + Send + Sync + 'static {
             .collect()
     }
 
+    /// How much space the storage has, if the service says (bytes). Asked
+    /// through the `quota` operation; older plugins simply report nothing.
+    fn quota(&self) -> Result<Option<Quota>> {
+        Ok(None)
+    }
+
     /// A named operation beyond storage (used by security providers).
     fn call(&self, op: &str, _input: &[u8]) -> Result<Vec<u8>> {
         Err(Error::msg(format!("this plugin has no operation '{op}'")))
     }
+}
+
+/// How much space a storage has (bytes); `None` where it does not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quota {
+    pub total: Option<u64>,
+    pub used: Option<u64>,
+    pub free: Option<u64>,
 }
 
 /// A stored object to delete: its locator and the hint from storing it.
@@ -480,6 +494,8 @@ pub const GET_HINTED: &str = "get_hinted";
 pub const EXISTS_HINTED: &str = "exists_hinted";
 /// `delete_hinted`: input `locator[<TAB>hint]`; output nothing.
 pub const DELETE_HINTED: &str = "delete_hinted";
+/// `quota`: no input; output the [`Quota`] as JSON, or nothing if unknown.
+pub const QUOTA: &str = "quota";
 
 /// `locator[<TAB>hint]` as the host sends it.
 fn split_target(input: &[u8]) -> Result<(String, Option<String>)> {
@@ -526,6 +542,10 @@ fn dispatch_call<T: StorageConnector>(t: &T, op: &str, input: &[u8]) -> Result<V
             let (l, h) = split_target(input)?;
             t.delete_hinted(&l, h.as_deref()).map(|()| Vec::new())
         }
+        QUOTA => match t.quota()? {
+            Some(q) => serde_json::to_vec(&q).map_err(|e| Error::msg(format!("quota: {e}"))),
+            None => Ok(Vec::new()),
+        },
         _ => t.call(op, input),
     }
 }

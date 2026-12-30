@@ -217,6 +217,10 @@ impl Backend for Transformed {
         failed
     }
 
+    async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
+        self.inner.quota().await
+    }
+
     async fn list(&self) -> Result<Vec<String>> {
         let mut names: Vec<String> = self.inner.list().await?.into_iter().map(|n| n.strip_suffix(EXT).map(str::to_string).unwrap_or(n)).collect();
         names.sort();

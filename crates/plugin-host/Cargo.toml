@@ -17,6 +17,8 @@ bytes.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 getrandom = "0.4"
+# free space of the drive a `local` storage lies on
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk"] }
 # HTTP for plugins (host API 1.1), with the transport's proxy and TLS configuration
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
 wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"] }

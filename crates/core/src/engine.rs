@@ -124,6 +124,12 @@ impl Node {
         left
     }
 
+    /// How much space the storage has (one request), if it says.
+    pub async fn quota(&self) -> Result<Option<crate::backend::Quota>> {
+        let _permit = self.limit.acquire().await?;
+        self.backend.quota().await
+    }
+
     /// All locators on this node, or `None` if the backend cannot list.
     pub async fn list(&self) -> Result<Option<Vec<String>>> {
         if !self.backend.capabilities().can_list {
