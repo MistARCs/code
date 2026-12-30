@@ -79,6 +79,7 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         | Cmd::Mv { .. }
         | Cmd::Cp { .. }
         | Cmd::Rm { .. }
+        | Cmd::Trash(_)
         | Cmd::Attr { .. }
         | Cmd::Tree { .. }
         | Cmd::Du { .. }

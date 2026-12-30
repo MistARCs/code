@@ -91,7 +91,7 @@ GROUPS = [
     ("SETUP", ["init", "shell", "unlock", "version", "vault", "plugins"]),
     ("STORAGE NODES AND ACCOUNTS", ["account", "node", "oauth"]),
     ("FILES", ["put", "get", "info", "export", "import"]),
-    ("VIRTUAL FILE SYSTEM", ["ls", "cd", "pwd", "md", "rd", "mv", "cp", "rm", "attr", "tree", "du", "find", "settings", "lcd", "lpwd", "lls"]),
+    ("VIRTUAL FILE SYSTEM", ["ls", "cd", "pwd", "md", "rd", "mv", "cp", "rm", "trash", "attr", "tree", "du", "find", "settings", "lcd", "lpwd", "lls"]),
     ("HEALTH", ["health", "scan", "repair", "orphans", "pending", "move-fragments"]),
     ("WANDERING DATABASE", ["db"]),
 ]

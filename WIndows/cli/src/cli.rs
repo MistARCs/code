@@ -237,7 +237,15 @@ pub(crate) enum Cmd {
         /// Do not ask (also not for read-only files)
         #[arg(short, long)]
         force: bool,
+        /// Delete for good, also when the trash is on
+        #[arg(long)]
+        purge: bool,
     },
+    /// The trash (setting `trash`): with it on, `rm` moves files and
+    /// directories to /.trash; `trash.days` empties it after so many days
+    /// (0: only by hand)
+    #[command(subcommand)]
+    Trash(TrashCmd),
     /// Show or change attributes: attr +r file (read-only), attr -r file,
     /// attr +i file (immutable: no overwrite, move or delete), attr +i
     /// --until 2027-06-30 file, attr -i file (asks for the master password).
@@ -258,7 +266,8 @@ pub(crate) enum Cmd {
         /// Where to search (default: the current directory)
         path: Option<String>,
     },
-    /// Settings stored in the database: settings (show), settings immutable.password on|off
+    /// Settings stored in the database: settings (show), settings immutable.password on|off,
+    /// settings trash on|off, settings trash.days N (0: empty the trash only by hand)
     Settings {
         key: Option<String>,
         value: Option<String>,
@@ -511,6 +520,30 @@ pub(crate) enum AccountCmd {
         name: String,
         /// Remove even if fragments are still stored there
         #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TrashCmd {
+    /// What lies in the trash, oldest first
+    List,
+    /// Put entries back where they were (or --to another place)
+    Restore {
+        /// trash ids (from trash list) or original paths
+        #[arg(required = true)]
+        entries: Vec<String>,
+        /// Put a single entry here instead
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Delete what lies in the trash for good
+    Empty {
+        /// Only the entries older than `trash.days`
+        #[arg(long)]
+        expired: bool,
+        /// Do not ask
+        #[arg(short, long)]
         force: bool,
     },
 }

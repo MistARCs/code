@@ -207,6 +207,18 @@ the attribute, the number of entries sharing the content, size and date.
 - **`mv`** changes only the catalog, for files and whole directories.
 - **`rm -r`** asks before it deletes (with `-f` it does not); `rm` on a
   read-only file asks too.
+- **Trash (optional, off by default):** `settings trash on` makes `rm` move
+  files and directories to `/.trash` instead of deleting them; their
+  fragments stay until the trash lets them go. `trash list` shows what lies
+  there (when it was deleted, size, when it goes, where it was); `trash
+  restore <id or old path>` puts it back (`--to <path>` elsewhere, e.g. when
+  the old place is taken); `trash empty` deletes everything for good,
+  `trash empty --expired` only what is older than `trash.days`. `settings
+  trash.days N` (default 30) lets every `rm` delete entries older than N days
+  for good; `0` empties the trash only by hand. `rm --purge` deletes at once
+  even with the trash on, and `rm` inside `/.trash` deletes for good.
+  Immutable files never land there (they are not removed at all). Deleting
+  for good goes through the deletion queue, in the shell in the background.
 - **Attributes:** `rw` (default); `r` read-only: no overwrite, but rename,
   move and delete stay possible; `i` immutable: no overwrite, move or delete,
   not even by `rm -rf /` (the file and the directories on its path stay),

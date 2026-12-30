@@ -98,7 +98,7 @@ impl Completion {
             "cd" | "rd" | "tree" | "md" => Kind::Virtual { dirs: true },
             "find" if positional == 0 => Kind::Nothing,
             "find" => Kind::Virtual { dirs: true },
-            "put" | "import" | "ls" | "rm" | "cp" | "mv" | "attr" | "du" | "info" | "get" | "health" | "repair" | "scan" | "export" => {
+            "put" | "import" | "ls" | "rm" | "cp" | "mv" | "attr" | "du" | "info" | "get" | "health" | "repair" | "scan" | "export" | "restore" => {
                 Kind::Virtual { dirs: false }
             }
             _ => Kind::Nothing,
