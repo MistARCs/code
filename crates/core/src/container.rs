@@ -17,6 +17,16 @@
 //! once. The container itself goes when no file refers to it any more (see
 //! `Tree::queue_delete`). Locators without `@` (data from before containers)
 //! are passed through unchanged.
+//!
+//! Filling: before an upload the engine may [`seed`](ContainerBackend::seed)
+//! a container that is only partly used. The new fragments are then added to
+//! it: when it is written, the old container is read, its live pieces (only
+//! those the catalog still uses: removed files drop out) come first, the new
+//! fragments follow, and the whole is written under a new name. The storage
+//! never overwrites an object. [`take_rewrites`](ContainerBackend::take_rewrites)
+//! tells the engine where the old pieces are now and which container to
+//! delete once the catalog points to the new one. If the old container cannot
+//! be read, the new fragments simply go into a new container.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -51,6 +61,31 @@ fn parse(locator: &str) -> Option<(&str, usize, usize)> {
 
 type Waiter = (usize, usize, oneshot::Sender<Result<Stored, String>>);
 
+/// A container to fill: its locator, hint and the live pieces in it
+/// (fragment locator, offset, length).
+#[derive(Debug, Clone)]
+pub struct Seed {
+    pub container: String,
+    pub hint: Option<String>,
+    pub pieces: Vec<(String, usize, usize)>,
+}
+
+impl Seed {
+    fn live(&self) -> usize {
+        self.pieces.iter().map(|(_, _, len)| len).sum()
+    }
+}
+
+/// A container that was filled: where its live pieces are now, and the old
+/// container, to delete once nothing refers to it.
+#[derive(Debug, Clone)]
+pub struct Rewrite {
+    /// (old fragment locator, new place)
+    pub moved: Vec<(String, Stored)>,
+    /// the old container (locator, hint)
+    pub retired: (String, Option<String>),
+}
+
 struct Open {
     /// object key of the container
     key: String,
@@ -58,11 +93,22 @@ struct Open {
     generation: u64,
     buf: Vec<u8>,
     waiters: Vec<Waiter>,
+    /// filling an existing container: its live pieces come first
+    seed: Option<Seed>,
+}
+
+impl Open {
+    /// bytes in use: the seed's live pieces and the new fragments
+    fn used(&self) -> usize {
+        self.seed.as_ref().map_or(0, Seed::live) + self.buf.len()
+    }
 }
 
 struct State {
     open: Option<Open>,
     next_generation: u64,
+    /// taken by the next container opened
+    seed: Option<Seed>,
 }
 
 /// Packs fragments into containers of one size on the wrapped storage.
@@ -71,6 +117,7 @@ pub struct ContainerBackend {
     capacity: usize,
     state: Arc<Mutex<State>>,
     cache: Mutex<VecDeque<(String, Bytes)>>,
+    rewrites: Arc<Mutex<Vec<Rewrite>>>,
 }
 
 impl ContainerBackend {
@@ -79,27 +126,90 @@ impl ContainerBackend {
             Some(max) => capacity.min(max as usize),
             None => capacity,
         };
-        Self { inner, capacity, state: Arc::new(Mutex::new(State { open: None, next_generation: 1 })), cache: Mutex::new(VecDeque::new()) }
+        Self {
+            inner,
+            capacity,
+            state: Arc::new(Mutex::new(State { open: None, next_generation: 1, seed: None })),
+            cache: Mutex::new(VecDeque::new()),
+            rewrites: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    /// The next fragments go into this partly used container (see the module
+    /// documentation). Ignored if its live pieces alone would not fit.
+    pub fn seed(&self, seed: Seed) {
+        if seed.live() < self.capacity {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).seed = Some(seed);
+        }
+    }
+
+    /// The containers filled so far (each reported once).
+    pub fn take_rewrites(&self) -> Vec<Rewrite> {
+        std::mem::take(&mut *self.rewrites.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Reads a whole container (defragmentation).
+    pub async fn read_container(&self, container: &str, hint: Option<&str>) -> Result<Bytes> {
+        self.inner.get_hinted(container, hint).await
+    }
+
+    /// Writes pieces as one new container (defragmentation): returns where
+    /// the container is and the offset of every piece.
+    pub async fn write_container(&self, pieces: &[Bytes]) -> Result<(Stored, Vec<usize>)> {
+        let mut buf = Vec::with_capacity(self.capacity);
+        let mut offsets = Vec::with_capacity(pieces.len());
+        for p in pieces {
+            offsets.push(buf.len());
+            buf.extend_from_slice(p);
+        }
+        ensure!(buf.len() <= self.capacity, "pieces of {} bytes do not fit into a container of {}", buf.len(), self.capacity);
+        pad(&mut buf, self.capacity)?;
+        let stored = self.inner.put_hinted(&uuid::Uuid::new_v4().to_string(), Bytes::from(buf)).await?;
+        Ok((stored, offsets))
+    }
+
     /// Writes a closed container and tells every fragment in it where it is.
-    async fn seal(inner: Arc<dyn Backend>, capacity: usize, mut open: Open) {
-        let used = open.buf.len();
-        open.buf.resize(capacity, 0);
-        if let Err(e) = getrandom::fill(&mut open.buf[used..]) {
+    /// A seeded container is read first and its live pieces come first.
+    async fn seal(inner: Arc<dyn Backend>, capacity: usize, mut open: Open, rewrites: Arc<Mutex<Vec<Rewrite>>>) {
+        let mut prefix = Vec::new();
+        let mut moved = Vec::new();
+        let mut retired = None;
+        if let Some(seed) = open.seed.take() {
+            // the old pieces, if the container can be read and holds them
+            if let Ok(old) = inner.get_hinted(&seed.container, seed.hint.as_deref()).await
+                && seed.pieces.iter().all(|(_, off, len)| off.checked_add(*len).is_some_and(|end| end <= old.len()))
+            {
+                for (locator, off, len) in &seed.pieces {
+                    moved.push((locator.clone(), prefix.len(), *len));
+                    prefix.extend_from_slice(&old[*off..off + len]);
+                }
+                retired = Some((seed.container, seed.hint));
+            }
+        }
+        let base = prefix.len();
+        prefix.extend_from_slice(&open.buf);
+        let mut buf = prefix;
+        if let Err(e) = pad(&mut buf, capacity) {
             for (_, _, tx) in open.waiters {
-                let _ = tx.send(Err(format!("no random numbers for the container padding: {e}")));
+                let _ = tx.send(Err(format!("{e:#}")));
             }
             return;
         }
-        let result = inner.put_hinted(&open.key, Bytes::from(open.buf)).await;
+        let result = inner.put_hinted(&open.key, Bytes::from(buf)).await;
+        if let (Ok(s), Some(retired)) = (&result, retired) {
+            let moved = moved
+                .into_iter()
+                .map(|(old, off, len)| (old, Stored { locator: format!("{}@{off}+{len}", s.locator), hint: s.hint.clone() }))
+                .collect();
+            rewrites.lock().unwrap_or_else(|e| e.into_inner()).push(Rewrite { moved, retired });
+        }
         for (offset, len, tx) in open.waiters {
             let _ = tx.send(match &result {
-                Ok(s) => Ok(Stored { locator: format!("{}@{offset}+{len}", s.locator), hint: s.hint.clone() }),
+                Ok(s) => Ok(Stored { locator: format!("{}@{}+{len}", s.locator, base + offset), hint: s.hint.clone() }),
                 Err(e) => Err(format!("{e:#}")),
             });
         }
@@ -116,6 +226,7 @@ impl ContainerBackend {
     }
 
     fn cached(&self, container: &str) -> Option<Bytes> {
+        // (a container is never changed in place: a cached copy stays right)
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.iter().find(|(k, _)| k == container).map(|(_, v)| v.clone())
     }
@@ -153,13 +264,21 @@ impl Backend for ContainerBackend {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // no room: the open container goes as it is, a new one starts
             let full = match &s.open {
-                Some(o) if o.buf.len() + data.len() > self.capacity => s.open.take(),
+                Some(o) if o.used() + data.len() > self.capacity => s.open.take(),
                 _ => None,
             };
             if s.open.is_none() {
                 let generation = s.next_generation;
                 s.next_generation += 1;
-                s.open = Some(Open { key: uuid::Uuid::new_v4().to_string(), generation, buf: Vec::with_capacity(self.capacity), waiters: Vec::new() });
+                // a seed is used only if this fragment fits next to its pieces
+                let seed = match s.seed.take() {
+                    Some(seed) if seed.live() + data.len() <= self.capacity => Some(seed),
+                    other => {
+                        s.seed = other;
+                        None
+                    }
+                };
+                s.open = Some(Open { key: uuid::Uuid::new_v4().to_string(), generation, buf: Vec::with_capacity(self.capacity), waiters: Vec::new(), seed });
             }
             let open = s.open.as_mut().expect("opened above");
             let offset = open.buf.len();
@@ -168,14 +287,14 @@ impl Backend for ContainerBackend {
             (full, open.generation)
         };
         if let Some(full) = full {
-            tokio::spawn(Self::seal(self.inner.clone(), self.capacity, full));
+            tokio::spawn(Self::seal(self.inner.clone(), self.capacity, full, self.rewrites.clone()));
         }
         // nothing more within LINGER: written as it is
-        let (inner, capacity, state) = (self.inner.clone(), self.capacity, self.state.clone());
+        let (inner, capacity, state, rewrites) = (self.inner.clone(), self.capacity, self.state.clone(), self.rewrites.clone());
         tokio::spawn(async move {
             tokio::time::sleep(LINGER).await;
             if let Some(open) = Self::take(&state, Some(linger)) {
-                Self::seal(inner, capacity, open).await;
+                Self::seal(inner, capacity, open, rewrites).await;
             }
         });
         match rx.await {
@@ -241,6 +360,17 @@ impl Backend for ContainerBackend {
     async fn list(&self) -> Result<Vec<String>> {
         self.inner.list().await
     }
+
+    fn as_container(&self) -> Option<&ContainerBackend> {
+        Some(self)
+    }
+}
+
+/// Fills `buf` with random bytes up to `capacity`.
+fn pad(buf: &mut Vec<u8>, capacity: usize) -> Result<()> {
+    let used = buf.len();
+    buf.resize(capacity, 0);
+    getrandom::fill(&mut buf[used..]).map_err(|e| anyhow::anyhow!("no random numbers for the container padding: {e}"))
 }
 
 #[cfg(test)]
@@ -329,6 +459,47 @@ mod tests {
         assert_eq!(c.get("plain").await.unwrap(), blob(5, 1));
         assert_eq!(container_of("plain"), None);
         assert_eq!(container_of("abc@10+20"), Some("abc"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_partly_used_container_is_filled_under_a_new_name() {
+        let mem = Arc::new(Mem::default());
+        let c = Arc::new(ContainerBackend::new(mem.clone(), 1000));
+        // one container with two pieces; the second belongs to a removed file
+        let (a, b) = tokio::join!(c.put_hinted("a", blob(300, 1)), c.put_hinted("b", blob(200, 2)));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let old = container_of(&a.locator).unwrap().to_string();
+        assert_eq!(container_of(&b.locator), Some(old.as_str()));
+        let (_, a_off, a_len) = parse(&a.locator).unwrap();
+
+        // fill it: only the live piece (a) comes along, then the new fragment
+        c.seed(Seed { container: old.clone(), hint: None, pieces: vec![(a.locator.clone(), a_off, a_len)] });
+        let new_c = c.put_hinted("c", blob(400, 3)).await.unwrap();
+        let rewrites = c.take_rewrites();
+        assert_eq!(rewrites.len(), 1);
+        let r = &rewrites[0];
+        assert_eq!(r.retired.0, old, "the old container is to be deleted");
+        assert_eq!(r.moved.len(), 1);
+        let (moved_from, moved_to) = &r.moved[0];
+        assert_eq!(moved_from, &a.locator);
+        assert_eq!(container_of(&moved_to.locator), container_of(&new_c.locator), "a and c share the new container");
+        assert_ne!(container_of(&new_c.locator), Some(old.as_str()), "never written in place");
+        assert_eq!(c.get(&moved_to.locator).await.unwrap(), blob(300, 1));
+        assert_eq!(c.get(&new_c.locator).await.unwrap(), blob(400, 3));
+        assert_eq!(parse(&new_c.locator).unwrap().1, 300, "the new fragment follows the live piece; the removed one is gone");
+        assert!(mem.data.lock().unwrap().values().all(|d| d.len() == 1000));
+        assert!(c.take_rewrites().is_empty(), "reported once");
+
+        // a seed whose container is gone: the fragment goes into a new container
+        c.seed(Seed { container: "gone".into(), hint: None, pieces: vec![("gone@0+10".into(), 0, 10)] });
+        let d = c.put_hinted("d", blob(50, 4)).await.unwrap();
+        assert_eq!(parse(&d.locator).unwrap().1, 0);
+        assert!(c.take_rewrites().is_empty());
+
+        // defragmentation: pieces written as one container
+        let (stored, offsets) = c.write_container(&[blob(10, 5), blob(20, 6)]).await.unwrap();
+        assert_eq!(offsets, vec![0, 10]);
+        assert_eq!(c.read_container(&stored.locator, None).await.unwrap().len(), 1000);
     }
 
     struct Failing;

@@ -105,6 +105,11 @@ pub trait Backend: Send + Sync {
     async fn list(&self) -> Result<Vec<String>> {
         bail!("{} does not support listing", self.kind())
     }
+
+    /// The container layer, if this backend is one (privacy mode).
+    fn as_container(&self) -> Option<&crate::container::ContainerBackend> {
+        None
+    }
 }
 
 /// `delete_hinted` for every target, one after the other; the failed ones with the reason.
