@@ -1,0 +1,25 @@
+name: Suggestion
+description: An idea, a missing storage kind or a change you would like
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [ROADMAP](https://github.com/MistARCs/code/blob/main/ROADMAP.md) first: many ideas are already planned there.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The situation or problem, not yet the solution
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Your suggestion
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered

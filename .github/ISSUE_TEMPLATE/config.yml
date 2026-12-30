@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability (private)
+    url: https://github.com/MistARCs/code/security/advisories/new
+    about: Not as a public issue. See SECURITY.md.
+  - name: Known limits of the public alpha
+    url: https://github.com/MistARCs/code/blob/main/ALPHA.md
+    about: What is tested and where the limits are.
