@@ -116,6 +116,24 @@ mistarcs ls -l
 mistarcs get /work/report.pdf -o report.pdf
 ```
 
+**Before adding storage:**
+
+- **Use dedicated accounts.** The safest way is a cloud account (or mailbox,
+  bucket, share) used only for MistARCs. It works with an account in daily use
+  too, but MistARCs fills it with fragments, and a full storage can stop its
+  other use: a full mailbox, for example, no longer receives mail.
+- **Know the quotas.** Find out beforehand how much space each storage has and
+  how much of it MistARCs may use, and enter that as `size` when the assistant
+  asks (or later with `account set <name> size=...`). Many storages report their
+  space themselves (see [Uploading](#uploading)); some do not (S3, FTP, IMAP
+  servers without QUOTA), and some share their space with other services
+  (Outlook.com: mail attachments count against the 5 GB Microsoft storage that
+  OneDrive uses too).
+- **Privacy mode, hiding among real data:** whoever wants to hide the fragments
+  among their own (or decoy) data uses accounts in daily use on purpose. Then
+  keep `size` well below what is free there, so your own use never runs out of
+  space; `account add` points this out in privacy mode.
+
 Nodes and secrets: `account add` and `node add` keep the nodes encrypted in
 `nodes.vault` and their secrets in `secrets.vault` (both in the home, keys
 derived from the vault's master key); `config.toml` holds only settings. A
@@ -788,6 +806,11 @@ mistarcs account reauth <name>     # OAuth: sign in again (revoked or expired ac
 mistarcs account set <name> size=50G jurisdiction=SE   # change options; size= removes one
 mistarcs account remove <name>     # the node and its secrets
 ```
+
+Before it asks anything, the assistant recommends an account used only for
+MistARCs and asks you to know its quota (entered as `size`); in privacy mode it
+adds a note for accounts in daily or decoy use (see "Before adding storage"
+above).
 
 The assistant follows the plugin's manifest: it asks for the options a user
 has to give (secret ones hidden, defaults in brackets; tuning options are left

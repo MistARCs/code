@@ -26,6 +26,12 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             let mut store = if inline { None } else { Some(ctx.secret_store()?) };
             let existing: Vec<String> = ctx.nodes()?.names().cloned().collect();
             let o = accounts::Overrides { auth_url, token_url, open_browser: !no_browser };
+            if !ctx.json && !ctx.quiet {
+                eprintln!("{}", accounts::DEDICATED_HINT);
+                if ctx.mode == Mode::Privacy {
+                    eprintln!("{}", accounts::PRIVACY_SHARED_HINT);
+                }
+            }
             let acc = accounts::assistant(&manifest, name, &existing, &options, &ctx.proxy(), &o).await?;
             // build it with the real values before anything is written
             let mut resolved: BTreeMap<String, String> = acc.options.iter().cloned().collect();
