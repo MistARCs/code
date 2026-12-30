@@ -124,7 +124,8 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 if rows.iter().any(|r| r["jurisdiction_guessed"].as_bool().unwrap_or(false)) {
                     s.push_str("\n(a guessed jurisdiction is marked \"?\"; set jurisdiction= to confirm)");
                 }
-                for (n, d) in &engine.catalog.tree().settings.down {
+                // only nodes that still exist (an old entry may be left from a removed one)
+                for (n, d) in engine.catalog.tree().settings.down.iter().filter(|(n, _)| set.contains(n)) {
                     s.push_str(&format!("\n{n}: down since {}, last asked {} ({})", local_time(d.since_unix), local_time(d.checked_unix), d.error));
                 }
                 s
