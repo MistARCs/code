@@ -7,7 +7,10 @@
 //! throughput of that direction.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// tokio's clock: the same as the system's in use, virtual (exact) in tests
+use tokio::time::Instant;
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -262,7 +265,7 @@ mod tests {
         assert_eq!(levels(0), [1]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn finds_where_more_connections_stop_helping() {
         // the server works on 4 requests at once: 8 brings nothing more
         let b = limited(4, None);
@@ -272,7 +275,7 @@ mod tests {
         assert!(b.data.lock().unwrap().is_empty(), "test objects are deleted");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn uploads_and_downloads_learn_their_own_number() {
         // writes: 2 at once, reads: 8 at once
         let b = limited_split(2, 8, None);
@@ -316,7 +319,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_objects_are_deleted_one_by_one_when_the_batch_fails() {
         let inner = limited(4, None);
         let b = Arc::new(BatchFails { inner: inner.clone(), single_fails: false });
@@ -332,7 +335,7 @@ mod tests {
         assert!(e.contains("could not be deleted") && e.contains("mailbox busy") && e.contains("orphans --delete"), "{e}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stops_at_throttling() {
         // more than 2 requests at once are refused (HTTP 429)
         let b = limited(16, Some(2));
