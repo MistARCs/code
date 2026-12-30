@@ -32,7 +32,7 @@ use mistarcs_backends::transformed::{Transform, Transformed};
 use mistarcs_backends::{Options, ProxyConfig, StorageClass};
 use mistarcs_core::Backend;
 use mistarcs_plugin_sdk::{Need, Role};
-pub use mistarcs_plugin_sdk::{Auth, Binding, Class, FactorTraits, FactorUse, Manifest, Provider};
+pub use mistarcs_plugin_sdk::{Auth, Binding, Class, FactorTraits, FactorUse, Manifest, OptionSpec, Provider};
 
 pub use native::{NATIVE_LOADER, NativePlugin, file_hash, is_library};
 pub use wasm::WasmPlugin;

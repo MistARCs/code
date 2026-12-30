@@ -477,6 +477,10 @@ pub(crate) enum SlotCmd {
 pub(crate) enum PluginsCmd {
     /// Show the plugins found: official (installed with MistARCs) and your own
     List,
+    /// Show what a storage plugin does and all its options (also those
+    /// account add does not ask for), and the options every node may have
+    /// (plugins info onedrive)
+    Info { kind: String },
     /// Activate one of your own plugins (a file in your plugin folder, or a
     /// path: the file is copied there). Your own plugins are not official:
     /// you use them at your own risk.

@@ -35,8 +35,8 @@ the program itself contains none. Install only the ones you use.
 | `sftp`     | professional | SSH/SFTP (russh, pure Rust)                 | needs `host_key`; no system `ssh` needed |
 | `webdav`   | professional | WebDAV                                      | Nextcloud, ownCloud, ... |
 | `smb`      | professional | SMB 3.1.1 (own client, no mount)            | Samba, Windows, NAS; signed, encrypted (AES-GCM) where the share demands it |
-| `onedrive` | consumer     | Microsoft Graph                             | OAuth refresh token required |
-| `gdrive`   | consumer     | Google Drive API v3                         | OAuth refresh token required |
+| `onedrive` | consumer     | Microsoft Graph                             | OAuth refresh token required; `delete = permanent` (default) or `trash` |
+| `gdrive`   | consumer     | Google Drive API v3                         | OAuth refresh token required; `delete = permanent` (default) or `trash` |
 | `dropbox`  | consumer     | Dropbox API v2                              | OAuth refresh token required |
 | `imap`     | consumer     | fragment = mail, base64 text in the body    | `tls = implicit` (993), `starttls` or `none` (143); password or OAuth (XOAUTH2, e.g. Outlook.com); default 1 connection, max 16 MiB per fragment |
 | `telegram` | experimental | fragment = bot document in a chat           | no listing, default max 20 MB per fragment |
@@ -752,7 +752,8 @@ mistarcs node add disk1 --kind local --opt path=D:/mistarcs/disk1
   manifest; `imap`, `gdrive` and `onedrive` do. Without it MistARCs deletes one
   by one, so older plugins keep working.
 - **Hints:** a plugin that declares `hints` returns, besides the locator, a
-  hint from storing an object (Google Drive: the file id). The catalog keeps it
+  hint from storing an object (Google Drive: the file id; OneDrive: the item
+  id, which deleting for good needs). The catalog keeps it
   next to the locator and hands it back when the fragment is read, checked or
   deleted, so the plugin needs no lookup by name; fragments without a hint are
   looked up as before. Reached through the `call` operations `put_hinted`,
@@ -845,6 +846,7 @@ mistarcs account list
 mistarcs account test <name>
 mistarcs account reauth <name>     # OAuth: sign in again (revoked or expired access)
 mistarcs account set <name> size=50G jurisdiction=SE   # change options; size= removes one
+mistarcs plugins info <kind>       # all options of a plugin (also those not asked for) and of every node
 mistarcs account remove <name>     # the node and its secrets
 ```
 
@@ -866,6 +868,14 @@ nothing.
   where the fragments lie (bucket, host, path, root …) cannot be changed: the
   stored fragments would not be found any more; add a new account and move
   the fragments there instead.
+- **Deleting at Google Drive and OneDrive:** fragments MistARCs deletes are
+  gone for good (`delete = permanent`, the default): Drive `files.delete`,
+  OneDrive `permanentDelete`. MistARCs keeps its own trash (`settings trash`),
+  so a second one at the provider would only hold space and count against the
+  quota. `account set <name> delete=trash` moves them to the provider's trash
+  instead (Drive empties it after 30 days). Fragments stored before this
+  version are found by path at OneDrive. What already lies in a provider's
+  trash has to be emptied there by hand.
 - **Sign-in without a browser on this machine:** Google Drive and OneDrive use
   the device code: the assistant shows an address and a code; open it on any
   device (phone, another computer) and sign in there. Dropbox shows a code

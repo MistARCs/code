@@ -116,6 +116,17 @@ struct Gdrive {
     files: Mutex<HashMap<String, String>>,
     max_object_size: Option<u64>,
     streams: u32,
+    /// `delete = permanent` (default): files.delete; `trash`: into the Drive trash
+    permanent: bool,
+}
+
+/// `delete`: permanent (default) or trash.
+fn permanent_delete(v: Option<&str>) -> Result<bool> {
+    match v.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("permanent") => Ok(true),
+        Some("trash") => Ok(false),
+        Some(other) => Err(Error::msg(format!("delete must be permanent or trash, not '{other}'"))),
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -272,6 +283,16 @@ fn parse<T: DeserializeOwned>(resp: &HttpResponse, what: &str) -> Result<T> {
 }
 
 impl Gdrive {
+    /// Removes a file by id: for good (files.delete) or into the trash.
+    fn remove(&self, id: &str) -> Result<HttpResponse> {
+        let url = format!("{}/drive/v3/files/{}?supportsAllDrives=true", self.api, enc(id));
+        if self.permanent {
+            self.call("DELETE", &url, &[], &[])
+        } else {
+            self.call("PATCH", &url, &[("Content-Type", "application/json")], br#"{"trashed":true}"#)
+        }
+    }
+
     /// A valid access token. `stale` is one the API just rejected: it is
     /// replaced unless another thread has done so already.
     fn token(&self, stale: Option<&str>) -> Result<String> {
@@ -590,6 +611,8 @@ impl StorageConnector for Gdrive {
             .option("max_object_size", &["advanced"], "largest fragment in bytes (empty: no limit)")
             .option("streams", &["advanced"], "parallel requests")
             .default_value("4")
+            .option("delete", &["advanced"], "permanent: deleted fragments are gone at once; trash: they go to the Drive trash first (and count against the quota until it is emptied)")
+            .default_value("permanent")
             .option("api_url", &["advanced"], "Drive API base, for tests")
             .default_value("https://www.googleapis.com")
             .option("token_url", &["advanced"], "OAuth token endpoint, for tests")
@@ -667,6 +690,7 @@ impl StorageConnector for Gdrive {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4u32)
                 .max(1),
+            permanent: permanent_delete(get("delete").as_deref())?,
         };
         // Resolve (and if needed create) the storage folder now. As WASM, a
         // node is served by several instances, each with its own folder lock;
@@ -763,8 +787,7 @@ impl StorageConnector for Gdrive {
     fn delete_hinted(&self, locator: &str, hint: Option<&str>) -> Result<()> {
         check_name(locator)?;
         let Some(id) = hint else { return self.delete(locator) };
-        let url = format!("{}/drive/v3/files/{}?supportsAllDrives=true", self.api, enc(id));
-        let resp = self.call("PATCH", &url, &[("Content-Type", "application/json")], br#"{"trashed":true}"#)?;
+        let resp = self.remove(id)?;
         lock(&self.files).remove(locator);
         match resp.status {
             200..=299 | 404 => Ok(()),
@@ -808,18 +831,7 @@ impl StorageConnector for Gdrive {
             let Some(id) = self.file_id(locator, fresh)? else {
                 return Ok(());
             };
-            // trash, as OpenDAL does: Drive empties it after 30 days
-            let url = format!(
-                "{}/drive/v3/files/{}?supportsAllDrives=true",
-                self.api,
-                enc(&id)
-            );
-            let resp = self.call(
-                "PATCH",
-                &url,
-                &[("Content-Type", "application/json")],
-                br#"{"trashed":true}"#,
-            )?;
+            let resp = self.remove(&id)?;
             lock(&self.files).remove(locator);
             match resp.status {
                 200..=299 => return Ok(()),
@@ -963,11 +975,15 @@ impl Gdrive {
         const BOUNDARY: &str = "mistarcs_batch_7b1d2e";
         let mut body = String::new();
         for (i, (_, id)) in files.iter().enumerate() {
-            body.push_str(&format!(
-                "--{BOUNDARY}\r\nContent-Type: application/http\r\nContent-ID: <{i}>\r\n\r\n\
-                 PATCH /drive/v3/files/{}?supportsAllDrives=true HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{{\"trashed\":true}}\r\n",
-                enc(id)
-            ));
+            let call = if self.permanent {
+                format!("DELETE /drive/v3/files/{}?supportsAllDrives=true HTTP/1.1\r\n\r\n", enc(id))
+            } else {
+                format!(
+                    "PATCH /drive/v3/files/{}?supportsAllDrives=true HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{{\"trashed\":true}}\r\n",
+                    enc(id)
+                )
+            };
+            body.push_str(&format!("--{BOUNDARY}\r\nContent-Type: application/http\r\nContent-ID: <{i}>\r\n\r\n{call}"));
         }
         body.push_str(&format!("--{BOUNDARY}--\r\n"));
         let ctype = format!("multipart/mixed; boundary={BOUNDARY}");
@@ -981,7 +997,7 @@ impl Gdrive {
             .enumerate()
             .filter_map(|(i, (l, _))| match statuses.get(&i) {
                 Some(200..=299) | Some(404) => None,
-                Some(code) => Some((l.clone(), format!("Google Drive: trashing failed (HTTP {code})"))),
+                Some(code) => Some((l.clone(), format!("Google Drive: delete failed (HTTP {code})"))),
                 None => Some((l.clone(), "Google Drive: no answer for this file in the batch".to_string())),
             })
             .collect())

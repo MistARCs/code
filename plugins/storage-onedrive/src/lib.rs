@@ -104,6 +104,32 @@ struct OneDrive {
     session: Mutex<Session>,
     max_object_size: Option<u64>,
     streams: u32,
+    /// `delete = permanent` (default): permanentDelete; `trash`: into the recycle bin
+    permanent: bool,
+}
+
+/// `delete`: permanent (default) or trash.
+fn permanent_delete(v: Option<&str>) -> Result<bool> {
+    match v.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("permanent") => Ok(true),
+        Some("trash") => Ok(false),
+        Some(other) => Err(Error::msg(format!("delete must be permanent or trash, not '{other}'"))),
+    }
+}
+
+/// `permanentDelete` of an item, relative to the API version.
+fn permanent_delete_path(id: &str) -> String {
+    format!("/me/drive/items/{}/permanentDelete", encode_path(id))
+}
+
+#[derive(Deserialize)]
+struct ItemId {
+    id: String,
+}
+
+/// The item id in an upload answer (the stored DriveItem).
+fn uploaded_id(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<ItemId>(body).ok().map(|i| i.id).filter(|i| !i.is_empty())
 }
 
 /// Keys are GUIDs from the engine (same rule as the built-in connectors).
@@ -156,6 +182,8 @@ struct BatchAnswer {
 struct BatchItem {
     id: String,
     status: u16,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
 }
 
 /// The first page of the root folder's children, as OpenDAL lists it.
@@ -282,12 +310,92 @@ impl OneDrive {
     fn item(&self, key: &str) -> String {
         item_url(&self.api, &self.root, key)
     }
+
+    /// The id of the item at `key`, or None if there is none.
+    fn item_id(&self, key: &str) -> Result<Option<String>> {
+        let r = self.send("GET", &format!("{}?$select=id", self.item(key)), &[], &[])?;
+        match r.status {
+            200 => Ok(uploaded_id(&r.body)),
+            404 => Ok(None),
+            _ => Err(fail("stat", &r)),
+        }
+    }
+
+    /// One `$batch` round trip: (status, body) per request id.
+    fn batch(&self, requests: Vec<serde_json::Value>) -> Result<std::collections::HashMap<String, (u16, Option<serde_json::Value>)>> {
+        let body = serde_json::json!({ "requests": requests }).to_string();
+        let r = self.send("POST", &format!("{}/$batch", self.api), &[("Content-Type", "application/json")], body.as_bytes())?;
+        if !r.is_success() {
+            return Err(fail("batch", &r));
+        }
+        let a: BatchAnswer = serde_json::from_slice(&r.body).map_err(|e| Error::msg(format!("OneDrive: unreadable batch answer: {e}")))?;
+        Ok(a.responses.into_iter().map(|i| (i.id, (i.status, i.body))).collect())
+    }
+
+    /// Deletes for good: item ids from the hints, the others looked up by
+    /// path (one batch), then permanentDelete (one batch per 20).
+    fn delete_many_for_good(&self, targets: &[Target]) -> Vec<(String, String)> {
+        let mut failed = Vec::new();
+        for chunk in targets.chunks(BATCH_MAX) {
+            if let Some(e) = chunk.iter().find_map(|t| check_key(&t.locator).err()) {
+                failed.extend(chunk.iter().map(|t| (t.locator.clone(), e.to_string())));
+                continue;
+            }
+            // ids: from the hints, or looked up by path
+            let mut ids: Vec<Option<String>> = chunk.iter().map(|t| t.hint.clone()).collect();
+            let missing: Vec<serde_json::Value> = chunk
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| ids[*i].is_none())
+                .map(|(i, t)| serde_json::json!({ "id": i.to_string(), "method": "GET", "url": format!("{}?$select=id", item_path(&self.root, &t.locator)) }))
+                .collect();
+            if !missing.is_empty() {
+                match self.batch(missing) {
+                    Ok(answers) => {
+                        for (i, id) in ids.iter_mut().enumerate() {
+                            if id.is_none()
+                                && let Some((200, Some(body))) = answers.get(&i.to_string())
+                            {
+                                *id = body["id"].as_str().map(String::from);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed.extend(chunk.iter().filter(|t| t.hint.is_none()).map(|t| (t.locator.clone(), e.to_string())));
+                    }
+                }
+            }
+            // what has no id is gone already (or its lookup failed above)
+            let deletes: Vec<serde_json::Value> = ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| id.as_ref().map(|id| serde_json::json!({ "id": i.to_string(), "method": "POST", "url": permanent_delete_path(id) })))
+                .collect();
+            if deletes.is_empty() {
+                continue;
+            }
+            match self.batch(deletes) {
+                Ok(answers) => {
+                    for (i, t) in chunk.iter().enumerate().filter(|(i, _)| ids[*i].is_some()) {
+                        match answers.get(&i.to_string()).map(|(s, _)| *s) {
+                            Some(200..=299) | Some(404) => {}
+                            Some(code) => failed.push((t.locator.clone(), format!("OneDrive: permanent delete failed (HTTP {code})"))),
+                            None => failed.push((t.locator.clone(), "OneDrive: no answer for this file in the batch".to_string())),
+                        }
+                    }
+                }
+                Err(e) => failed.extend(chunk.iter().enumerate().filter(|(i, _)| ids[*i].is_some()).map(|(_, t)| (t.locator.clone(), e.to_string()))),
+            }
+        }
+        failed
+    }
 }
 
 impl StorageConnector for OneDrive {
     fn manifest() -> Manifest {
         Manifest::new("onedrive", "OneDrive (Microsoft Graph)", env!("CARGO_PKG_VERSION"), Class::Consumer)
             .batch_delete()
+            .hints()
             .auth(mistarcs_plugin_sdk::Auth::OauthDevice {
                 device_url: "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode".into(),
                 token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(),
@@ -308,6 +416,8 @@ impl StorageConnector for OneDrive {
             .option("max_object_size", &["advanced"], "largest fragment in bytes (empty: no limit)")
             .option("streams", &["advanced"], "parallel requests")
             .default_value("4")
+            .option("delete", &["advanced"], "permanent: deleted fragments are gone at once; trash: they go to the OneDrive recycle bin first")
+            .default_value("permanent")
             .option("api_url", &["advanced"], "Graph API base, for tests")
             .default_value("https://graph.microsoft.com/v1.0")
             .option("token_url", &["advanced"], "OAuth token endpoint, for tests")
@@ -348,6 +458,7 @@ impl StorageConnector for OneDrive {
             session: Mutex::new(session),
             max_object_size: size("max_object_size")?,
             streams: size("streams")?.unwrap_or(4).clamp(1, 64) as u32,
+            permanent: permanent_delete(get("delete").as_deref())?,
         })
     }
 
@@ -356,12 +467,17 @@ impl StorageConnector for OneDrive {
     }
 
     fn put(&self, key: &str, data: &[u8]) -> Result<String> {
+        self.put_hinted(key, data).map(|(l, _)| l)
+    }
+
+    /// Uploads and keeps the item id as hint: deleting for good needs it.
+    fn put_hinted(&self, key: &str, data: &[u8]) -> Result<(String, Option<String>)> {
         check_key(key)?;
         let item = self.item(key);
         if data.len() <= MAX_SIMPLE {
             let url = format!("{item}:/content?@microsoft.graph.conflictBehavior=replace&{SELECT}");
             let r = self.send("PUT", &url, &[("Content-Type", mistarcs_plugin_sdk::util::content_type(key))], data)?;
-            return if matches!(r.status, 200 | 201) { Ok(key.into()) } else { Err(fail("upload", &r)) };
+            return if matches!(r.status, 200 | 201) { Ok((key.into(), uploaded_id(&r.body))) } else { Err(fail("upload", &r)) };
         }
         let body = serde_json::json!({ "item": { "@microsoft.graph.conflictBehavior": "replace", "name": key } }).to_string();
         let r = self.send("POST", &format!("{item}:/createUploadSession"), &[("Content-Type", "application/json")], body.as_bytes())?;
@@ -369,6 +485,7 @@ impl StorageConnector for OneDrive {
             return Err(fail("upload session", &r));
         }
         let session: UploadSession = serde_json::from_slice(&r.body).map_err(|_| Error::msg("OneDrive upload session: invalid response"))?;
+        let mut id = None;
         for (start, end) in chunk_plan(data.len()) {
             let range = format!("bytes {start}-{end}/{}", data.len());
             // the upload URL is pre-authenticated: Graph wants no bearer token there
@@ -376,8 +493,42 @@ impl StorageConnector for OneDrive {
             if !matches!(r.status, 200..=202) {
                 return Err(fail("chunk upload", &r));
             }
+            // the last chunk answers with the stored item
+            if matches!(r.status, 200 | 201) {
+                id = uploaded_id(&r.body);
+            }
         }
-        Ok(key.into())
+        Ok((key.into(), id))
+    }
+
+    fn get_hinted(&self, locator: &str, _hint: Option<&str>) -> Result<Vec<u8>> {
+        self.get(locator)
+    }
+
+    fn exists_hinted(&self, locator: &str, _hint: Option<&str>) -> Result<bool> {
+        self.exists(locator)
+    }
+
+    /// Deletes for good with the item id (the hint, or looked up by path),
+    /// or into the recycle bin with `delete = trash`.
+    fn delete_hinted(&self, locator: &str, hint: Option<&str>) -> Result<()> {
+        check_key(locator)?;
+        if !self.permanent {
+            let r = self.send("DELETE", &self.item(locator), &[], &[])?;
+            return if r.is_success() || r.status == 404 { Ok(()) } else { Err(fail("delete", &r)) };
+        }
+        let id = match hint {
+            Some(id) => id.to_string(),
+            None => match self.item_id(locator)? {
+                Some(id) => id,
+                None => return Ok(()), // gone already
+            },
+        };
+        let r = self.send("POST", &format!("{}{}", self.api, permanent_delete_path(&id)), &[], &[])?;
+        match r.status {
+            200..=299 | 404 => Ok(()),
+            _ => Err(fail("permanent delete", &r)),
+        }
     }
 
     fn get(&self, locator: &str) -> Result<Vec<u8>> {
@@ -411,14 +562,16 @@ impl StorageConnector for OneDrive {
     }
 
     fn delete(&self, locator: &str) -> Result<()> {
-        check_key(locator)?;
-        let r = self.send("DELETE", &self.item(locator), &[], &[])?;
-        if r.is_success() || r.status == 404 { Ok(()) } else { Err(fail("delete", &r)) }
+        self.delete_hinted(locator, None)
     }
 
-    /// Deletes with `$batch`: up to 20 DELETE requests in one round trip.
+    /// Deletes with `$batch`: up to 20 requests in one round trip; for good
+    /// (permanentDelete by item id) unless `delete = trash`.
     fn delete_many(&self, targets: &[Target]) -> Vec<(String, String)> {
-        // name-based: no hints
+        if self.permanent {
+            return self.delete_many_for_good(targets);
+        }
+        // into the recycle bin: by path
         let locators: Vec<String> = targets.iter().map(|t| t.locator.clone()).collect();
         let locators = &locators[..];
         let mut failed = Vec::new();
@@ -494,6 +647,18 @@ export_storage_plugin!(OneDrive);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_option_and_item_ids() {
+        assert!(permanent_delete(None).unwrap());
+        assert!(permanent_delete(Some("permanent")).unwrap());
+        assert!(!permanent_delete(Some("trash")).unwrap());
+        assert!(permanent_delete(Some("shred")).is_err());
+        // personal item ids contain "!", which a URL path may carry as it is
+        assert_eq!(permanent_delete_path("ABC!123"), "/me/drive/items/ABC!123/permanentDelete");
+        assert_eq!(uploaded_id(br#"{"id":"0123ABC!45","name":"k"}"#).as_deref(), Some("0123ABC!45"));
+        assert_eq!(uploaded_id(b"{}"), None);
+    }
 
     #[test]
     fn quota_from_the_drive() {
