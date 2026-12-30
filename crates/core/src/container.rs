@@ -43,6 +43,8 @@ use crate::backend::{Backend, Capabilities, Stored, Target};
 pub const DEFAULT_CAPACITY: usize = 4 * 1024 * 1024;
 /// How long an open container waits for more fragments before it is written.
 pub const LINGER: Duration = Duration::from_millis(100);
+/// Privacy mode: a container is written after a random wait of up to this.
+pub const JITTER: Duration = Duration::from_millis(250);
 /// Containers kept in memory for reading (neighbouring fragments of a file
 /// often share one).
 const CACHE: usize = 4;
@@ -120,6 +122,9 @@ struct State {
 pub struct ContainerBackend {
     inner: Arc<dyn Backend>,
     capacity: usize,
+    /// a random wait of up to this before a container is written, so the
+    /// times of the writes do not follow a pattern
+    jitter: Duration,
     state: Arc<Mutex<State>>,
     cache: Mutex<VecDeque<(String, Bytes)>>,
     rewrites: Arc<Mutex<Vec<Rewrite>>>,
@@ -134,6 +139,7 @@ impl ContainerBackend {
         Self {
             inner,
             capacity,
+            jitter: Duration::ZERO,
             state: Arc::new(Mutex::new(State { open: None, next_generation: 1, seed: None })),
             cache: Mutex::new(VecDeque::new()),
             rewrites: Arc::new(Mutex::new(Vec::new())),
@@ -142,6 +148,21 @@ impl ContainerBackend {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Waits a random time of up to `jitter` before every container write.
+    pub fn with_jitter(mut self, jitter: Duration) -> Self {
+        self.jitter = jitter;
+        self
+    }
+
+    /// A random wait of up to `jitter`.
+    async fn wait_random(jitter: Duration) {
+        if jitter.is_zero() {
+            return;
+        }
+        let r = u64::from_le_bytes(crate::crypto::random_bytes::<8>());
+        tokio::time::sleep(Duration::from_millis(r % (jitter.as_millis() as u64 + 1))).await;
     }
 
     /// The next fragments go into this partly used container (see the module
@@ -292,13 +313,18 @@ impl Backend for ContainerBackend {
             (full, open.generation)
         };
         if let Some(full) = full {
-            tokio::spawn(Self::seal(self.inner.clone(), self.capacity, full, self.rewrites.clone()));
+            let (inner, capacity, rewrites, jitter) = (self.inner.clone(), self.capacity, self.rewrites.clone(), self.jitter);
+            tokio::spawn(async move {
+                Self::wait_random(jitter).await;
+                Self::seal(inner, capacity, full, rewrites).await
+            });
         }
         // nothing more within LINGER: written as it is
-        let (inner, capacity, state, rewrites) = (self.inner.clone(), self.capacity, self.state.clone(), self.rewrites.clone());
+        let (inner, capacity, state, rewrites, jitter) = (self.inner.clone(), self.capacity, self.state.clone(), self.rewrites.clone(), self.jitter);
         tokio::spawn(async move {
             tokio::time::sleep(LINGER).await;
             if let Some(open) = Self::take(&state, Some(linger)) {
+                Self::wait_random(jitter).await;
                 Self::seal(inner, capacity, open, rewrites).await;
             }
         });
@@ -428,6 +454,22 @@ mod tests {
 
     fn blob(n: usize, seed: u8) -> Bytes {
         Bytes::from((0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect::<Vec<u8>>())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_jitter_containers_are_written_after_a_random_wait() {
+        let mem = Arc::new(Mem::default());
+        let c = Arc::new(ContainerBackend::new(mem.clone(), 1000).with_jitter(Duration::from_millis(250)));
+        let started = tokio::time::Instant::now();
+        let puts = (0..3u8).map(|i| {
+            let c = c.clone();
+            tokio::spawn(async move { c.put_hinted("ignored", blob(400, i)).await.unwrap() })
+        });
+        let stored: Vec<Stored> = futures::future::join_all(puts).await.into_iter().map(|r| r.unwrap()).collect();
+        assert!(started.elapsed() <= LINGER + Duration::from_millis(250) + Duration::from_millis(5), "at most linger + jitter");
+        for (i, s) in stored.iter().enumerate() {
+            assert_eq!(c.get(&s.locator).await.unwrap(), blob(400, i as u8));
+        }
     }
 
     #[tokio::test(start_paused = true)]

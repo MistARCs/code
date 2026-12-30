@@ -411,8 +411,10 @@ A storage sees neither file sizes nor where one fragment ends; a fragment is
 container is written. The data key of a file is kept only in the (encrypted)
 catalog, not in the fragment headers, so removing a file makes it unreadable
 at once; its container goes when no file refers to it any more. The
-wandering database and node tests stay plain objects. Data stored before
-containers stays readable.
+wandering database is stored as plain objects too, but every one of its
+fragments is filled up to the container size (inside the encryption), so it
+cannot be told apart from a container. Node tests stay plain. Data stored
+before containers stays readable.
 
 - **Filling:** a new file first fills the fullest container its fragments
   still fit into; only then a new one starts. The catalog knows every live
@@ -428,6 +430,10 @@ containers stays readable.
   `rm`, `trash empty` and `health` suggest `mistarcs defrag`: it packs the
   live pieces of partly used containers into full ones, in a random order,
   and deletes the old containers (`--node NAME` for one storage).
+- **Order and timing:** an upload sends its segments in a random order (the
+  same on every storage, so encoded segments are still shared in RAM), and
+  every container is written after a random wait of up to 250 ms, so neither
+  the order nor the rhythm of the stored objects follows the file.
 - **Decoy containers (chaff):** `settings containers.chaff PERCENT` (default
   0: none) mixes containers of pure random bytes into every upload, at random
   places, so the number and the times of the real containers cannot be read

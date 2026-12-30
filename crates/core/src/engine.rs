@@ -193,6 +193,9 @@ pub struct EngineOptions {
     /// (wrapped) in its fragment headers, so removing a file from the catalog
     /// makes its fragments unreadable at once, also inside containers.
     pub keys_only_in_catalog: bool,
+    /// Privacy mode: an upload sends its segments in a random order, so the
+    /// order of the stored objects says nothing about the file.
+    pub mix_order: bool,
 }
 
 impl Default for EngineOptions {
@@ -206,6 +209,7 @@ impl Default for EngineOptions {
             hedge_factor: 2.5,
             hedge_min: Duration::from_millis(1500),
             keys_only_in_catalog: false,
+            mix_order: false,
         }
     }
 }
@@ -912,8 +916,14 @@ impl Engine {
 
         // one queue per storage, in segment order: no storage waits for another;
         // the encoded segments are shared in RAM as long as the budget allows
+        // privacy mode: the segments in a random order (the same on every
+        // storage, so the encoded segments are still shared in RAM)
+        let mut order: Vec<u32> = (0..segment_count).collect();
+        if self.options.mix_order {
+            shuffle(&mut order)?;
+        }
         let mut jobs: Vec<(String, Job)> =
-            (0..segment_count).flat_map(|seg| nodes.iter().enumerate().map(move |(i, node)| (node.name.clone(), Job::Fragment(seg, i)))).collect();
+            order.iter().flat_map(|&seg| nodes.iter().enumerate().map(move |(i, node)| (node.name.clone(), Job::Fragment(seg, i)))).collect();
         // privacy mode: decoy containers mixed in at random places
         let decoys = self.decoy_plan(&nodes, segment_count, segment_size, k);
         for (name, count) in &decoys {
@@ -2619,6 +2629,61 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mistarcs-test-{name}-{}", Uuid::new_v4()));
         std::fs::write(&path, &data).unwrap();
         (path, data)
+    }
+
+    /// A storage that keeps what it gets in the order it got it.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<Bytes>>);
+
+    #[async_trait::async_trait]
+    impl Backend for Recorder {
+        fn kind(&self) -> &'static str {
+            "recorder"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: false, max_concurrency: 1, batch_delete: false }
+        }
+        async fn put(&self, _key: &str, data: Bytes) -> Result<String> {
+            let mut v = self.0.lock().unwrap();
+            v.push(data);
+            Ok((v.len() - 1).to_string())
+        }
+        async fn get(&self, locator: &str) -> Result<Bytes> {
+            let i: usize = locator.parse()?;
+            self.0.lock().unwrap().get(i).cloned().context("not stored")
+        }
+        async fn exists(&self, locator: &str) -> Result<bool> {
+            Ok(locator.parse::<usize>().is_ok_and(|i| i < self.0.lock().unwrap().len()))
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn with_mixed_order_segments_are_stored_in_a_random_order() {
+        let recorders: Vec<Arc<Recorder>> = (0..2).map(|_| Arc::new(Recorder::default())).collect();
+        let nodes: Vec<(String, Arc<dyn Backend>)> = recorders.iter().enumerate().map(|(i, r)| (format!("n{i}"), r.clone() as Arc<dyn Backend>)).collect();
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, mix_order: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        let keys = Arc::new(Keys::from_master(random_key()));
+        e.set_keys(keys.clone());
+        let names: Vec<String> = vec!["n0".into(), "n1".into()];
+        let (path, data) = temp_file("mixed", 24 * 64 * 1024);
+        e.put_file(&path, "/m.bin", &names, 1, false).await.unwrap();
+        // the segment of every stored object, in the order they arrived
+        let order: Vec<u32> = recorders[0]
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| crate::format::parse_fragment(&keys.header, raw).unwrap().0.segment_index)
+            .collect();
+        assert_eq!(order.len(), 24);
+        assert_ne!(order, (0..24).collect::<Vec<u32>>(), "not in file order");
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/m.bin", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
     }
 
     #[tokio::test]
