@@ -430,6 +430,10 @@ before containers stays readable.
   `rm`, `trash empty` and `health` suggest `mistarcs defrag`: it packs the
   live pieces of partly used containers into full ones, in a random order,
   and deletes the old containers (`--node NAME` for one storage).
+- **Order and timing:** an upload sends its segments in a random order (the
+  same on every storage, so encoded segments are still shared in RAM), and
+  every container is written after a random wait of up to 250 ms, so neither
+  the order nor the rhythm of the stored objects follows the file.
 - Still to come: mixed upload order, chaff and the database in size
   classes. `repair --replace` and `move-fragments` leave the old containers
   behind; `orphans --delete` removes them.
