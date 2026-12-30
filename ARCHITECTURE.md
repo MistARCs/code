@@ -353,10 +353,13 @@ In privacy mode the database lives **on a stick** while the user works, and
   without the database part.
 - **Working:** the database is held in RAM. After every command that changes
   it, it is written to the stick: write `<file>.new`, flush, keep the
-  previous file as `<file>.prev`, rename `.new` into place. At start a missing
-  or damaged file falls back to the newest valid of `.new` / file / `.prev`.
-  A crash loses at most the command that was running (data fragments are
-  stored before the catalog points to them, as today).
+  previous file as `<file>.prev`, rename `.new` into place, read it back.
+  Once it reads back correctly, `.prev` is overwritten with random bytes
+  (same length, flushed) and deleted, so no older generation stays on the
+  stick between two commands. At start a missing or damaged file falls back
+  to the newest valid of `.new` / file / `.prev` (only an interrupted write
+  leaves those). A crash loses at most the command that was running (data
+  fragments are stored before the catalog points to them, as today).
 - **No database traffic while working:** uploads carry only data
   containers. The in-use marker and the generation check are not needed per
   command: a stick sits in one device at a time.
@@ -407,9 +410,11 @@ Y").
   stick (or overwriting it) may leave encrypted remains in blocks the stick
   moved internally. They are encrypted like the file itself.
 - **Shredding by deletion:** a removed file is unreadable once no catalog
-  holds its key. On the stick the previous generation (`.prev`) still holds
-  it until the next write; `rm` should therefore write twice (or wipe
-  `.prev`), so that "removed" means "key gone" as today.
+  holds its key. The previous generation (`.prev`) would still hold it, so it
+  is overwritten with random bytes and deleted right after every successful
+  write (see "Working"); "removed" means "key gone" as today. Like every
+  overwrite on flash this is best effort: a stick may keep moved blocks, which
+  are encrypted.
 - **Stick pulled during a session:** writes fail; the tool keeps the database
   in RAM, refuses further changes, and asks for the stick (or `db store`).
 - **Tails:** a separate stick, or Tails' encrypted Persistent Storage.
