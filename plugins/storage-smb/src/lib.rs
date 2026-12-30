@@ -218,6 +218,26 @@ impl StorageConnector for Smb {
         self.with(|c| self.remove(c, locator))
     }
 
+    /// The size of the share's volume (the root folder, or the share itself
+    /// while nothing is stored yet).
+    fn quota(&self) -> Result<Option<Quota>> {
+        self.with(|c| {
+            let access = smb::FILE_READ_ATTRIBUTES | smb::SYNCHRONIZE;
+            let (id, _) = match c.create(&self.root, access, 0, smb::FILE_OPEN, smb::FILE_DIRECTORY_FILE) {
+                Ok(v) => v,
+                Err(s) if matches!(s.0, smb::STATUS_OBJECT_NAME_NOT_FOUND | smb::STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    c.create("", access, 0, smb::FILE_OPEN, smb::FILE_DIRECTORY_FILE).map_err(|s| status("share", s))?
+                }
+                Err(s) => return Err(status("root folder", s)),
+            };
+            let size = c.fs_size(&id);
+            let closed = c.close(&id);
+            let (total, free) = size?;
+            closed?;
+            Ok(Some(Quota { total: Some(total), used: None, free: Some(free) }))
+        })
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         self.with(|c| {
             let access = smb::FILE_READ_DATA | smb::FILE_READ_ATTRIBUTES | smb::SYNCHRONIZE;

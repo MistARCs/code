@@ -27,6 +27,7 @@ const CLOSE: u16 = 0x0006;
 const READ: u16 = 0x0008;
 const WRITE: u16 = 0x0009;
 const QUERY_DIRECTORY: u16 = 0x000e;
+const QUERY_INFO: u16 = 0x0010;
 
 // status codes
 pub const STATUS_SUCCESS: u32 = 0;
@@ -701,6 +702,30 @@ impl Conn {
         Ok(())
     }
 
+    /// Total and free bytes of the volume an open file or directory lies on
+    /// (FileFsFullSizeInformation; free = what this user may still use).
+    pub fn fs_size(&mut self, id: &[u8; 16]) -> Result<(u64, u64)> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&41u16.to_le_bytes());
+        b.push(0x02); // SMB2_0_INFO_FILESYSTEM
+        b.push(0x07); // FileFsFullSizeInformation
+        b.extend_from_slice(&64u32.to_le_bytes()); // output buffer length
+        b.extend_from_slice(&0u16.to_le_bytes()); // input buffer offset
+        b.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        b.extend_from_slice(&0u32.to_le_bytes()); // input buffer length
+        b.extend_from_slice(&0u32.to_le_bytes()); // additional information
+        b.extend_from_slice(&0u32.to_le_bytes()); // flags
+        b.extend_from_slice(id);
+        b.push(0); // the one-byte buffer of a 41-byte structure
+        let r = self.call(QUERY_INFO, &b, 1)?;
+        if r.status != STATUS_SUCCESS {
+            return Err(Error::msg(format!("SMB volume size: {}", status_text(r.status))));
+        }
+        let off = u16_at(&r.msg, r.body(2))? as usize;
+        let len = u32_at(&r.msg, r.body(4))? as usize;
+        parse_fs_full_size(slice(&r.msg, off, len)?)
+    }
+
     /// The names in an open directory.
     pub fn list_dir(&mut self, id: &[u8; 16]) -> Result<Vec<String>> {
         let pattern = utf16("*");
@@ -745,6 +770,14 @@ impl Conn {
     }
 }
 
+/// FileFsFullSizeInformation: total, caller-available and actually available
+/// allocation units, sectors per unit, bytes per sector.
+fn parse_fs_full_size(buf: &[u8]) -> Result<(u64, u64)> {
+    let u64_at = |at: usize| -> Result<u64> { Ok(u64::from(u32_at(buf, at)?) | (u64::from(u32_at(buf, at + 4)?) << 32)) };
+    let unit = u64::from(u32_at(buf, 24)?) * u64::from(u32_at(buf, 28)?);
+    Ok((u64_at(0)?.saturating_mul(unit), u64_at(8)?.saturating_mul(unit)))
+}
+
 fn chain(prev: &[u8; 64], msg: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(prev);
@@ -755,6 +788,18 @@ fn chain(prev: &[u8; 64], msg: &[u8]) -> [u8; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_size() {
+        let mut b = Vec::new();
+        for v in [1000u64, 250, 260] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&8u32.to_le_bytes()); // sectors per unit
+        b.extend_from_slice(&512u32.to_le_bytes()); // bytes per sector
+        assert_eq!(parse_fs_full_size(&b).unwrap(), (1000 * 4096, 250 * 4096));
+        assert!(parse_fs_full_size(&b[..20]).is_err());
+    }
 
     #[test]
     fn kdf_shape() {

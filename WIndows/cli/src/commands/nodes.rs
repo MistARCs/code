@@ -94,20 +94,29 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             let engine = ctx.engine()?;
             let usage = engine.node_usage();
             let set = ctx.nodes()?;
+            // the space of every storage, asked at once
+            let names: Vec<String> = usage.keys().filter(|n| set.contains(n)).cloned().collect();
+            let quotas: std::collections::HashMap<String, Result<Option<mistarcs_core::Quota>>> =
+                engine.quotas(&names, std::time::Duration::from_secs(15)).await.into_iter().collect();
             let rows: Vec<_> = usage
                 .iter()
                 .map(|(name, u)| {
+                    let (quota, space_text, space_error) = match quotas.get(name) {
+                        Some(Ok(Some(q))) => (quota_json(q), space(q), None),
+                        Some(Err(e)) => (serde_json::Value::Null, "?".to_string(), Some(format!("{e:#}"))),
+                        _ => (serde_json::Value::Null, "-".to_string(), None),
+                    };
                     let kind = set.node(name).map(|n| n.kind).unwrap_or_else(|_| "(not configured)".into());
                     let class = ctx.connectors.storage_class(&kind).as_str();
                     let (juris, juris_auto) = match set.jurisdiction_effective(name) {
                         Some((code, auto)) => (code, auto),
                         None => ("-".into(), false),
                     };
-                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes })
+                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error })
                 })
                 .collect();
             ctx.out(json!(rows), || {
-                let mut s = format!("{:<16} {:<10} {:<13} {:<7} {:>6} {:>10} {:>12}", "NODE", "KIND", "CLASS", "JURIS", "FILES", "FRAGMENTS", "SIZE");
+                let mut s = format!("{:<16} {:<10} {:<13} {:<7} {:>6} {:>10} {:>12}  {}", "NODE", "KIND", "CLASS", "JURIS", "FILES", "FRAGMENTS", "SIZE", "SPACE");
                 for r in &rows {
                     // a guessed jurisdiction is shown with a trailing "?"
                     let juris = match (r["jurisdiction"].as_str().unwrap_or("-"), r["jurisdiction_guessed"].as_bool().unwrap_or(false)) {
@@ -115,15 +124,25 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         (j, false) => j.to_string(),
                     };
                     s.push_str(&format!(
-                        "\n{:<16} {:<10} {:<13} {:<7} {:>6} {:>10} {:>12}",
+                        "\n{:<16} {:<10} {:<13} {:<7} {:>6} {:>10} {:>12}  {}",
                         r["name"].as_str().unwrap_or(""),
                         r["kind"].as_str().unwrap_or(""),
                         r["class"].as_str().unwrap_or(""),
                         juris,
                         r["files"].as_u64().unwrap_or(0),
                         r["fragments"].as_u64().unwrap_or(0),
-                        human(r["bytes"].as_u64().unwrap_or(0))
+                        human(r["bytes"].as_u64().unwrap_or(0)),
+                        r["space"].as_str().unwrap_or("-")
                     ));
+                }
+                for r in &rows {
+                    let name = r["name"].as_str().unwrap_or("");
+                    if let Some(e) = r["space_error"].as_str() {
+                        s.push_str(&format!("\n{name}: space unknown ({e})"));
+                    }
+                    if r["quota"]["used_share"].as_f64().is_some_and(|x| x >= NEARLY_FULL) {
+                        s.push_str(&format!("\nwarning: {name} is nearly full: {}", r["space"].as_str().unwrap_or("")));
+                    }
                 }
                 if rows.iter().any(|r| r["jurisdiction_guessed"].as_bool().unwrap_or(false)) {
                     s.push_str("\n(a guessed jurisdiction is marked \"?\"; set jurisdiction= to confirm)");

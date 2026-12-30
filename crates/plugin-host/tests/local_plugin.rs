@@ -67,6 +67,9 @@ async fn official_plugin_loads_without_activation_and_round_trips() {
     assert_eq!(&node.get(&locator).await.unwrap()[..], b"fragment bytes");
     assert!(node.exists(&locator).await.unwrap());
     assert_eq!(node.list().await.unwrap(), vec![key.to_string()]);
+    // the plugin says nothing about space: the host answers for the drive
+    let q = node.quota().await.unwrap().expect("the drive of the granted directory");
+    assert!(q.total.unwrap() > 0 && q.free_bytes().unwrap() <= q.total.unwrap(), "{q:?}");
     node.delete(&locator).await.unwrap();
     assert!(!node.exists(&locator).await.unwrap());
     assert!(node.get(&locator).await.is_err());
@@ -170,6 +173,9 @@ async fn wasm_plugin_round_trips_in_the_sandbox() {
     for t in tasks {
         assert_eq!(t.await.unwrap().unwrap().len(), 300_000);
     }
+    // the WASM plugin has no quota: the host answers for the drive
+    let q = node.quota().await.unwrap().expect("the drive of the granted directory");
+    assert!(q.total.unwrap() > 0, "{q:?}");
     node.delete(key).await.unwrap();
     assert!(!node.exists(key).await.unwrap());
     // the host's rules apply to WASM plugins too

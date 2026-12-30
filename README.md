@@ -243,6 +243,14 @@ segment again, and every read is checked against the plan. On Windows the
 file is locked against writers during the upload, and a file another program
 has open for writing is refused.
 
+Before an upload every storage is asked how much space it has left (at most
+15 s; one that does not say is used as before). A storage without room for a
+fragment (its share of the file, a little overhead and room for one
+container) gets none and is named in a note; with `--nodes` the upload is
+refused instead. A storage that is 90 % full or more is reported with a
+warning, here and in `node list`, whose SPACE column shows free and total
+space (JSON: `quota` with `total`, `used`, `free`, `used_share`).
+
 ### Parallel connections per storage
 
 How many requests a storage handles at once differs a lot (a mailbox may
@@ -685,6 +693,14 @@ mistarcs node add disk1 --kind local --opt path=D:/mistarcs/disk1
   looked up as before. Reached through the `call` operations `put_hinted`,
   `get_hinted`, `exists_hinted`, `delete_hinted`; the database itself is always
   found by name.
+- **Space:** a plugin may override `quota` (reached through the `call`
+  operation `quota`, answered as JSON) and report total, used and free bytes,
+  as far as the service says. Google Drive (`about.storageQuota`; nothing for a
+  shared drive), OneDrive (drive quota), Dropbox (`users/get_space_usage`),
+  IMAP (`GETQUOTAROOT`, if the server offers QUOTA), WebDAV (RFC 4331), SMB
+  (volume size of the share) and SFTP (`statvfs@openssh.com`) do; S3, FTP and
+  Telegram report nothing. For a storage in a granted directory (`local`) the
+  host answers with the drive's space. Older plugins report nothing.
 
 ## Tor / SOCKS5 proxy
 

@@ -596,6 +596,22 @@ impl Engine {
         self.nodes.get(name).cloned().with_context(|| format!("node '{name}' is not configured"))
     }
 
+    /// The space of each named storage, asked in parallel; one that does not
+    /// answer within `wait` reports an error. `Ok(None)`: it does not say.
+    pub async fn quotas(&self, names: &[String], wait: Duration) -> Vec<(String, Result<Option<crate::backend::Quota>>)> {
+        join_all(names.iter().map(|name| async move {
+            let r = match self.node(name) {
+                Ok(node) => match tokio::time::timeout(wait, node.quota()).await {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("no answer within {} s", wait.as_secs())),
+                },
+                Err(e) => Err(e),
+            };
+            (name.clone(), r)
+        }))
+        .await
+    }
+
     /// The containers on `node` as the catalog sees them: per container its
     /// hint and the live pieces in it (fragment locator, offset, length).
     pub fn container_use(&self, node: &str) -> BTreeMap<String, ContainerUse> {
@@ -2170,6 +2186,55 @@ mod tests {
             self.done.lock().unwrap().push(Instant::now());
             Ok(())
         }
+    }
+
+    /// A backend that knows its space, or one that never answers.
+    struct Sized(Option<crate::backend::Quota>, bool);
+
+    #[async_trait::async_trait]
+    impl Backend for Sized {
+        fn kind(&self) -> &'static str {
+            "sized"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: false, max_concurrency: 1, batch_delete: false }
+        }
+        async fn put(&self, key: &str, _data: Bytes) -> Result<String> {
+            Ok(key.to_string())
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("not stored")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn quota(&self) -> Result<Option<crate::backend::Quota>> {
+            if self.1 {
+                std::future::pending::<()>().await;
+            }
+            Ok(self.0)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quotas_are_asked_at_once_and_a_silent_storage_times_out() {
+        use crate::backend::Quota;
+        let q = Quota { total: Some(1000), used: Some(950), free: None };
+        let nodes: Vec<(String, Arc<dyn Backend>)> = vec![
+            ("full".into(), Arc::new(Sized(Some(q), false))),
+            ("unknown".into(), Arc::new(Sized(None, false))),
+            ("silent".into(), Arc::new(Sized(None, true))),
+        ];
+        let e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), EngineOptions::default());
+        let names: Vec<String> = ["full", "unknown", "silent"].map(String::from).to_vec();
+        let got: HashMap<String, Result<Option<Quota>>> = e.quotas(&names, Duration::from_secs(15)).await.into_iter().collect();
+        let full = got["full"].as_ref().unwrap().unwrap();
+        assert_eq!((full.free_bytes(), full.used_share()), (Some(50), Some(0.95)));
+        assert!(got["unknown"].as_ref().unwrap().is_none());
+        assert!(format!("{:#}", got["silent"].as_ref().unwrap_err()).contains("no answer"));
     }
 
     /// A backend with batch deletion that notes the size of every batch.
