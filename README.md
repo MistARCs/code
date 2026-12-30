@@ -810,18 +810,20 @@ nothing.
   personal accounts with public client flows allowed and `Files.ReadWrite`
   (client ID only); Dropbox: an app with `files.content.read/write` (app key +
   secret). [check the consoles' current wording before publishing]
-- **Amazon S3 (AWS):** add the account with
-  `--opt enable_virtual_host_style=true`:
+- **Amazon S3 (AWS):**
 
   ```bash
-  mistarcs account add s3 --name aws --opt enable_virtual_host_style=true
+  mistarcs account add s3 --name aws
   ```
 
-  AWS wants the bucket in the host name (`<bucket>.s3.<region>.amazonaws.com`)
-  and has announced that it will switch off the other form (bucket in the
-  path), which the plugin uses by default because S3-compatible servers such
-  as MinIO usually need it. Leave `endpoint` empty (that means AWS), give the
-  `region` (e.g. `eu-north-1`), the full bucket name and a `size`. In the AWS
+  Leave `endpoint` empty (that means AWS), give the `region` (e.g.
+  `eu-north-1`), the full bucket name and a `size`. With AWS the plugin puts
+  the bucket in the host name (`<bucket>.s3.<region>.amazonaws.com`), as AWS
+  wants it; it has announced that it will switch off the other form (bucket in
+  the path). With an own `endpoint` (MinIO and other S3-compatible servers) the
+  bucket goes in the path, as they usually need it. `--opt
+  enable_virtual_host_style=true|false` overrides either; a bucket name with
+  dots stays in the path at AWS (it would not match the TLS certificate). In the AWS
   console: a general purpose bucket ("Allzweck"; directory buckets of S3
   Express One Zone do not work), versioning off (old versions would keep
   deleted fragments and their cost), public access blocked; then an IAM user

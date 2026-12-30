@@ -7,9 +7,9 @@
 //! Options (compatible with the former built-in `s3`, so the plugin can replace
 //! it without moving data): `bucket`, `region` (required), `endpoint` (default
 //! `https://s3.<region>.amazonaws.com`), `access_key_id`, `secret_access_key`,
-//! `root` (default `/mistarcs/`), `enable_virtual_host_style` (default false:
-//! path-style URLs, as most S3-compatible servers need them; set it to true for
-//! AWS, which wants the bucket in the host name), `streams` (default 4).
+//! `root` (default `/mistarcs/`), `enable_virtual_host_style` (default: true for
+//! AWS, which wants the bucket in the host name; false with an own `endpoint`,
+//! as most S3-compatible servers need path-style URLs), `streams` (default 4).
 //! Objects are `<root>/<key>` in the bucket.
 
 use hmac::{Hmac, Mac};
@@ -122,6 +122,16 @@ struct S3 {
 /// per 1000 objects).
 const USED_FOR_MS: u64 = 5 * 60 * 1000;
 
+/// Bucket in the host name or in the path. Given: as set. AWS (no own
+/// endpoint): in the host name, as AWS wants it, unless the bucket name has a
+/// dot (it would not match the TLS certificate). An own endpoint: in the path.
+fn virtual_host_style(own_endpoint: bool, bucket: &str, given: Option<&str>) -> bool {
+    match given {
+        Some(v) => v.eq_ignore_ascii_case("true"),
+        None => !own_endpoint && !bucket.contains('.'),
+    }
+}
+
 fn check_name(key: &str) -> Result<()> {
     let ok = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !key.starts_with('.');
     if ok { Ok(()) } else { Err(Error::msg(format!("invalid object name '{key}'"))) }
@@ -174,8 +184,7 @@ impl StorageConnector for S3 {
             .option("root", &["identity", "advanced"], "prefix for the fragments")
             .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .default_value("/mistarcs/")
-            .option("enable_virtual_host_style", &["advanced"], "true: bucket.host URLs instead of path-style (set it for Amazon AWS)")
-            .default_value("false")
+            .option("enable_virtual_host_style", &["advanced"], "true: bucket.host URLs instead of path-style (default: true for AWS, false with an own endpoint)")
             .option("streams", &["advanced"], "parallel requests")
             .default_value("4")
             .describe("S3 and S3-compatible storage (AWS Signature V4) through the host's HTTP: goes through Tor like every other connector.")
@@ -185,6 +194,7 @@ impl StorageConnector for S3 {
         let get = |k: &str| options.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let bucket = get("bucket").ok_or_else(|| Error::msg("missing option 'bucket'"))?;
         let region = get("region").ok_or_else(|| Error::msg("missing option 'region'"))?;
+        let virtual_host = virtual_host_style(get("endpoint").is_some(), &bucket, get("enable_virtual_host_style").as_deref());
         let endpoint = get("endpoint").unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
         let (scheme, rest) = endpoint.split_once("://").ok_or_else(|| Error::msg("endpoint must start with http:// or https://"))?;
         if scheme != "http" && scheme != "https" {
@@ -205,7 +215,7 @@ impl StorageConnector for S3 {
             bucket,
             region,
             prefix,
-            virtual_host: get("enable_virtual_host_style").is_some_and(|v| v == "true"),
+            virtual_host,
             access_key: get("access_key_id").unwrap_or_default(),
             secret_key: get("secret_access_key").unwrap_or_default(),
             streams: get("streams").and_then(|s| s.parse().ok()).unwrap_or(4u32).max(1),
@@ -314,6 +324,15 @@ export_storage_plugin!(S3);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aws_puts_the_bucket_in_the_host_name() {
+        assert!(virtual_host_style(false, "mistarcs-test-123-eu-north-1-an", None));
+        assert!(!virtual_host_style(false, "my.dotted.bucket", None), "dots would break TLS");
+        assert!(!virtual_host_style(true, "minio-bucket", None), "own endpoint: path-style");
+        assert!(!virtual_host_style(false, "b", Some("false")));
+        assert!(virtual_host_style(true, "b", Some("true")));
+    }
 
     #[test]
     fn a_listing_page_adds_up() {
