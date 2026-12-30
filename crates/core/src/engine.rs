@@ -1200,16 +1200,21 @@ impl Engine {
             .collect();
         let results: Vec<(u32, SegmentRepair)> = stream::iter(jobs).buffer_unordered(REPAIR_PARALLEL).collect().await;
 
+        let mut old = Vec::new();
         for (seg_index, r) in results {
             for info in r.replaced {
                 let shard = info.index as usize;
-                m.segments[seg_index as usize].shards[shard] = info;
+                old.push(std::mem::replace(&mut m.segments[seg_index as usize].shards[shard], info));
                 report.done += 1;
             }
             report.failed.extend(r.failed);
         }
 
         self.catalog.update_content(m)?;
+        // what was replaced goes (on storages still configured): a corrupt
+        // fragment, or its container once nothing else lies in it
+        let old: Vec<ShardInfo> = old.into_iter().filter(|sh| self.nodes.contains_key(&sh.node)).collect();
+        self.catalog.tree_mut().queue_shards(&old);
         self.catalog.save()?;
         Ok(report)
     }
@@ -1238,6 +1243,7 @@ impl Engine {
             let mut m = self.catalog.get(&path).expect("listed");
             let ctx = self.file_ctx(&m)?;
             let mut changed = false;
+            let mut moved_away = Vec::new();
 
             for si in 0..m.segments.len() {
                 let seg = m.segments[si].clone();
@@ -1287,15 +1293,18 @@ impl Engine {
                     }
                     m.segments[si].shards[sh.index as usize] =
                         ShardInfo { index: sh.index, node: to.to_string(), locator: stored.locator, hash, hint: stored.hint };
-                    if let Some(src) = &source {
-                        let _ = src.delete(&sh.locator, sh.hint.as_deref()).await;
-                    }
+                    moved_away.push(sh.clone());
                     changed = true;
                     report.done += 1;
                 }
             }
             if changed {
                 self.catalog.update_content(m)?;
+                // the old fragments go: on their own, or their containers
+                // once nothing else lies in them (the deletion queue)
+                if source.is_some() {
+                    self.catalog.tree_mut().queue_shards(&moved_away);
+                }
                 self.catalog.save()?;
             }
         }
@@ -2513,6 +2522,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moving_out_of_a_container_frees_it_once_nothing_lies_in_it() {
+        use crate::container::ContainerBackend;
+        let stores: Vec<Arc<Store>> = (0..3).map(|_| Store::new(0, 4)).collect();
+        let capacity = 256 * 1024;
+        let nodes: Vec<(String, Arc<dyn Backend>)> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("n{i}"), Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, capacity)) as Arc<dyn Backend>))
+            .collect();
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        let names: Vec<String> = vec!["n0".into(), "n1".into()];
+        // two small files share one container on each storage
+        let (pa, da) = temp_file("move-a", 60 * 1024);
+        let (pb, db) = temp_file("move-b", 60 * 1024 + 7);
+        e.put_file(&pa, "/a", &names, 1, false).await.unwrap();
+        e.put_file(&pb, "/b", &names, 1, false).await.unwrap();
+        e.purge(&HashSet::new(), None).await; // the container /b filled up is replaced
+        assert_eq!(stores[0].data.lock().unwrap().len(), 1, "one shared container on n0");
+
+        // /a moves away: /b still lies in the container, so it stays
+        let r = e.move_fragments("n0", "n2", "/a", false).await.unwrap();
+        assert!(r.failed.is_empty() && r.done > 0, "{r:?}");
+        e.purge(&HashSet::new(), None).await;
+        assert_eq!(stores[0].data.lock().unwrap().len(), 1, "the container still holds /b");
+
+        // /b follows: now nothing lies in it and it goes
+        e.move_fragments("n0", "n2", "/", false).await.unwrap();
+        let left = e.purge(&HashSet::new(), None).await;
+        assert_eq!(left.left, 0);
+        assert!(stores[0].data.lock().unwrap().is_empty(), "the old container is gone");
+        for (path, data) in [("/a", &da), ("/b", &db)] {
+            let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+            e.get_file(path, &out).await.unwrap();
+            assert_eq!(&std::fs::read(&out).unwrap(), data);
+        }
+    }
+
+    #[tokio::test]
     async fn files_in_containers_round_trip_and_their_containers_go_with_them() {
         use crate::container::ContainerBackend;
         let stores: Vec<Arc<Store>> = (0..3).map(|_| Store::new(0, 4)).collect();
@@ -2973,7 +3022,12 @@ mod tests {
         }
         let mut catalog = Catalog::memory(random_key(), Default::default());
         catalog.put(m).unwrap();
-        catalog.put(manifest_on("up", "/b", 2)).unwrap();
+        // another file with fragments of its own (stored objects are never shared between files)
+        let mut b = manifest_on("up", "/b", 2);
+        for seg in &mut b.segments {
+            seg.shards[0].locator = format!("b{}", seg.index);
+        }
+        catalog.put(b).unwrap();
         let nodes: Vec<(String, Arc<dyn Backend>)> = vec![("up".into(), up.clone()), ("flaky".into(), flaky.clone())];
         let mut e = Engine::new(nodes, catalog, EngineOptions::default());
 

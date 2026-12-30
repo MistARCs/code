@@ -488,20 +488,29 @@ impl Tree {
     /// container (privacy mode) is not deleted on its own: its container is
     /// queued once no content in the tree refers to it any more.
     pub fn queue_delete(&mut self, contents: &[FileManifest]) -> usize {
+        let shards: Vec<crate::manifest::ShardInfo> =
+            contents.iter().flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter().cloned())).collect();
+        self.queue_shards(&shards)
+    }
+
+    /// Queues stored fragments the tree no longer refers to (after a move or
+    /// a repair replaced them): a fragment of its own, or its container once
+    /// no other fragment in the tree lies in it. Returns how many were queued.
+    pub fn queue_shards(&mut self, shards: &[crate::manifest::ShardInfo]) -> usize {
         let now = now_unix();
-        // containers still in use by what stays in the tree
+        // objects still in use by what stays in the tree: containers, and
+        // fragments a copy shares
         let used: std::collections::HashSet<(&str, &str)> = self
             .contents
             .values()
             .flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter()))
-            .filter_map(|sh| crate::container::container_of(&sh.locator).map(|c| (sh.node.as_str(), c)))
+            .map(|sh| (sh.node.as_str(), crate::container::container_of(&sh.locator).unwrap_or(&sh.locator)))
             .collect();
         let mut queue: Vec<(String, String, Option<String>)> = Vec::new();
-        for sh in contents.iter().flat_map(|m| m.segments.iter().flat_map(|s| s.shards.iter())) {
-            match crate::container::container_of(&sh.locator) {
-                Some(c) if used.contains(&(sh.node.as_str(), c)) => {}
-                Some(c) => queue.push((sh.node.clone(), c.to_string(), sh.hint.clone())),
-                None => queue.push((sh.node.clone(), sh.locator.clone(), sh.hint.clone())),
+        for sh in shards {
+            let object = crate::container::container_of(&sh.locator).unwrap_or(&sh.locator);
+            if !used.contains(&(sh.node.as_str(), object)) {
+                queue.push((sh.node.clone(), object.to_string(), sh.hint.clone()));
             }
         }
         let mut n = 0;

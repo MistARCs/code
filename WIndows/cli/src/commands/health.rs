@@ -166,11 +166,17 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     Err(e) => total.failed.push(format!("{p}: {e:#}")),
                 }
             }
+            // replaced fragments, and containers nothing lies in any more, go
+            let purge = engine.purge(&ctx.down_nodes(), None).await;
+            engine.catalog.save()?;
             ctx.note_node_states(&mut engine).await;
             ctx.out(serde_json::to_value(&total)?, || {
                 let mut s = format!("repair finished: {} fragments recreated, {} failed", total.done, total.failed.len());
                 for f in &total.failed {
                     s.push_str(&format!("\n  {f}"));
+                }
+                if purge.left > 0 {
+                    s.push_str(&format!("\n{} old objects wait in the deletion queue (pending shows them)", purge.left));
                 }
                 s
             });
@@ -407,12 +413,19 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
         Cmd::MoveFragments { from, to, prefix, allow_colocate } => {
             let mut engine = ctx.engine()?;
             let r = engine.move_fragments(&from, &to, &ctx.resolve(&prefix), allow_colocate).await?;
+            // the moved fragments go from the source, and its containers
+            // once nothing lies in them any more
+            let purge = engine.purge(&ctx.down_nodes(), None).await;
+            engine.catalog.save()?;
             ctx.persist(&engine.catalog).await?;
             ctx.note_node_states(&mut engine).await;
             ctx.out(serde_json::to_value(&r)?, || {
                 let mut s = format!("{} fragments moved from '{from}' to '{to}', {} failed", r.done, r.failed.len());
                 for f in &r.failed {
                     s.push_str(&format!("\n  {f}"));
+                }
+                if purge.left > 0 {
+                    s.push_str(&format!("\n{} old objects wait in the deletion queue (pending shows them)", purge.left));
                 }
                 s
             });
