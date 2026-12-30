@@ -26,18 +26,20 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 ctx.connectors.manifest(&kind).map(|m| m.options.iter().filter(|o| o.secret).map(|o| o.name.clone()).collect()).unwrap_or_default();
             let plain: Vec<String> =
                 options.iter().filter(|(k, v)| secret.contains(k) && !v.is_empty() && !accounts::is_reference(v)).map(|(k, _)| k.clone()).collect();
-            if !plain.is_empty() && (ctx.remote || !ctx.vault_path().exists()) {
+            // an encrypted node file of privacy/remote mode, or RAM: secrets stay inside the node
+            let inline = ctx.inline_secrets();
+            if !plain.is_empty() && !inline && (ctx.remote || !ctx.vault_path().exists()) {
                 bail!(
                     "{} would be stored in plain text in config.toml: give it as ask (asked when needed) or env:VARIABLE{}",
                     plain.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
-                    if ctx.remote { "" } else { ", or create the vault first (`mistarcs init`) so it is kept encrypted" }
+                    if ctx.remote { ", or keep the nodes in an encrypted node file (--nodes-file) or in the shell's memory" } else { ", or create the vault first (`mistarcs init`) so it is kept encrypted" }
                 );
             }
             // validate before writing (env: values must be resolvable)
             let resolved = ctx.resolve_asks(&name, &options.iter().cloned().collect())?;
             ctx.connectors.build(&kind, &resolved, &ctx.proxy()).context("invalid node options")?;
             let mut options = options;
-            if !plain.is_empty() {
+            if !plain.is_empty() && !inline {
                 let mut store = ctx.secret_store()?;
                 for (k, v) in options.iter_mut().filter(|(k, _)| plain.contains(k)) {
                     let key = format!("{name}/{k}");
@@ -47,9 +49,11 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 store.save()?;
             }
             ctx.save_node(&name, &kind, &options)?;
-            ctx.out(json!({ "added": name, "secrets_in_vault": plain }), || {
+            ctx.out(json!({ "added": name, "secrets_in_vault": if inline { Vec::new() } else { plain.clone() } }), || {
                 let mut s = format!("node '{name}' saved to {}", ctx.nodes_place());
-                if !plain.is_empty() {
+                if !plain.is_empty() && inline {
+                    s.push_str(&format!("\n{} kept inside the node (encrypted there)", plain.join(", ")));
+                } else if !plain.is_empty() {
                     s.push_str(&format!("\n{} kept encrypted in {} (config.toml refers to it)", plain.join(", "), ctx.secrets_path().display()));
                 }
                 s

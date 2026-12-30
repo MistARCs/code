@@ -277,23 +277,38 @@ impl NodeSet {
 }
 
 const NODE_FILE_AAD: &[u8] = b"MistARCs nodes v1";
+/// The node file of privacy and remote mode (key from password + second factor).
+pub const PRIVATE_NODE_FILE_AAD: &[u8] = b"MistARCs private node file v1";
 
 /// The encrypted node file: the nodes as TOML, sealed with the vault's
 /// secrets key (XChaCha20-Poly1305). A missing file is an empty set.
 pub fn load_node_file(path: &Path, key: &mistarcs_core::crypto::SecretKey) -> Result<NodeSet> {
+    load_node_file_with(path, key, NODE_FILE_AAD)
+}
+
+/// Writes the encrypted node file (through a temporary file).
+pub fn save_node_file(path: &Path, key: &mistarcs_core::crypto::SecretKey, set: &NodeSet) -> Result<()> {
+    save_node_file_with(path, key, NODE_FILE_AAD, set)
+}
+
+/// A node file sealed for `aad`; a missing file is an empty set.
+pub fn load_node_file_with(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8]) -> Result<NodeSet> {
     let blob = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NodeSet::default()),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
-    let plain = zeroize::Zeroizing::new(mistarcs_core::crypto::open_blob(key, NODE_FILE_AAD, &blob).context("cannot decrypt nodes.vault (another vault?)")?);
-    NodeSet::from_toml(std::str::from_utf8(&plain).context("nodes.vault is damaged")?).context("nodes.vault is damaged")
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let plain = zeroize::Zeroizing::new(
+        mistarcs_core::crypto::open_blob(key, aad, &blob).with_context(|| format!("cannot decrypt {name} (wrong password or second factor, or another vault?)"))?,
+    );
+    NodeSet::from_toml(std::str::from_utf8(&plain).with_context(|| format!("{name} is damaged"))?).with_context(|| format!("{name} is damaged"))
 }
 
-/// Writes the encrypted node file (through a temporary file).
-pub fn save_node_file(path: &Path, key: &mistarcs_core::crypto::SecretKey, set: &NodeSet) -> Result<()> {
+/// Writes a node file sealed for `aad` (through a temporary file).
+pub fn save_node_file_with(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8], set: &NodeSet) -> Result<()> {
     let plain = zeroize::Zeroizing::new(set.to_toml()?);
-    let blob = mistarcs_core::crypto::seal_blob(key, NODE_FILE_AAD, plain.as_bytes())?;
+    let blob = mistarcs_core::crypto::seal_blob(key, aad, plain.as_bytes())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -524,16 +539,6 @@ pub fn set_db_unlock(path: &Path, unlock: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn remove_node(path: &Path, name: &str) -> Result<()> {
-    let raw = std::fs::read_to_string(path)?;
-    let mut doc: toml_edit::DocumentMut = raw.parse()?;
-    let removed = doc.get_mut("nodes").and_then(|n| n.as_table_like_mut()).and_then(|t| t.remove(name));
-    if removed.is_none() {
-        bail!("node '{name}' is not configured");
-    }
-    std::fs::write(path, doc.to_string())?;
-    Ok(())
-}
 
 pub const SAMPLE: &str = r#"# MistARCs client configuration
 #
@@ -687,6 +692,17 @@ mod tests {
         assert_eq!(back.weight("s3"), Some(2.5), "numbers keep their type");
         assert!(load_node_file(&path, &mistarcs_core::crypto::random_key()).is_err(), "another vault cannot open it");
         assert!(NodeSet::from_toml("[nodes.x]\nhost = \"no kind\"\n").is_err());
+
+        // the node file of privacy mode: its own associated data and a key from
+        // password + second factor; neither file opens as the other
+        let private = dir.join("nodes.mistarcs");
+        let locator = mistarcs_core::remote_db::DbLocator::derive(b"lab password", "lab codeword").unwrap();
+        save_node_file_with(&private, &locator.node_file_key(), PRIVATE_NODE_FILE_AAD, &set).unwrap();
+        assert_eq!(load_node_file_with(&private, &locator.node_file_key(), PRIVATE_NODE_FILE_AAD).unwrap().names().count(), 3);
+        assert!(load_node_file_with(&private, &locator.node_file_key(), NODE_FILE_AAD).is_err(), "not a standard node file");
+        let other = mistarcs_core::remote_db::DbLocator::derive(b"lab password", "another codeword").unwrap();
+        let e = load_node_file_with(&private, &other.node_file_key(), PRIVATE_NODE_FILE_AAD).unwrap_err();
+        assert!(format!("{e:#}").contains("wrong password or second factor"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

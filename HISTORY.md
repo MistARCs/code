@@ -84,3 +84,6 @@ happened before, in short:
   any more)
 - Trash as an option: `rm` moves to `/.trash`, `trash list/restore/empty`,
   emptied after `trash.days` (0: only by hand)
+- Privacy mode: nodes from an encrypted node file (`--nodes-file`, e.g. on a
+  USB stick, opened with password + second factor) or typed into the shell
+  (RAM only); nothing about the nodes stays on the computer
