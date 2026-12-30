@@ -44,6 +44,12 @@ use crate::vfs::Tree;
 /// Number of possible locations per database.
 pub const SLOTS: u16 = 1024;
 const DB_AAD: &[u8] = b"MistARCs remote db v1";
+/// The in-use marker: valid this long after its last renewal, so a crash or
+/// a lost connection locks nobody out for longer.
+pub const LOCK_TTL_SECS: u64 = 120;
+/// A held marker is renewed this often.
+pub const LOCK_RENEW_SECS: u64 = 30;
+const LOCK_AAD: &[u8] = b"MistARCs remote db lock v1";
 
 /// Locates the database: derived from master password and second factor.
 #[derive(Clone)]
@@ -117,6 +123,16 @@ impl DbLocator {
 
     fn header_key(&self, slot: u16) -> SecretKey {
         Zeroizing::new(self.sub("header key", slot, 0))
+    }
+
+    /// Object name of the in-use marker (random-looking like every other).
+    pub fn lock_name(&self) -> String {
+        let d = self.sub("lock name", 0, 0);
+        uuid::Builder::from_random_bytes(d[..16].try_into().expect("16 bytes")).into_uuid().to_string()
+    }
+
+    fn lock_key(&self) -> SecretKey {
+        Zeroizing::new(self.sub("lock key", 0, 0))
     }
 
     /// The key of a node file kept outside the computer (privacy and remote
@@ -194,6 +210,70 @@ pub struct Located {
     pub stale: Vec<DbVersion>,
     /// nodes that could not be listed
     pub unreachable: Vec<String>,
+}
+
+/// The in-use marker of the database: set while a client writes, so a
+/// second client does not start writing at the same time. Encrypted; only
+/// a random session id and times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbLock {
+    pub session: String,
+    pub since_unix: u64,
+    pub renewed_unix: u64,
+}
+
+impl DbLock {
+    pub fn new(now: u64) -> Self {
+        Self { session: hex(&random_bytes::<16>()), since_unix: now, renewed_unix: now }
+    }
+
+    /// Still valid: renewed within [`LOCK_TTL_SECS`].
+    pub fn is_fresh(&self, now: u64) -> bool {
+        now.saturating_sub(self.renewed_unix) < LOCK_TTL_SECS
+    }
+}
+
+/// The freshest in-use marker on the database's nodes, if any can be read.
+pub async fn read_lock(locator: &DbLocator, nodes: &[Arc<Node>]) -> Option<DbLock> {
+    let (name, key) = (locator.lock_name(), locator.lock_key());
+    let read = join_all(nodes.iter().map(|n| {
+        let name = name.clone();
+        async move { n.backend.get(&name).await.ok() }
+    }))
+    .await;
+    read.into_iter()
+        .flatten()
+        .filter_map(|blob| open_blob(&key, LOCK_AAD, &blob).ok())
+        .filter_map(|plain| serde_json::from_slice::<DbLock>(&plain).ok())
+        .max_by_key(|l| l.renewed_unix)
+}
+
+/// Writes the marker to every database node (the old one first removed, so
+/// storages that keep several objects of one name hold only one). At least
+/// one node must take it.
+pub async fn write_lock(locator: &DbLocator, nodes: &[Arc<Node>], lock: &DbLock) -> Result<()> {
+    let name = locator.lock_name();
+    let blob = Bytes::from(seal_blob(&locator.lock_key(), LOCK_AAD, &serde_json::to_vec(lock)?)?);
+    let written = join_all(nodes.iter().map(|n| {
+        let (name, blob) = (name.clone(), blob.clone());
+        async move {
+            let _ = n.backend.delete(&name).await;
+            n.backend.put(&name, blob).await
+        }
+    }))
+    .await;
+    ensure!(written.iter().any(|r| r.is_ok()), "the in-use marker could not be written to any database node");
+    Ok(())
+}
+
+/// Removes the marker from every database node (best effort; it expires anyway).
+pub async fn clear_lock(locator: &DbLocator, nodes: &[Arc<Node>]) {
+    let name = locator.lock_name();
+    join_all(nodes.iter().map(|n| {
+        let name = name.clone();
+        async move { n.backend.delete(&name).await }
+    }))
+    .await;
 }
 
 /// Searches the released nodes for the database.
@@ -424,6 +504,39 @@ mod tests {
         assert!(found.db.tree.is_dir("/docs"));
         // another codeword finds nothing
         assert!(locate(&DbLocator::derive(b"pw", "beta").unwrap(), &nodes).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_in_use_marker_is_read_written_and_expires() {
+        let stores: Vec<Arc<Listed>> = (0..3).map(|_| Arc::new(Listed::default())).collect();
+        let nodes: Vec<Arc<Node>> = stores.iter().enumerate().map(|(i, s)| Arc::new(Node::new(format!("n{i}"), s.clone()))).collect();
+        let locator = DbLocator::derive(b"pw", "alpha").unwrap();
+        assert!(read_lock(&locator, &nodes).await.is_none(), "no marker yet");
+
+        let mut lock = DbLock::new(1_000);
+        write_lock(&locator, &nodes, &lock).await.unwrap();
+        assert_eq!(read_lock(&locator, &nodes).await, Some(lock.clone()));
+        // one object of a random-looking name per node, nothing readable in it
+        for s in &stores {
+            let objects = s.0.lock().unwrap();
+            assert_eq!(objects.keys().cloned().collect::<Vec<_>>(), vec![locator.lock_name()]);
+            assert!(!objects.values().next().unwrap().windows(lock.session.len()).any(|w| w == lock.session.as_bytes()));
+        }
+        assert_eq!(Uuid::parse_str(&locator.lock_name()).unwrap().get_version_num(), 4);
+        // another codeword neither reads nor finds it
+        assert!(read_lock(&DbLocator::derive(b"pw", "beta").unwrap(), &nodes).await.is_none());
+
+        // valid for LOCK_TTL_SECS after the last renewal
+        assert!(lock.is_fresh(1_000 + LOCK_TTL_SECS - 1) && !lock.is_fresh(1_000 + LOCK_TTL_SECS));
+        lock.renewed_unix = 1_100;
+        write_lock(&locator, &nodes, &lock).await.unwrap();
+        assert_eq!(read_lock(&locator, &nodes).await.unwrap().renewed_unix, 1_100);
+        assert!(stores.iter().all(|s| s.0.lock().unwrap().len() == 1), "renewing keeps one object");
+
+        // cleared everywhere
+        clear_lock(&locator, &nodes).await;
+        assert!(read_lock(&locator, &nodes).await.is_none());
+        assert!(stores.iter().all(|s| s.0.lock().unwrap().is_empty()));
     }
 
     #[test]

@@ -31,6 +31,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "MISTARCS_ENV_FILE")]
     pub(crate) env_file: Option<PathBuf>,
 
+    /// Take over the database even if another run marks it as in use (only
+    /// when no other device is writing: e.g. after a crash)
+    #[arg(long, global = true)]
+    pub(crate) take_over: bool,
+
     /// Privacy and remote mode: the encrypted node file, e.g. on a USB stick
     /// (opened with the master password and the second factor, held in RAM
     /// only; created by the first node add)

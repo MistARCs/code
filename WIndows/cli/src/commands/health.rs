@@ -196,6 +196,8 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                                 keep.insert(state.locator.name(slot, shard));
                             }
                         }
+                        // the in-use marker of the database
+                        keep.insert(state.locator.lock_name());
                     }
                     found => {
                         let why = match found {
