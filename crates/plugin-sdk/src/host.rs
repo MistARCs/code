@@ -39,6 +39,7 @@ mod native {
         match code {
             abi::OK => Ok(()),
             abi::NOT_FOUND => Err(Error::NotFound(msg())),
+            abi::FULL => Err(Error::Full(msg())),
             abi::DENIED => Err(Error::Other(format!("denied by the host: {}", msg()))),
             _ => Err(Error::Other(msg())),
         }
@@ -342,6 +343,7 @@ mod wasm {
     fn fail(code: i32) -> Error {
         match code {
             abi::NOT_FOUND => Error::NotFound(message()),
+            abi::FULL => Error::Full(message()),
             abi::DENIED => Error::Other(format!("denied by the host: {}", message())),
             _ => Error::Other(message()),
         }

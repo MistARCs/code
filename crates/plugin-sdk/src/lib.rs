@@ -353,16 +353,22 @@ impl Default for Capabilities {
 }
 
 /// A plugin error. `NotFound` is reported to the host separately, because
-/// "the object is gone" is an answer, not a failure.
+/// "the object is gone" is an answer, not a failure; `Full` too, because the
+/// host can then put the object on another storage.
 #[derive(Debug)]
 pub enum Error {
     NotFound(String),
+    /// The storage has no room left (quota exceeded, disk full).
+    Full(String),
     Other(String),
 }
 
 impl Error {
     pub fn not_found(what: impl fmt::Display) -> Self {
         Self::NotFound(format!("{what} not found"))
+    }
+    pub fn full(text: impl fmt::Display) -> Self {
+        Self::Full(text.to_string())
     }
     pub fn msg(text: impl fmt::Display) -> Self {
         Self::Other(text.to_string())
@@ -372,7 +378,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound(m) | Self::Other(m) => f.write_str(m),
+            Self::NotFound(m) | Self::Full(m) | Self::Other(m) => f.write_str(m),
         }
     }
 }
@@ -381,10 +387,10 @@ impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Self::NotFound(e.to_string())
-        } else {
-            Self::Other(e.to_string())
+        match e.kind() {
+            std::io::ErrorKind::NotFound => Self::NotFound(e.to_string()),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => Self::Full(e.to_string()),
+            _ => Self::Other(e.to_string()),
         }
     }
 }
@@ -682,6 +688,10 @@ pub mod __export {
                 unsafe { err.send(m.as_bytes()) };
                 abi::NOT_FOUND
             }
+            Ok(Err(Error::Full(m))) => {
+                unsafe { err.send(m.as_bytes()) };
+                abi::FULL
+            }
             Ok(Err(Error::Other(m))) => {
                 unsafe { err.send(m.as_bytes()) };
                 abi::ERROR
@@ -892,6 +902,7 @@ pub mod __export_wasm {
         let (code, bytes) = match r {
             Ok(b) => (abi::OK, b),
             Err(Error::NotFound(m)) => (abi::NOT_FOUND, m.into_bytes()),
+            Err(Error::Full(m)) => (abi::FULL, m.into_bytes()),
             Err(Error::Other(m)) => (abi::ERROR, m.into_bytes()),
         };
         *RESULT.lock().unwrap_or_else(|e| e.into_inner()) = bytes;

@@ -157,6 +157,13 @@ fn parse_quota(r: &Reply) -> Option<Quota> {
     })
 }
 
+/// A refused APPEND; a full mailbox (`[OVERQUOTA]`, RFC 5530) is reported
+/// as such, so the fragment can go to another storage.
+fn append_error(what: &str, reply: &str) -> Error {
+    let text = format!("{what}: {reply}");
+    if reply.to_ascii_uppercase().contains("[OVERQUOTA]") { Error::full(text) } else { Error::msg(text) }
+}
+
 /// An IMAP quoted string.
 fn quoted(s: &str) -> Result<String> {
     if s.contains(['\r', '\n']) {
@@ -303,13 +310,13 @@ impl Session {
         // wait for the continuation request, unless the server refuses
         let r = self.read_response()?;
         if !r.text.starts_with('+') {
-            return Err(Error::msg(format!("IMAP append refused: {}", r.text)));
+            return Err(append_error("IMAP append refused", &r.text));
         }
         let w = self.conn.get_mut();
         w.write_all(msg)?;
         w.write_all(b"\r\n")?;
         let done = self.finish(&tag)?;
-        if done.ok { Ok(()) } else { Err(Error::msg(format!("IMAP append: {}", done.text))) }
+        if done.ok { Ok(()) } else { Err(append_error("IMAP append", &done.text)) }
     }
 
     /// UIDs of the messages whose subject is `key` (newest last).

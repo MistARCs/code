@@ -77,6 +77,25 @@ impl Quota {
     }
 }
 
+/// A storage has no room left (quota exceeded, disk full): the object was not
+/// stored, and another storage may take it. Found anywhere in an error's
+/// chain with [`is_full`].
+#[derive(Debug)]
+pub struct StorageFull(pub String);
+
+impl std::fmt::Display for StorageFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (storage full)", self.0)
+    }
+}
+
+impl std::error::Error for StorageFull {}
+
+/// Whether an error says that the storage is full.
+pub fn is_full(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<StorageFull>().is_some())
+}
+
 /// A stored object to delete: its locator and the hint from storing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {

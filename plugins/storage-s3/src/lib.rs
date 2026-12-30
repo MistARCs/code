@@ -168,7 +168,9 @@ impl S3 {
 
     fn fail(what: &str, r: &HttpResponse) -> Error {
         let code = xml_values(&r.text(), "Code").into_iter().next().unwrap_or_default();
-        Error::msg(format!("S3 {what}: HTTP {} {code}", r.status))
+        let text = format!("S3 {what}: HTTP {} {code}", r.status);
+        // AWS has no limit; S3-compatible servers (MinIO and others) can run full
+        if r.status == 507 || code.contains("StorageFull") || code.contains("QuotaExceeded") { Error::full(text) } else { Error::msg(text) }
     }
 }
 

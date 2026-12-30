@@ -610,6 +610,7 @@ fn answer(kind: &str, (code, data): (i32, Vec<u8>)) -> Result<Vec<u8>> {
     match code {
         abi::OK => Ok(data),
         abi::NOT_FOUND => bail!("{kind}: not found: {}", String::from_utf8_lossy(&data)),
+        abi::FULL => Err(mistarcs_core::backend::StorageFull(format!("{kind}: {}", String::from_utf8_lossy(&data))).into()),
         _ => bail!("{kind}: {}", String::from_utf8_lossy(&data)),
     }
 }

@@ -68,6 +68,14 @@ fn io_err(e: impl std::fmt::Display) -> (i32, String) {
     (abi::ERROR, e.to_string())
 }
 
+/// A failed write: a full disk is reported as such (another storage may take it).
+fn write_err(e: std::io::Error) -> (i32, String) {
+    match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => (abi::FULL, e.to_string()),
+        _ => io_err(e),
+    }
+}
+
 /// `scheme://host[:port]` of a URL, for messages that must not show the path.
 fn origin(url: &str) -> String {
     reqwest::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "<invalid url>".into())
@@ -364,10 +372,13 @@ impl HostCtx {
         let path = self.file(name)?;
         // write to a temporary file first, so a crash never leaves half a file
         let tmp = path.with_extension(format!("tmp-{}", self.next.fetch_add(1, Ordering::Relaxed)));
-        std::fs::write(&tmp, data).map_err(io_err)?;
+        std::fs::write(&tmp, data).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            write_err(e)
+        })?;
         std::fs::rename(&tmp, &path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
-            io_err(e)
+            write_err(e)
         })
     }
 
