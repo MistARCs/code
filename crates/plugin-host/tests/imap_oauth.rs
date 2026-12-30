@@ -319,6 +319,8 @@ async fn signs_in_with_xoauth2_and_round_trips() {
     assert_eq!(node.get(&locator).await.unwrap(), data);
     assert!(node.exists(&locator).await.unwrap());
     assert_eq!(node.list().await.unwrap(), vec![KEY.to_string()]);
+    let o = node.overhead().await;
+    assert!((1.36..1.38).contains(&o.ratio) && o.per_object > 0, "a fragment takes about a third more as a mail: {o:?}");
     let q = node.quota().await.unwrap().expect("the server offers QUOTA");
     assert_eq!((q.total, q.used_bytes()), (Some(1 << 30), Some(3 << 20)));
     node.delete(&locator).await.unwrap();

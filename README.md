@@ -129,8 +129,8 @@ mistarcs get /work/report.pdf -o report.pdf
   servers without QUOTA), and some share their space with other services
   (Outlook.com: mail attachments count against the 5 GB Microsoft storage that
   OneDrive uses too, which is why the IMAP plugin stores fragments as mail
-  text, not as attachments). A mail storage holds about a third more than the
-  fragments (base64): leave room for that in its `size`.
+  text, not as attachments; checked live: such mails count against the mail
+  storage, not the Microsoft storage).
 - **Privacy mode, hiding among real data:** whoever wants to hide the fragments
   among their own (or decoy) data uses accounts in daily use on purpose. Then
   keep `size` well below what is free there, so your own use never runs out of
@@ -283,9 +283,13 @@ servers), Google Drive `storageQuotaExceeded`, Dropbox `insufficient_space`,
 IMAP `[OVERQUOTA]`, FTP 452/552, SMB disk full or quota exceeded, a full local
 disk. With `--nodes` only the named storages are used.
 
-Every account may have a `size`: how much MistARCs may store there (e.g.
-`500G`, `2T`), kept with the node. It caps what the storage reports, and what
-counts against it is what MistARCs keeps there. S3 and FTP report no limit of
+Every account may have a `size`: how much space MistARCs may take there (e.g.
+`500G`, `2T`), kept with the node. It is the space on the storage, not the
+amount of file data: MistARCs counts what its fragments really take there
+(a mail, for example, holds about a third more than its fragment, because of
+base64), so for a 15 GB mailbox used only by MistARCs a `size` a little below
+15G is right. It caps what the storage reports, and what counts against it is
+what MistARCs keeps there. S3 and FTP report no limit of
 their own, so `account add` asks for it there; a value larger than the real
 space lets the storage run full. Other accounts may leave it empty.
 
@@ -765,6 +769,12 @@ mistarcs node add disk1 --kind local --opt path=D:/mistarcs/disk1
   and the catalog give the space). For a storage in a granted directory
   (`local`) the host answers with the drive's space. Older plugins report
   nothing.
+- **Overhead:** a plugin whose objects take more space than their bytes may
+  override `overhead` (the `call` operation `overhead`, JSON `ratio` and
+  `per_object`): an object of n bytes takes about `n * ratio + per_object`.
+  MistARCs counts a storage's `size` with it. `imap` reports base64 in mails
+  (ratio 1.37, 1 KiB per mail); older plugins and all others: the object's
+  own size.
 
 ## Tor / SOCKS5 proxy
 

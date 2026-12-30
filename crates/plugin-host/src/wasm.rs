@@ -946,6 +946,15 @@ impl Backend for WasmBackend {
         answer(self.plugin.kind, (code, out)).map(|_| ())
     }
 
+    async fn overhead(&self) -> mistarcs_core::Overhead {
+        let args = vec![mistarcs_plugin_sdk::OVERHEAD.as_bytes().to_vec(), Vec::new()];
+        match self.call_raw("mistarcs_call", args).await {
+            Ok((abi::OK, out)) if !out.is_empty() => serde_json::from_slice(&out).unwrap_or_default(),
+            // nothing, an error or an older plugin: the object takes its own size
+            _ => mistarcs_core::Overhead::default(),
+        }
+    }
+
     async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
         let args = vec![mistarcs_plugin_sdk::QUOTA.as_bytes().to_vec(), Vec::new()];
         match self.call_raw("mistarcs_call", args).await {

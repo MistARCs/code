@@ -113,6 +113,10 @@ impl Backend for Tuned {
     async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
         self.inner.quota().await
     }
+
+    async fn overhead(&self) -> mistarcs_core::Overhead {
+        self.inner.overhead().await
+    }
 }
 
 #[cfg(test)]

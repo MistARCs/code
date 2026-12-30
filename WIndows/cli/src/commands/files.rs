@@ -98,11 +98,13 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             // storages without room for a fragment get none
             let size = std::fs::metadata(&file).with_context(|| format!("cannot read {}", file.display()))?.len();
             let k_guess = k.or(ctx.config.defaults.k).unwrap_or(2).max(1) as u64;
-            let need = fragment_need(size, k_guess);
             let quotas = engine.quotas(&distinct, std::time::Duration::from_secs(15)).await;
+            // what a fragment takes on each storage (a mail: about a third more)
+            let overheads = engine.overheads(&distinct).await;
             let (mut full, mut full_names) = (Vec::new(), Vec::new());
             for (name, q) in &quotas {
                 let Ok(Some(q)) = q else { continue };
+                let need = fragment_need(size, k_guess, overheads.get(name).copied().unwrap_or_default());
                 match q.free_bytes() {
                     Some(free) if free < need => {
                         full.push(format!("{name} ({} free, needs about {})", human(free), human(need)));
@@ -399,11 +401,13 @@ mod tests {
 }
 
 /// About what one fragment of a `size`-byte file takes on a storage when any
-/// `k` fragments restore it: its share, a little per-segment overhead and
-/// room for one container (privacy mode).
-fn fragment_need(size: u64, k: u64) -> u64 {
+/// `k` fragments restore it: its share with a little per-segment overhead, as
+/// the storage keeps it (`overhead`, about 4 MiB objects), and room for one
+/// container (privacy mode).
+fn fragment_need(size: u64, k: u64, overhead: mistarcs_core::Overhead) -> u64 {
     let share = size.div_ceil(k.max(1));
-    share + share / 64 + 4 * 1024 * 1024
+    let bytes = share + share / 64;
+    overhead.stored(bytes, bytes.div_ceil(4 << 20).max(1)) + 4 * 1024 * 1024
 }
 
 #[cfg(test)]
@@ -412,8 +416,13 @@ mod quota_tests {
 
     #[test]
     fn a_fragment_needs_its_share_and_some_room() {
-        assert_eq!(fragment_need(0, 2), 4 * 1024 * 1024);
-        let need = fragment_need(100 * 1024 * 1024, 2);
+        let plain = mistarcs_core::Overhead::default();
+        assert_eq!(fragment_need(0, 2, plain), 4 * 1024 * 1024);
+        let need = fragment_need(100 * 1024 * 1024, 2, plain);
         assert!(need > 50 * 1024 * 1024 && need < 56 * 1024 * 1024, "{need}");
+        // as mails: about a third more
+        let mail = mistarcs_core::Overhead { ratio: 1.37, per_object: 1024 };
+        let need = fragment_need(100 * 1024 * 1024, 2, mail);
+        assert!(need > 68 * 1024 * 1024 && need < 76 * 1024 * 1024, "{need}");
     }
 }

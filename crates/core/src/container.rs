@@ -370,6 +370,10 @@ impl Backend for ContainerBackend {
         self.inner.quota().await
     }
 
+    async fn overhead(&self) -> crate::backend::Overhead {
+        self.inner.overhead().await
+    }
+
     fn as_container(&self) -> Option<&ContainerBackend> {
         Some(self)
     }

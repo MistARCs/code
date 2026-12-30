@@ -124,6 +124,11 @@ impl Node {
         left
     }
 
+    /// How much more space an object takes on the storage than its bytes.
+    pub async fn overhead(&self) -> crate::backend::Overhead {
+        self.backend.overhead().await
+    }
+
     /// How much space the storage has (one request), if it says.
     pub async fn quota(&self) -> Result<Option<crate::backend::Quota>> {
         let _permit = self.limit.acquire().await?;
@@ -609,18 +614,36 @@ impl Engine {
         self.nodes.get(name).cloned().with_context(|| format!("node '{name}' is not configured"))
     }
 
+    /// How much more space an object takes on each named storage than its
+    /// bytes (base64 in a mail, for example).
+    pub async fn overheads(&self, names: &[String]) -> HashMap<String, crate::backend::Overhead> {
+        join_all(names.iter().map(|name| async move {
+            let o = match self.node(name) {
+                Ok(node) => node.overhead().await,
+                Err(_) => Default::default(),
+            };
+            (name.clone(), o)
+        }))
+        .await
+        .into_iter()
+        .collect()
+    }
+
     /// The space of each named storage, asked in parallel; one that does not
     /// answer within `wait` reports an error. `Ok(None)`: it does not say.
     /// A storage with a `size` counts what the catalog keeps there (unless
-    /// the storage counted it itself).
+    /// the storage counted it itself), as the space it takes on the storage.
     pub async fn quotas(&self, names: &[String], wait: Duration) -> Vec<(String, Result<Option<crate::backend::Quota>>)> {
         let usage = self.node_usage();
         join_all(names.iter().map(|name| {
-            let ours = usage.get(name).map(|u| u.bytes).unwrap_or(0);
+            let (bytes, objects) = usage.get(name).map(|u| (u.bytes, u.fragments as u64)).unwrap_or((0, 0));
             async move {
                 let r = match self.node(name) {
                     Ok(node) => match tokio::time::timeout(wait, node.quota()).await {
-                        Ok(r) => r.map(|q| q.map(|q| with_catalog_use(q, ours))),
+                        Ok(r) => {
+                            let ours = node.overhead().await.stored(bytes, objects);
+                            r.map(|q| q.map(|q| with_catalog_use(q, ours)))
+                        }
                         Err(_) => Err(anyhow::anyhow!("no answer within {} s", wait.as_secs())),
                     },
                     Err(e) => Err(e),
