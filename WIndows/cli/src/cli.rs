@@ -31,6 +31,12 @@ pub(crate) struct Cli {
     #[arg(long, global = true, env = "MISTARCS_ENV_FILE")]
     pub(crate) env_file: Option<PathBuf>,
 
+    /// Privacy and remote mode: the encrypted node file, e.g. on a USB stick
+    /// (opened with the master password and the second factor, held in RAM
+    /// only; created by the first node add)
+    #[arg(long, global = true, env = "MISTARCS_NODES_FILE")]
+    pub(crate) nodes_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
 }

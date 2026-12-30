@@ -193,6 +193,9 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         started: Default::default(),
         busy,
         node_set: Default::default(),
+        nodes_file: cli.nodes_file.clone(),
+        ram_nodes: std::sync::Mutex::new(session.ram_nodes.clone()),
+        locator_cache: Default::default(),
     };
     // what a shell session kept
     if let Some(pw) = session.password.clone() {
@@ -237,6 +240,14 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         {
             session.locator = Some((home.clone(), st.locator.clone()));
         }
+        // a locator that opened the node file is right, even before a database exists
+        if ctx.nodes_file.is_some()
+            && ctx.node_set.get().is_some()
+            && let Some(l) = ctx.locator_cache.get()
+        {
+            session.locator = Some((home.clone(), l.clone()));
+        }
+        session.ram_nodes = ctx.ram_nodes.lock().unwrap_or_else(|e| e.into_inner()).clone();
         session.asked = ctx.asked.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // the file system for the shell's completion (only once unlocked:
         // never asks for anything itself)

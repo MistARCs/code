@@ -385,9 +385,28 @@ secrets). Not encrypted: `config.toml` (settings only, no nodes) and
 `nodes.vault`; `node list`, `node add`, `account …` therefore need the master
 password too (once per shell). A `[nodes]` section in `config.toml` is not
 read in local mode any more: the program says so and asks to add the nodes
-again. Remote mode has no local vault and still takes its nodes from
-`[nodes]` in `config.toml` (secrets as `env:` or `ask` there); a node file
-held only in RAM is planned for the privacy edition.
+again.
+
+**Nodes in privacy and remote mode.** There is no local vault, and nothing
+about the nodes may stay on the computer. The nodes come from one of:
+
+- **An encrypted node file, e.g. on a USB stick:** `--nodes-file <file>` (or
+  `MISTARCS_NODES_FILE`). It is opened with the master password and the
+  database's second factor (codeword or YubiKey: a key derived from the same
+  Argon2id result as the database, so it opens before the database is
+  found) and held in RAM only; `node add`, `node remove` and `account …`
+  write back only to that file. The first `node add` creates it. Secrets lie
+  inside the nodes there, as the whole file is encrypted. A found stick alone
+  is useless without the password and the second factor.
+- **Typed into the shell:** without `--nodes-file`, `node add` and `account
+  add` in `mistarcs shell` keep the nodes (with their secrets) in RAM only;
+  `lock` and `exit` forget them.
+- Remote mode only (not privacy): `[nodes]` in `config.toml` as before
+  (secrets as `env:` or `ask`).
+
+The password and the second factor are asked once and open both the node
+file and the database. Privacy mode refuses to write nodes anywhere on the
+computer.
 
 ## Manifest files (restore without catalog)
 

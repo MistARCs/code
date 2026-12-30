@@ -118,6 +118,13 @@ impl DbLocator {
     fn header_key(&self, slot: u16) -> SecretKey {
         Zeroizing::new(self.sub("header key", slot, 0))
     }
+
+    /// The key of a node file kept outside the computer (privacy and remote
+    /// mode): from the same password and second factor as the database, so
+    /// it opens before the database is found.
+    pub fn node_file_key(&self) -> SecretKey {
+        Zeroizing::new(self.sub("node file", 0, 0))
+    }
 }
 
 /// Contents of the database.

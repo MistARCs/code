@@ -54,9 +54,11 @@ operation, very large data sets.
   and in the static Tails build only its backup secret works so far.
 - **Credentials and nodes.** In local mode the nodes (providers, hosts, user
   names) are kept in the encrypted `nodes.vault`, their secrets in the
-  encrypted `secrets.vault`; `config.toml` holds only settings. Remote mode
-  still reads its nodes from `config.toml` (secrets as `env:` or `ask`); a
-  node file held only in RAM (privacy edition) is still to come.
+  encrypted `secrets.vault`; `config.toml` holds only settings. Privacy and
+  remote mode take them from an encrypted node file (e.g. on a USB stick,
+  opened with password + second factor, held in RAM) or from nodes typed
+  into the shell (RAM only); privacy mode never writes nodes to the
+  computer. Tested on Windows in the lab, not yet in Tails.
 - **Format changes.** Formats still change between alpha versions. Example:
   since the encrypted node file, a `[nodes]` section in `config.toml` is no
   longer read in local mode, so test setups made with an older version have

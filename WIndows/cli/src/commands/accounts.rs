@@ -5,10 +5,13 @@ use crate::*;
 pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
     match cmd {
         Cmd::Account(AccountCmd::Add { plugin, name, options, no_browser, no_test, auth_url, token_url }) => {
-            if ctx.remote {
-                bail!("remote mode keeps no local secrets.vault: add the account with `node add` and ask: or env: values");
+            // privacy/remote mode: the secrets go inside the node (encrypted node
+            // file or RAM); otherwise into secrets.vault
+            let inline = ctx.inline_secrets();
+            if ctx.remote && !inline {
+                bail!("remote mode keeps no local secrets.vault: give --nodes-file (an encrypted node file, e.g. on a USB stick), use the shell (nodes in RAM), or `node add` with ask: or env: values");
             }
-            if !ctx.vault_path().exists() {
+            if !inline && !ctx.vault_path().exists() {
                 bail!("no vault yet: run `mistarcs init` first (the account's secrets are kept encrypted with it)");
             }
             let Some(manifest) = ctx.connectors.manifest(&plugin).cloned() else {
@@ -20,7 +23,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 ctx.check_storage_class(&plugin, &plugin)?;
             }
             // unlock first: a wrong password should not cost a whole sign-in
-            let mut store = ctx.secret_store()?;
+            let mut store = if inline { None } else { Some(ctx.secret_store()?) };
             let existing: Vec<String> = ctx.nodes()?.names().cloned().collect();
             let o = accounts::Overrides { auth_url, token_url, open_browser: !no_browser };
             let acc = accounts::assistant(&manifest, name, &existing, &options, &ctx.proxy(), &o).await?;
@@ -41,19 +44,21 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     Err(e) => bail!("the test failed, nothing was saved: {e:#}"),
                 }
             }
-            for (k, v) in &acc.secrets {
-                store.set(k, v);
-            }
-            store.save()?;
-            ctx.save_node(&acc.name, &plugin, &acc.options)?;
+            let options = match &mut store {
+                Some(store) => {
+                    for (k, v) in &acc.secrets {
+                        store.set(k, v);
+                    }
+                    store.save()?;
+                    acc.options.clone()
+                }
+                // inside the node: the values instead of vault: references
+                None => resolved.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            };
+            ctx.save_node(&acc.name, &plugin, &options)?;
             ctx.out(json!({ "added": acc.name, "kind": plugin, "secrets": acc.secrets.len() }), || {
-                format!(
-                    "account '{}' saved: node in {}, {} secret(s) encrypted in {}",
-                    acc.name,
-                    ctx.nodes_place(),
-                    acc.secrets.len(),
-                    ctx.secrets_path().display()
-                )
+                let place = if inline { "inside the node".to_string() } else { format!("encrypted in {}", ctx.secrets_path().display()) };
+                format!("account '{}' saved: node in {}, {} secret(s) {place}", acc.name, ctx.nodes_place(), acc.secrets.len())
             });
             Ok(0)
         }
@@ -133,6 +138,17 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             let manifest = ctx.connectors.manifest(&nc.kind).cloned().with_context(|| ctx.connectors.missing(&nc.kind))?;
             if matches!(accounts::auth_of(&manifest, &nc.options), mistarcs_plugin_host::Auth::Fields) {
                 bail!("{} accounts have no sign-in to renew; remove the account and add it again", nc.kind);
+            }
+            // privacy/remote mode: the token lies inside the node (encrypted node file or RAM)
+            if ctx.inline_secrets() {
+                let secret = nc.options.get("client_secret").filter(|v| !accounts::is_reference(v)).cloned();
+                let o = accounts::Overrides { auth_url, token_url, open_browser: !no_browser };
+                let refresh = accounts::reauth(&manifest, &nc.options, secret.as_deref(), &ctx.proxy(), &o).await?;
+                let mut opts: Vec<(String, String)> = nc.options.iter().filter(|(k, _)| *k != "refresh_token").map(|(k, v)| (k.clone(), v.clone())).collect();
+                opts.push(("refresh_token".into(), refresh));
+                ctx.save_node(&name, &nc.kind, &opts)?;
+                ctx.out(json!({ "reauth": name }), || format!("account '{name}': new sign-in saved in {}", ctx.nodes_place()));
+                return Ok(0);
             }
             if nc.options.get("refresh_token").is_some_and(|v| !v.starts_with(accounts::PREFIX)) {
                 bail!("node '{name}' keeps its refresh token outside the vault ({}); renew it there or add the account again", nc.options["refresh_token"]);

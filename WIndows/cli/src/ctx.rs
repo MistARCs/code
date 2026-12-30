@@ -54,6 +54,12 @@ pub(crate) struct Ctx {
     pub(crate) busy: std::collections::HashSet<(String, String)>,
     /// the configured nodes, loaded on first use (see `nodes`)
     pub(crate) node_set: std::sync::OnceLock<config::NodeSet>,
+    /// privacy and remote mode: the encrypted node file (`--nodes-file`)
+    pub(crate) nodes_file: Option<PathBuf>,
+    /// privacy and remote mode in the shell: nodes typed in, held in RAM only
+    pub(crate) ram_nodes: std::sync::Mutex<Option<config::NodeSet>>,
+    /// the database locator (password + second factor), derived once per run
+    pub(crate) locator_cache: std::sync::OnceLock<DbLocator>,
 }
 
 /// What a command mostly does: picks the learned connections per node.
@@ -205,7 +211,13 @@ impl Ctx {
             return Ok(set);
         }
         let set = if self.remote {
-            self.config.node_set()
+            if let Some(path) = &self.nodes_file {
+                config::load_node_file_with(path, &self.locator()?.node_file_key(), config::PRIVATE_NODE_FILE_AAD)?
+            } else if let Some(set) = self.ram_nodes.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                set
+            } else {
+                self.config.node_set()
+            }
         } else {
             if !self.config.nodes.is_empty() {
                 bail!(
@@ -233,11 +245,21 @@ impl Ctx {
         Ok(self.node_set.get_or_init(|| set))
     }
 
-    /// Adds or replaces a node: in the encrypted node file, in remote mode
-    /// in config.toml.
+    /// Where secrets may lie as they are, inside the nodes: an encrypted node
+    /// file of privacy/remote mode, or nodes held in RAM.
+    pub(crate) fn inline_secrets(&self) -> bool {
+        self.remote && (self.nodes_file.is_some() || self.in_shell)
+    }
+
+    /// Adds or replaces a node: in the encrypted node file; in privacy and
+    /// remote mode in the node file given with --nodes-file, or in the shell
+    /// in RAM only (never on this computer).
     pub(crate) fn save_node(&self, name: &str, kind: &str, options: &[(String, String)]) -> Result<()> {
         if self.remote {
-            return config::write_node(&Self::config_path(&self.home), name, kind, options);
+            return self.change_remote_nodes(|set| {
+                set.set(name, kind, options);
+                Ok(())
+            });
         }
         anyhow::ensure!(self.vault_path().exists(), "no vault yet: run `mistarcs init` first (the nodes are kept encrypted with it)");
         let key = &self.keys()?.secrets;
@@ -246,10 +268,62 @@ impl Ctx {
         config::save_node_file(&self.nodes_path(), key, &set)
     }
 
+    /// Changes the nodes of privacy/remote mode where they are kept.
+    fn change_remote_nodes(&self, change: impl FnOnce(&mut config::NodeSet) -> Result<()>) -> Result<()> {
+        if let Some(path) = &self.nodes_file {
+            let key = self.locator()?.node_file_key();
+            let mut set = config::load_node_file_with(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
+            change(&mut set)?;
+            return config::save_node_file_with(path, &key, config::PRIVATE_NODE_FILE_AAD, &set);
+        }
+        if self.in_shell {
+            let mut ram = self.ram_nodes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut set = ram.clone().unwrap_or_else(|| self.config.node_set());
+            change(&mut set)?;
+            *ram = Some(set);
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.mode != Mode::Privacy,
+            "privacy mode never writes nodes to this computer: give --nodes-file <a file on a removable drive>, or add them in the shell (held in RAM only)"
+        );
+        let path = Self::config_path(&self.home);
+        let mut set = self.config.node_set();
+        change(&mut set)?;
+        // remote mode without a node file: config.toml as before
+        let raw = if path.exists() { std::fs::read_to_string(&path)? } else { String::new() };
+        let mut doc: toml_edit::DocumentMut = raw.parse().context("cannot parse configuration")?;
+        doc.remove("nodes");
+        std::fs::write(&path, doc.to_string())?;
+        for name in set.names() {
+            let nc = set.node(name)?;
+            let opts: Vec<(String, String)> = nc.options.into_iter().collect();
+            config::write_node(&path, name, &nc.kind, &opts)?;
+        }
+        Ok(())
+    }
+
+    /// The database locator (password + second factor): from the shell, or
+    /// asked once per run. Opens the node file and finds the database.
+    pub(crate) fn locator(&self) -> Result<&DbLocator> {
+        if let Some(l) = self.locator_cache.get() {
+            return Ok(l);
+        }
+        let l = match &self.session_locator {
+            Some(l) => l.clone(),
+            None => self.factor_answer(self.db_factor()?)?.locator(self.password()?.as_bytes())?,
+        };
+        Ok(self.locator_cache.get_or_init(|| l))
+    }
+
     /// Where `save_node` keeps the nodes (for messages).
     pub(crate) fn nodes_place(&self) -> String {
         if self.remote {
-            Self::config_path(&self.home).display().to_string()
+            match &self.nodes_file {
+                Some(p) => format!("{} (encrypted)", p.display()),
+                None if self.in_shell => "the shell's memory (gone when it ends or locks)".into(),
+                None => Self::config_path(&self.home).display().to_string(),
+            }
         } else {
             format!("{} (encrypted)", self.nodes_path().display())
         }
@@ -258,7 +332,10 @@ impl Ctx {
     /// Removes a node from where `save_node` keeps it.
     pub(crate) fn remove_node(&self, name: &str) -> Result<()> {
         if self.remote {
-            return config::remove_node(&Self::config_path(&self.home), name);
+            return self.change_remote_nodes(|set| {
+                anyhow::ensure!(set.nodes.remove(name).is_some(), "node '{name}' is not configured");
+                Ok(())
+            });
         }
         let key = &self.keys()?.secrets;
         let mut set = config::load_node_file(&self.nodes_path(), key)?;
@@ -271,7 +348,10 @@ impl Ctx {
     pub(crate) fn plain_secrets(&self) -> Vec<accounts::PlainSecret> {
         let Ok(set) = self.nodes() else { return Vec::new() };
         let nodes: Vec<(String, config::NodeConfig)> = set.names().filter_map(|n| set.node(n).ok().map(|c| (n.clone(), c))).collect();
-        accounts::plain_secrets(nodes.iter().map(|(n, c)| (n.as_str(), c.kind.as_str(), &c.options)), |k| self.connectors.manifest(k))
+        let found = accounts::plain_secrets(nodes.iter().map(|(n, c)| (n.as_str(), c.kind.as_str(), &c.options)), |k| self.connectors.manifest(k));
+        // values inside an encrypted node file (or in RAM) are not plain text on disk
+        let inside = self.remote && (self.nodes_file.is_some() || self.ram_nodes.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        found.into_iter().filter(|p| !(inside && p.plain == accounts::Plain::Config)).collect()
     }
 
     /// The encrypted account credentials (`vault:` option values).
@@ -448,14 +528,28 @@ impl Ctx {
             return Ok(s);
         }
         let factor = self.db_factor()?;
+        // the database's nodes must be known first (privacy: from the node file or typed in)
+        let set = self.nodes()?;
+        let missing: Vec<String> = self.db_nodes()?.into_iter().filter(|n| !set.contains(n)).collect();
+        if !missing.is_empty() {
+            let hint = match (&self.nodes_file, self.in_shell) {
+                (Some(f), _) => format!("add them to {} with node add", f.display()),
+                (None, true) => "add them with node add (held in RAM only), or start the shell with --nodes-file <file>".into(),
+                (None, false) => "give --nodes-file <the encrypted node file>".into(),
+            };
+            bail!("the database's nodes are not known yet ({}): {hint}", missing.join(", "));
+        }
         let engine = self.engine_nodes_only()?;
         let nodes = engine.node_handles(&self.db_nodes()?)?;
         // a shell session's locator first, then the TPM unlock aid; else ask
         let mut found = None;
-        if let Some(locator) = &self.session_locator
-            && let Some(l) = remote_db::locate(locator, &nodes).await?
-        {
-            found = Some((locator.clone(), Some(l)));
+        // a locator derived already (it opened the node file), else a shell
+        // session's locator: no second asking
+        if let Some(locator) = self.locator_cache.get().or(self.session_locator.as_ref()) {
+            let located = remote_db::locate(locator, &nodes).await?;
+            if located.is_some() || self.locator_cache.get().is_some() {
+                found = Some((locator.clone(), located));
+            }
         }
         if self.config.db.unlock.as_deref() == Some("tpm") && !self.tpm_enabled() && self.mode == Mode::Privacy && !self.quiet {
             eprintln!("privacy mode: the TPM unlock aid in config.toml is ignored");
@@ -477,7 +571,7 @@ impl Ctx {
         let (locator, located) = match found {
             Some(f) => f,
             None => {
-                let locator = self.factor_answer(factor)?.locator(self.password()?.as_bytes())?;
+                let locator = self.locator()?.clone();
                 let located = remote_db::locate(&locator, &nodes).await?;
                 (locator, located)
             }

@@ -23,6 +23,9 @@ pub(crate) struct Session {
     pub(crate) background: Vec<Background>,
     /// background deletions that finished, not yet in the catalog (home, result)
     pub(crate) finished: Vec<(PathBuf, mistarcs_core::PurgeOutcome)>,
+    /// privacy/remote mode: nodes typed into the shell (with their secrets),
+    /// held in RAM only; gone with `lock` and at the end
+    pub(crate) ram_nodes: Option<crate::config::NodeSet>,
 }
 
 /// A deletion running in the background while the shell takes the next
@@ -74,6 +77,7 @@ impl Session {
         self.cwd = None;
         self.prev_cwd = None;
         self.tree = None;
+        self.ram_nodes = None;
         for v in self.asked.values_mut() {
             v.zeroize();
         }
