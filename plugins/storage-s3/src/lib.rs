@@ -8,8 +8,9 @@
 //! it without moving data): `bucket`, `region` (required), `endpoint` (default
 //! `https://s3.<region>.amazonaws.com`), `access_key_id`, `secret_access_key`,
 //! `root` (default `/mistarcs/`), `enable_virtual_host_style` (default false:
-//! path-style URLs), `streams` (default 4). Objects are `<root>/<key>` in the
-//! bucket.
+//! path-style URLs, as most S3-compatible servers need them; set it to true for
+//! AWS, which wants the bucket in the host name), `streams` (default 4).
+//! Objects are `<root>/<key>` in the bucket.
 
 use hmac::{Hmac, Mac};
 use mistarcs_plugin_sdk::util::{percent_encode, xml_values};
@@ -173,7 +174,7 @@ impl StorageConnector for S3 {
             .option("root", &["identity", "advanced"], "prefix for the fragments")
             .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .default_value("/mistarcs/")
-            .option("enable_virtual_host_style", &["advanced"], "true: bucket.host URLs instead of path-style")
+            .option("enable_virtual_host_style", &["advanced"], "true: bucket.host URLs instead of path-style (set it for Amazon AWS)")
             .default_value("false")
             .option("streams", &["advanced"], "parallel requests")
             .default_value("4")
