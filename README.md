@@ -411,8 +411,10 @@ A storage sees neither file sizes nor where one fragment ends; a fragment is
 container is written. The data key of a file is kept only in the (encrypted)
 catalog, not in the fragment headers, so removing a file makes it unreadable
 at once; its container goes when no file refers to it any more. The
-wandering database and node tests stay plain objects. Data stored before
-containers stays readable.
+wandering database is stored as plain objects too, but every one of its
+fragments is filled up to the container size (inside the encryption), so it
+cannot be told apart from a container. Node tests stay plain. Data stored
+before containers stays readable.
 
 - **Filling:** a new file first fills the fullest container its fragments
   still fit into; only then a new one starts. The catalog knows every live

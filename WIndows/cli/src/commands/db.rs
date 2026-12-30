@@ -95,7 +95,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             let (targets, all, k) = ctx.db_targets(&engine)?;
             let avoid: Vec<u16> = std::iter::once(located.current.slot).chain(located.stale.iter().map(|v| v.slot)).collect();
             // same contents and generation, so local catalogs stay in step
-            let written = remote_db::write(&new_locator, &located.db, &targets, k, &avoid).await?;
+            let written = remote_db::write(&new_locator, &located.db, &targets, k, &avoid, ctx.db_padding()).await?;
             let check = remote_db::locate(&new_locator, &all).await?;
             if !check.as_ref().is_some_and(|l| l.current.slot == written.slot && l.db.generation == located.db.generation) {
                 let _ = remote_db::delete_version(&written, &all).await;

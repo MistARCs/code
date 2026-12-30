@@ -708,7 +708,7 @@ impl Ctx {
         let generation = expected.map(|g| g + 1).unwrap_or(1);
         let db = RemoteDb::new(keys.master(), tree.clone(), generation);
         let avoid: Vec<u16> = fresh.iter().flat_map(|l| std::iter::once(l.current.slot).chain(l.stale.iter().map(|v| v.slot))).collect();
-        let written = remote_db::write(&state.locator, &db, &targets, k, &avoid).await?;
+        let written = remote_db::write(&state.locator, &db, &targets, k, &avoid, self.db_padding()).await?;
         *self.written_generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
         // the new version is complete: remove all older ones
         let mut failed = 0;
@@ -937,6 +937,11 @@ impl Ctx {
     /// The engine over the configured nodes. With `containers`, every storage
     /// keeps only containers of one size (privacy mode; reading plain objects
     /// from before still works).
+    /// Privacy mode: database fragments as large as containers.
+    pub(crate) fn db_padding(&self) -> Option<usize> {
+        (self.mode == Mode::Privacy).then_some(mistarcs_core::container::DEFAULT_CAPACITY)
+    }
+
     pub(crate) fn engine_with(&self, catalog: Catalog, dir: Direction, containers: bool) -> Result<Engine> {
         let mut nodes = Vec::new();
         let trained = catalog.tree().settings.streams.clone();
