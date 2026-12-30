@@ -477,6 +477,7 @@ async fn delete_removed(ctx: &Ctx, engine: &mut Engine, removal: vfs::Removal, h
             }
             s
         });
+        ctx.report_containers(engine, false);
         return Ok(0);
     }
     // the whole queue in one go (also what earlier commands left): one table,
@@ -511,6 +512,7 @@ async fn delete_removed(ctx: &Ctx, engine: &mut Engine, removal: vfs::Removal, h
         }
         s
     });
+    ctx.report_containers(engine, false);
     Ok(if failed == 0 { 0 } else { 2 })
 }
 

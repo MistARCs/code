@@ -60,8 +60,8 @@ operation, very large data sets.
   into the shell (RAM only); privacy mode never writes nodes to the
   computer. Tested on Windows in the lab, not yet in Tails.
 - **Containers (privacy mode).** Storages keep only 4 MiB containers there;
-  small files still take a whole container each per storage (filling
-  existing containers and compaction are still to come).
+  new files fill partly used containers first, and `defrag` packs them when
+  removed files leave them half empty. Tested on Windows in the lab.
 - **Format changes.** Formats still change between alpha versions. Example:
   since the encrypted node file, a `[nodes]` section in `config.toml` is no
   longer read in local mode, so test setups made with an older version have

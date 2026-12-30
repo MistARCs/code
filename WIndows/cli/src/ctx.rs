@@ -603,6 +603,26 @@ impl Ctx {
         self.remote_state.get().context("remote database not loaded")
     }
 
+    /// Containers (privacy mode): how full they are per node (`all`), and a
+    /// `defrag` suggestion where it saves containers (always).
+    pub(crate) fn report_containers(&self, engine: &Engine, all: bool) {
+        if self.json || self.quiet {
+            return;
+        }
+        for (node, s) in engine.container_stats() {
+            if s.suggests_defrag() {
+                eprintln!(
+                    "containers on {node}: {} hold what fits into {} (filled {:.0} %); `mistarcs defrag` packs them",
+                    s.containers,
+                    s.needed(),
+                    s.fill() * 100.0
+                );
+            } else if all {
+                eprintln!("containers on {node}: {}, filled {:.0} %", s.containers, s.fill() * 100.0);
+            }
+        }
+    }
+
     /// Marks the database as in use before a command writes (see
     /// `remote_db::DbLock`): a fresh marker of another run means another
     /// device writes, or a run was aborted; then ask (or `--take-over`).

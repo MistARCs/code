@@ -24,7 +24,7 @@ pub use backend::{Backend, Capabilities, Stored, Target};
 pub use bundle::{BundleKey, ManifestBundle, NodeRef};
 pub use catalog::Catalog;
 pub use crypto::{Keys, VaultFile};
-pub use engine::{DeleteReport, Engine, PurgeJob, PurgeOutcome, PurgeReport, EngineOptions, FileHealth, HealthStatus, NodeStates, NodeTransfer, OpReport, Progress, TransferKind, TransferState, UploadReport};
+pub use engine::{ContainerStats, DefragNode, DeleteReport, Engine, PurgeJob, PurgeOutcome, PurgeReport, EngineOptions, FileHealth, HealthStatus, NodeStates, NodeTransfer, OpReport, Progress, TransferKind, TransferState, UploadReport};
 pub use download::DownloadReport;
 pub use manifest::FileManifest;
 pub use speed::SpeedChart;

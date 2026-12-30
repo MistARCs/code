@@ -115,6 +115,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 println!("{}", serde_json::to_string_pretty(&reports)?);
             }
             ctx.note_node_states(&mut engine).await;
+            ctx.report_containers(&engine, true);
             Ok(match worst {
                 HealthStatus::Healthy => 0,
                 HealthStatus::Degraded => 2,
@@ -363,6 +364,44 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 Some(r) if r.delete.failed > 0 => 2,
                 _ => 0,
             })
+        }
+
+        Cmd::Defrag { node } => {
+            let mut engine = ctx.engine()?;
+            if engine.container_stats().is_empty() {
+                ctx.out(json!({ "nodes": [] }), || "no containers to pack (containers are used in privacy mode)".into());
+                return Ok(0);
+            }
+            let report = engine.defrag(node.as_deref()).await?;
+            // the new places first, then the old containers go
+            engine.catalog.save()?;
+            ctx.persist(&engine.catalog).await?;
+            let purge = engine.purge(&ctx.down_nodes(), None).await;
+            engine.catalog.save()?;
+            if let Err(e) = ctx.persist(&engine.catalog).await {
+                eprintln!("warning: the shorter deletion queue could not be written to the remote database: {e:#}");
+            }
+            ctx.out(json!({ "nodes": report, "queued_fragments": purge.left }), || {
+                if report.is_empty() {
+                    return "nothing to pack: no node would save a container".into();
+                }
+                let mut s = String::new();
+                for r in &report {
+                    s.push_str(&format!(
+                        "{}: {} containers packed into {} ({} moved){}\n",
+                        r.node,
+                        r.before,
+                        r.after,
+                        human(r.bytes_moved),
+                        if r.unreadable > 0 { format!(", {} could not be read and stay", r.unreadable) } else { String::new() }
+                    ));
+                }
+                if purge.left > 0 {
+                    s.push_str(&format!("{} old containers wait in the deletion queue (pending shows them)\n", purge.left));
+                }
+                s.trim_end().to_string()
+            });
+            Ok(if report.iter().any(|r| r.unreadable > 0) { 2 } else { 0 })
         }
 
         Cmd::MoveFragments { from, to, prefix, allow_colocate } => {

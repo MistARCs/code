@@ -473,6 +473,30 @@ impl Tree {
         n
     }
 
+    /// Points fragments on `node` to their new place after their container
+    /// was rewritten: `moved` maps the old locator to the new one and its
+    /// hint. Returns how many fragments were moved.
+    pub fn relocate(&mut self, node: &str, moved: &HashMap<String, (String, Option<String>)>) -> usize {
+        let mut n = 0;
+        for m in self.contents.values_mut() {
+            for sh in m.segments.iter_mut().flat_map(|s| s.shards.iter_mut()) {
+                if sh.node == node
+                    && let Some((locator, hint)) = moved.get(&sh.locator)
+                {
+                    sh.locator = locator.clone();
+                    sh.hint = hint.clone();
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Queues one object for deletion (a container nothing refers to any more).
+    pub fn queue_object(&mut self, node: &str, locator: &str, hint: Option<String>) {
+        self.pending.entry(node.to_string()).or_default().entry(locator.to_string()).or_insert(Pending { hint, since_unix: now_unix() });
+    }
+
     /// The deletion queue, per node and locator.
     pub fn pending(&self) -> &BTreeMap<String, BTreeMap<String, Pending>> {
         &self.pending

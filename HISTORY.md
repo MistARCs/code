@@ -94,3 +94,6 @@ happened before, in short:
   does; a crash locks nobody out for more than 2 minutes (`--take-over`)
 - Fix: a second database write in the same command (e.g. `rm` in remote mode)
   no longer reports a change by another device
+- Containers step 2: new files fill partly used containers first; fill level
+  per storage; `defrag` packs half-empty containers and is suggested when
+  it saves at least 3 of them

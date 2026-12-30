@@ -52,6 +52,11 @@ pub fn container_of(locator: &str) -> Option<&str> {
     parse(locator).map(|(c, _, _)| c)
 }
 
+/// Container, offset and length of a fragment in a container.
+pub fn parse_locator(locator: &str) -> Option<(&str, usize, usize)> {
+    parse(locator)
+}
+
 /// `<container>@<offset>+<length>`
 fn parse(locator: &str) -> Option<(&str, usize, usize)> {
     let (container, span) = locator.rsplit_once('@')?;
