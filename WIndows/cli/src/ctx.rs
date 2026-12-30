@@ -980,7 +980,10 @@ impl Ctx {
         let p = &self.config.proxy;
         let socks5 = match (&p.socks5, p.tor) {
             (Some(a), _) => Some(a.clone()),
-            (None, Some(true)) => Some("127.0.0.1:9050".to_string()),
+            (None, Some(true)) => Some(crate::tails::TOR_SOCKS.to_string()),
+            // Tails: through Tor's SOCKS port unless switched off, so every
+            // storage gets a circuit of its own
+            (None, None) if crate::tails::is_tails() => Some(crate::tails::TOR_SOCKS.to_string()),
             _ => None,
         };
         mistarcs_backends::ProxyConfig { socks5, stream_isolation: p.stream_isolation.unwrap_or(true) }

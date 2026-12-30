@@ -899,7 +899,14 @@ leak. With a proxy configured there is no silent fallback: if the proxy is
 down, routed nodes fail instead of connecting directly.
 
 In **Tails** all traffic goes through Tor anyway (Tails routes it at network
-level), but only `[proxy] tor = true` gives per-node stream isolation.
+level), but only Tor's SOCKS port gives per-node stream isolation. MistARCs
+recognises Tails (`ID=tails` in `/etc/os-release`) and uses Tor's SOCKS port
+there without a `[proxy]` section; `tor = false` switches it off (it says
+that the storages then share circuits).
+
+Tails lets only its desktop user `amnesia` reach Tor's SOCKS port; its
+firewall refuses root. Run MistARCs as amnesia: as root every storage fails
+with "proxy unreachable", and MistARCs warns about it at the start.
 
 SFTP verifies the server's host key (`host_key = "SHA256:…"`), which matters
 over Tor where a malicious exit node could impersonate the server;

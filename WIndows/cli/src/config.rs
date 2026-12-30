@@ -713,6 +713,7 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 # SOCKS5 proxy (e.g. Tor) for all network nodes except ftp (which cannot be
 # routed and connects directly). Names are resolved by the proxy; if the proxy
 # is down, routed nodes fail instead of falling back to a direct connection.
+# In Tails Tor is used without this section (tor = false switches it off).
 # [proxy]
 # tor = true                # shortcut for socks5 = "127.0.0.1:9050"
 # socks5 = "127.0.0.1:9050"
