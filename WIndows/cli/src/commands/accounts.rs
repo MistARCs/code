@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8> {
+pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
     match cmd {
         Cmd::Account(AccountCmd::Add { plugin, name, options, no_browser, no_test, auth_url, token_url }) => {
             if ctx.remote {
@@ -50,7 +50,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 format!(
                     "account '{}' saved: node in {}, {} secret(s) encrypted in {}",
                     acc.name,
-                    config_path.display(),
+                    ctx.nodes_place(),
                     acc.secrets.len(),
                     ctx.secrets_path().display()
                 )
