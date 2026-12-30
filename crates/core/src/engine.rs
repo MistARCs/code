@@ -39,17 +39,24 @@ pub struct Node {
     pub backend: Arc<dyn Backend>,
     pub streams: usize,
     limit: Semaphore,
+    /// stores at once: `streams`, or more where the backend packs them
+    /// (containers)
+    pub writes: usize,
+    write_limit: Semaphore,
     pub(crate) speed: std::sync::Mutex<NodeSpeed>,
 }
 
 impl Node {
     pub fn new(name: impl Into<String>, backend: Arc<dyn Backend>) -> Self {
         let streams = backend.capabilities().max_concurrency.max(1);
+        let writes = backend.write_concurrency().unwrap_or(streams).max(streams);
         Self {
             name: name.into(),
             backend,
             streams,
             limit: Semaphore::new(streams),
+            writes,
+            write_limit: Semaphore::new(writes),
             speed: std::sync::Mutex::new(NodeSpeed::default()),
         }
     }
@@ -70,7 +77,7 @@ impl Node {
 
     /// Stores an object; returns its locator and the backend's hint.
     pub async fn put(&self, key: &str, data: Bytes) -> Result<Stored> {
-        let _permit = self.limit.acquire().await?;
+        let _permit = self.write_limit.acquire().await?;
         let len = data.len();
         let started = std::time::Instant::now();
         let r = with_retry(|| self.backend.put_hinted(key, data.clone())).await;
@@ -941,7 +948,9 @@ impl Engine {
         };
         let fallback = Arc::new(Fallback::new(&nodes, spares, n - k));
         let all_nodes = self.nodes.clone();
-        let results: Vec<Result<Option<StoredFragment>>> = per_node(&self.nodes, jobs, |job| {
+        // as many stores at once per storage as it takes (a container takes
+        // more than its storage's connections, to fill it)
+        let results: Vec<Result<Option<StoredFragment>>> = per_node_with(&self.nodes, jobs, |n| n.writes, |job| {
             let (source, live, failed, fallback, decoys, all_nodes) = (source.clone(), live.clone(), failed.clone(), fallback.clone(), written_decoys.clone(), all_nodes.clone());
             let nodes = &nodes;
             async move {
@@ -2396,13 +2405,22 @@ where
     F: Fn(I) -> Fut,
     Fut: Future<Output = T>,
 {
+    per_node_with(nodes, items, |n| n.streams, op).await
+}
+
+/// Like [`per_node`], with the number of items in flight per node from `width`.
+async fn per_node_with<I, T, F, Fut>(nodes: &NodeMap, items: Vec<(String, I)>, width: impl Fn(&Node) -> usize, op: F) -> Vec<T>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = T>,
+{
     let mut queues: BTreeMap<String, Vec<I>> = BTreeMap::new();
     for (node, item) in items {
         queues.entry(node).or_default().push(item);
     }
     let op = &op;
     let workers = queues.into_iter().map(|(name, items)| {
-        let width = nodes.get(&name).map(|n| n.streams).unwrap_or(1).max(1);
+        let width = nodes.get(&name).map(|n| width(n)).unwrap_or(1).max(1);
         stream::iter(items).map(op).buffer_unordered(width).collect::<Vec<T>>()
     });
     join_all(workers).await.into_iter().flatten().collect()
@@ -2725,6 +2743,35 @@ mod tests {
             e.get_file(path, &out).await.unwrap();
             assert_eq!(&std::fs::read(&out).unwrap(), data);
         }
+    }
+
+    #[tokio::test]
+    async fn a_storage_with_one_connection_still_gets_full_containers() {
+        use crate::container::ContainerBackend;
+        // one upload at a time and slow: a store returns only once its
+        // container is written, so with one fragment in flight every
+        // fragment used to get a container of its own
+        let stores: Vec<Arc<Store>> = (0..2).map(|_| Store::new(150, 1)).collect();
+        let capacity = 256 * 1024;
+        let nodes: Vec<(String, Arc<dyn Backend>)> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("n{i}"), Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, capacity)) as Arc<dyn Backend>))
+            .collect();
+        let options = EngineOptions { segment_size: 32 * 1024, probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        let names: Vec<String> = vec!["n0".into(), "n1".into()];
+        // 12 segments of 32 KiB: one fragment each per node, all fit into 2 containers
+        let (path, data) = temp_file("one-stream", 12 * 32 * 1024);
+        e.put_file(&path, "/f", &names, 1, false).await.unwrap();
+        for s in &stores {
+            let objects = s.data.lock().unwrap().len();
+            assert!(objects <= 2, "{objects} containers for 12 fragments of 32 KiB on a storage with one connection");
+        }
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/f", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
     }
 
     #[tokio::test]
