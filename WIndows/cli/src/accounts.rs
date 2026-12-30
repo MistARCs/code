@@ -214,8 +214,8 @@ and enter it below as size (later: account set <name> size=...).";
 /// decoy) use hides the fragments among its other data.
 pub const PRIVACY_SHARED_HINT: &str = "privacy mode: an account you also use for your own (or decoy) data hides the fragments \
 among them, but they share its quota. Keep size well below what is free there, so your own use never runs out of space. \
-At Outlook.com, for example, mail attachments (and so the fragments) count against the 5 GB Microsoft storage that OneDrive \
-uses too; when it is full, the mailbox neither sends nor receives.";
+A full mailbox, for example, neither sends nor receives (at Outlook.com attachments count against the 5 GB Microsoft storage \
+that OneDrive uses too; MistARCs stores its fragments as mail text).";
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
