@@ -148,10 +148,13 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
         }
 
         Cmd::Lls { path } => {
-            let dir = path.unwrap_or_else(|| PathBuf::from("."));
+            let path = path.unwrap_or_else(|| PathBuf::from("."));
+            // `*.exe`, `docs\\*.pdf`: a pattern in the last part (no shell expands it here)
+            let (dir, pattern) = split_pattern(&path);
             let mut names: Vec<String> = std::fs::read_dir(&dir)
                 .with_context(|| format!("cannot read {}", dir.display()))?
                 .filter_map(|e| e.ok())
+                .filter(|e| pattern.as_deref().is_none_or(|p| local_match(p, &e.file_name().to_string_lossy())))
                 .map(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
                     if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{n}/") } else { n }
@@ -167,6 +170,26 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// A local path whose last part has wildcards: (its directory, the pattern).
+fn split_pattern(path: &Path) -> (PathBuf, Option<String>) {
+    match path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        Some(name) if mistarcs_core::vfs::has_wildcards(&name) => {
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+            (dir, Some(name))
+        }
+        _ => (path.to_path_buf(), None),
+    }
+}
+
+/// Wildcard match of a local file name; Windows names ignore case.
+fn local_match(pattern: &str, name: &str) -> bool {
+    if cfg!(windows) {
+        mistarcs_core::vfs::glob_match(&pattern.to_lowercase(), &name.to_lowercase())
+    } else {
+        mistarcs_core::vfs::glob_match(pattern, name)
+    }
+}
 
 /// Expands every argument (wildcards, relative paths) against `cwd`.
 fn expand_all(tree: &Tree, cwd: &str, args: &[String]) -> Result<Vec<String>> {
@@ -804,4 +827,21 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
     catalog.save()?;
     ctx.persist(&catalog).await?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_in_the_last_part_lists_its_directory() {
+        assert_eq!(split_pattern(Path::new("*.exe")), (PathBuf::from("."), Some("*.exe".into())));
+        assert_eq!(split_pattern(Path::new("docs/a?.pdf")), (PathBuf::from("docs"), Some("a?.pdf".into())));
+        assert_eq!(split_pattern(Path::new("docs")), (PathBuf::from("docs"), None));
+        assert!(local_match("*.exe", "setup.exe"));
+        assert!(!local_match("*.exe", "setup.msi"));
+        if cfg!(windows) {
+            assert!(local_match("*.exe", "Yubico Authenticator Installer.EXE"));
+        }
+    }
 }
