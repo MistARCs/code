@@ -164,6 +164,8 @@ impl LineReader {
                         if !line.trim().is_empty() && complete::keep_in_history(&line) {
                             let _ = ed.add_history_entry(line.as_str());
                         }
+                        // the command may ask questions: normal line input for them
+                        crate::accounts::cooked_console();
                         return Some(line);
                     }
                     // Ctrl-C: drop the line, ask again

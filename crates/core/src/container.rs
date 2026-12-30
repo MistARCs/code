@@ -45,6 +45,11 @@ pub const DEFAULT_CAPACITY: usize = 4 * 1024 * 1024;
 pub const LINGER: Duration = Duration::from_millis(100);
 /// Privacy mode: a container is written after a random wait of up to this.
 pub const JITTER: Duration = Duration::from_millis(250);
+/// Fragments a container accepts at once, however few uploads its storage
+/// takes: enough to fill one, so a storage with one connection does not get
+/// a container per fragment (each store returns only once its container is
+/// written).
+const FILL_WRITES: usize = 16;
 /// Containers kept in memory for reading (neighbouring fragments of a file
 /// often share one).
 const CACHE: usize = 4;
@@ -128,10 +133,13 @@ pub struct ContainerBackend {
     state: Arc<Mutex<State>>,
     cache: Mutex<VecDeque<(String, Bytes)>>,
     rewrites: Arc<Mutex<Vec<Rewrite>>>,
+    /// container uploads at once: as many as the storage takes
+    uploads: Arc<tokio::sync::Semaphore>,
 }
 
 impl ContainerBackend {
     pub fn new(inner: Arc<dyn Backend>, capacity: usize) -> Self {
+        let streams = inner.capabilities().max_concurrency.max(1);
         let capacity = match inner.capabilities().max_object_size {
             Some(max) => capacity.min(max as usize),
             None => capacity,
@@ -143,6 +151,7 @@ impl ContainerBackend {
             state: Arc::new(Mutex::new(State { open: None, next_generation: 1, seed: None })),
             cache: Mutex::new(VecDeque::new()),
             rewrites: Arc::new(Mutex::new(Vec::new())),
+            uploads: Arc::new(tokio::sync::Semaphore::new(streams)),
         }
     }
 
@@ -200,7 +209,9 @@ impl ContainerBackend {
 
     /// Writes a closed container and tells every fragment in it where it is.
     /// A seeded container is read first and its live pieces come first.
-    async fn seal(inner: Arc<dyn Backend>, capacity: usize, mut open: Open, rewrites: Arc<Mutex<Vec<Rewrite>>>) {
+    async fn seal(inner: Arc<dyn Backend>, capacity: usize, mut open: Open, rewrites: Arc<Mutex<Vec<Rewrite>>>, uploads: Arc<tokio::sync::Semaphore>) {
+        // no more uploads at once than the storage takes
+        let _permit = uploads.acquire_owned().await.ok();
         let mut prefix = Vec::new();
         let mut moved = Vec::new();
         let mut retired = None;
@@ -279,6 +290,10 @@ impl Backend for ContainerBackend {
         c
     }
 
+    fn write_concurrency(&self) -> Option<usize> {
+        Some(self.inner.capabilities().max_concurrency.max(FILL_WRITES))
+    }
+
     async fn put(&self, key: &str, data: Bytes) -> Result<String> {
         Ok(self.put_hinted(key, data).await?.locator)
     }
@@ -313,19 +328,19 @@ impl Backend for ContainerBackend {
             (full, open.generation)
         };
         if let Some(full) = full {
-            let (inner, capacity, rewrites, jitter) = (self.inner.clone(), self.capacity, self.rewrites.clone(), self.jitter);
+            let (inner, capacity, rewrites, jitter, uploads) = (self.inner.clone(), self.capacity, self.rewrites.clone(), self.jitter, self.uploads.clone());
             tokio::spawn(async move {
                 Self::wait_random(jitter).await;
-                Self::seal(inner, capacity, full, rewrites).await
+                Self::seal(inner, capacity, full, rewrites, uploads).await
             });
         }
         // nothing more within LINGER: written as it is
-        let (inner, capacity, state, rewrites, jitter) = (self.inner.clone(), self.capacity, self.state.clone(), self.rewrites.clone(), self.jitter);
+        let (inner, capacity, state, rewrites, jitter, uploads) = (self.inner.clone(), self.capacity, self.state.clone(), self.rewrites.clone(), self.jitter, self.uploads.clone());
         tokio::spawn(async move {
             tokio::time::sleep(LINGER).await;
             if let Some(open) = Self::take(&state, Some(linger)) {
                 Self::wait_random(jitter).await;
-                Self::seal(inner, capacity, open, rewrites).await;
+                Self::seal(inner, capacity, open, rewrites, uploads).await;
             }
         });
         match rx.await {

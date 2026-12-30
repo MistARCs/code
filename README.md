@@ -164,7 +164,7 @@ from.
 | `get <path> [-o file\|-] [--repair]` | download (`-` = stdout); `--repair` heals what it finds |
 | `export <path> -o f [--password]`, `import f [--as path]` | manifest files |
 | `vault slot list / add / remove` | key slots |
-| `db push / status / pull [--merge]`, `--remote` | wandering remote database |
+| `db push [--new] / status / pull [--merge]`, `--remote` | wandering remote database |
 | `ls [-l] [-R] [-t] [-S] [path…]`, `cd`, `pwd`, `md`/`mkdir [-p]`, `rd`/`rmdir` | virtual file system: directories (see below) |
 | `mv <src…> <dst>`, `cp [-r] <src…> <dst>`, `rm [-r] [-f] <path…>` | move, copy (no upload), delete; wildcards `*` `?` |
 | `attr [+r\|-r\|+i\|-i] [--until DATE] [-R] <path…>` | attributes: read-only, immutable (optionally until a date) |
@@ -507,6 +507,14 @@ The password and the second factor are asked once and open both the node
 file and the database. Privacy mode refuses to write nodes anywhere on the
 computer.
 
+**The first database in privacy or remote mode:** with no local vault there
+is nothing to push, so `db push --new` creates a new, empty database with a
+new master key on the `[db]` nodes. It refuses if a database already answers
+to the password and second factor. Without a node file (nodes typed into the
+shell) it asks first, since a typo in the password or the codeword would make
+a second, separate database; a node file that opened has already proven
+both.
+
 ## Manifest files (restore without catalog)
 
 A manifest file holds everything needed to restore one file: the nodes (alias,
@@ -568,6 +576,7 @@ k = 2
 
 ```powershell
 mistarcs db push                 # write vault + catalog (asks for the codeword)
+mistarcs db push --new           # remote / privacy mode: create a new, empty database
 mistarcs db status               # find it and show where it is
 mistarcs --remote ls             # remote mode: nothing but config.toml on this machine
 mistarcs db pull [--merge]       # restore / merge vault.json and catalog locally
@@ -683,6 +692,41 @@ host (S3 region, a data-centre token like `fra1`, or a country-code domain like
 only a hint: it shows as `DE?` in `node list` and `node add` prints it, so you
 can set `jurisdiction=` to confirm. Generic hosts (`.com`, `.io`, …) stay
 unknown.
+
+### Choosing storages: four storages in four legal areas
+
+MistARCs does not force a choice of jurisdictions, but the protection against
+one authority or one provider getting at enough fragments depends on it. Our
+recommendation:
+
+- **Use at least four storages in four different legal areas.** With `k`
+  fragments needed to restore, no legal area should hold `k` or more of them.
+  Placement already spreads as evenly as it can and warns when one area could
+  restore a file alone; the arithmetic sets the limit: with `z` legal areas a
+  warning can only be avoided while `n <= z x (k - 1)` (3 areas: `n=5 k=3`
+  works, `n=4 k=2` does not). The same holds for the database (`[db] n` and
+  `k`).
+- **The company's seat counts more than the data centre.** A provider is
+  bound by the law of the country it is based in, wherever it keeps the data;
+  a US company with a data centre in Frankfurt is, in our assessment, still a
+  US company (see the US CLOUD Act). Set `jurisdiction=` to the seat of the
+  company, not to the location of the data.
+- **Some countries form one legal area in practice.** MistARCs compares
+  country codes only. Our assessment, not legal advice:
+  - **EU / EEA:** member states share instruments such as the European
+    Investigation Order, so Germany and Sweden are hardly two separate areas;
+    Norway, Iceland and Liechtenstein (EEA) are close to them.
+  - **Five Eyes:** the USA, the United Kingdom, Canada, Australia and New
+    Zealand work together closely on intelligence; treat them as one area
+    when the threat is a state.
+  - Further alliances and mutual legal assistance treaties tie other
+    countries together; spreading over continents and political blocs is
+    safer than spreading over neighbours.
+- **Use dedicated accounts** (see "Storage accounts" below) and know their quotas.
+
+A non-binding list of providers in different legal areas, with sources and
+the date they were checked, is in [docs/PROVIDERS.md](docs/PROVIDERS.md).
+Providers without a plugin yet can be added: see "Plugins".
 
 ### Filling storages evenly
 

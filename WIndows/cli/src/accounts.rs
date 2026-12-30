@@ -149,9 +149,46 @@ pub fn plain_secrets<'a>(
 // ---------------------------------------------------------------------------
 // questions
 
+/// A console left in raw mode (no echo, no line input) by the shell's line
+/// editor or an earlier hidden prompt swallows every key, and Enter never
+/// ends the line: every question switches it back to normal line input first.
+#[cfg(windows)]
+pub(crate) fn cooked_console() {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle,
+        STD_INPUT_HANDLE, SetConsoleMode,
+    };
+    // SAFETY: plain console calls on this process's standard input handle
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let mut mode = 0;
+        if GetConsoleMode(handle, &mut mode) != 0 {
+            let cooked = (mode | ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT) & !ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if cooked != mode {
+                SetConsoleMode(handle, cooked);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn cooked_console() {}
+
+/// A hidden answer (password, key) from the console in normal line mode.
+pub(crate) fn hidden(prompt: impl ToString) -> std::io::Result<String> {
+    cooked_console();
+    rpassword::prompt_password(prompt)
+}
+
+/// One line from standard input; the console in normal line mode first.
+pub(crate) fn read_answer_line(line: &mut String) -> std::io::Result<usize> {
+    cooked_console();
+    std::io::stdin().read_line(line)
+}
+
 fn read_line() -> Result<String> {
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line).context("cannot read the answer")?;
+    read_answer_line(&mut line).context("cannot read the answer")?;
     Ok(line.trim_end_matches(['\n', '\r']).trim().to_string())
 }
 
@@ -169,7 +206,7 @@ pub fn ask(label: &str, default: Option<&str>) -> Result<String> {
 /// A hidden question (a line from stdin when not on a terminal).
 pub fn ask_secret(label: &str) -> Result<String> {
     if std::io::stdin().is_terminal() {
-        return rpassword::prompt_password(format!("{label}: ")).context("cannot read the answer");
+        return hidden(format!("{label}: ")).context("cannot read the answer");
     }
     eprint!("{label}: ");
     std::io::stderr().flush().ok();
