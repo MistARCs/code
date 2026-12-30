@@ -36,6 +36,33 @@ pub struct Stored {
     pub hint: Option<String>,
 }
 
+/// How much space a storage has (bytes); `None` where the storage does not
+/// say. Not every storage knows: S3, FTP or a messenger report nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Quota {
+    pub total: Option<u64>,
+    pub used: Option<u64>,
+    pub free: Option<u64>,
+}
+
+impl Quota {
+    /// Free space: as reported, or total minus used.
+    pub fn free_bytes(&self) -> Option<u64> {
+        self.free.or_else(|| Some(self.total?.saturating_sub(self.used?)))
+    }
+
+    /// Used space: as reported, or total minus free.
+    pub fn used_bytes(&self) -> Option<u64> {
+        self.used.or_else(|| Some(self.total?.saturating_sub(self.free?)))
+    }
+
+    /// Share in use (0..1), if total and used (or free) are known.
+    pub fn used_share(&self) -> Option<f64> {
+        let total = self.total.filter(|t| *t > 0)?;
+        Some((self.used_bytes()? as f64 / total as f64).min(1.0))
+    }
+}
+
 /// A stored object to delete: its locator and the hint from storing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -104,6 +131,11 @@ pub trait Backend: Send + Sync {
     /// Lists locators of all fragments stored by MistARCs on this backend.
     async fn list(&self) -> Result<Vec<String>> {
         bail!("{} does not support listing", self.kind())
+    }
+
+    /// How much space the storage has; `None` if it does not say.
+    async fn quota(&self) -> Result<Option<Quota>> {
+        Ok(None)
     }
 
     /// The container layer, if this backend is one (privacy mode).

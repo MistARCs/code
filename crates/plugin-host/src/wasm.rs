@@ -945,6 +945,19 @@ impl Backend for WasmBackend {
         answer(self.plugin.kind, (code, out)).map(|_| ())
     }
 
+    async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
+        let args = vec![mistarcs_plugin_sdk::QUOTA.as_bytes().to_vec(), Vec::new()];
+        match self.call_raw("mistarcs_call", args).await {
+            Ok((abi::OK, out)) if out.is_empty() => Ok(None),
+            Ok((abi::OK, out)) => Ok(Some(serde_json::from_slice(&out).map_err(|e| anyhow::anyhow!("{}: invalid quota answer: {e}", self.plugin.kind))?)),
+            // an older plugin (no such operation or no `call` at all)
+            Ok((_, err)) if String::from_utf8_lossy(&err).contains("has no operation") => Ok(None),
+            Err(e) if format!("{e:#}").contains("mistarcs_call") => Ok(None),
+            Ok((_, err)) => Err(anyhow::anyhow!("{}: quota: {}", self.plugin.kind, String::from_utf8_lossy(&err))),
+            Err(e) => Err(e.context(format!("{}: quota", self.plugin.kind))),
+        }
+    }
+
     async fn delete_many(&self, targets: &[mistarcs_core::Target]) -> Vec<(String, String)> {
         use std::sync::atomic::Ordering;
         if self.batch.load(Ordering::Relaxed) {

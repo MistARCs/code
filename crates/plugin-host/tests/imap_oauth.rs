@@ -181,8 +181,13 @@ fn session(
         }
         let reply = if upper == "CAPABILITY" {
             let ir = if sasl_ir { " SASL-IR" } else { "" };
-            out.write_all(format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2{ir}\r\n").as_bytes())?;
+            out.write_all(format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 QUOTA{ir}\r\n").as_bytes())?;
             "OK done".to_string()
+        } else if upper.starts_with("GETQUOTAROOT") {
+            // 3 MiB used of 1 GiB, counted in KiB
+            let name = quoted_strings(cmd).into_iter().next().unwrap_or_default();
+            out.write_all(format!("* QUOTAROOT \"{name}\" \"\"\r\n* QUOTA \"\" (STORAGE 3072 1048576)\r\n").as_bytes())?;
+            "OK quota".to_string()
         } else if upper.starts_with("LOGIN") {
             logins.fetch_add(1, Ordering::SeqCst);
             "NO passwords are not taken here".to_string()
@@ -314,6 +319,8 @@ async fn signs_in_with_xoauth2_and_round_trips() {
     assert_eq!(node.get(&locator).await.unwrap(), data);
     assert!(node.exists(&locator).await.unwrap());
     assert_eq!(node.list().await.unwrap(), vec![KEY.to_string()]);
+    let q = node.quota().await.unwrap().expect("the server offers QUOTA");
+    assert_eq!((q.total, q.used_bytes()), (Some(1 << 30), Some(3 << 20)));
     node.delete(&locator).await.unwrap();
     assert!(!node.exists(&locator).await.unwrap());
 

@@ -240,6 +240,26 @@ fn api_error(what: &str, resp: &HttpResponse) -> Error {
 }
 
 /// Decodes a successful JSON response.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct About {
+    #[serde(default)]
+    storage_quota: StorageQuota,
+}
+
+/// Drive gives int64 values as strings; `limit` is missing when unlimited.
+#[derive(Deserialize, Default)]
+struct StorageQuota {
+    limit: Option<String>,
+    usage: Option<String>,
+}
+
+/// The account's quota from `about?fields=storageQuota`.
+fn about_quota(about: &About) -> Quota {
+    let num = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<u64>().ok());
+    Quota { total: num(&about.storage_quota.limit), used: num(&about.storage_quota.usage), free: None }
+}
+
 fn parse<T: DeserializeOwned>(resp: &HttpResponse, what: &str) -> Result<T> {
     if !resp.is_success() {
         return Err(api_error(what, resp));
@@ -807,6 +827,15 @@ impl StorageConnector for Gdrive {
         }
     }
 
+    /// The account's storage quota. A shared drive has none of its own.
+    fn quota(&self) -> Result<Option<Quota>> {
+        if self.drive_id.is_some() {
+            return Ok(None);
+        }
+        let resp = self.call("GET", &format!("{}/drive/v3/about?fields=storageQuota", self.api), &[], &[])?;
+        Ok(Some(about_quota(&parse::<About>(&resp, "quota")?)))
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         let mut keys: Vec<String> = self.entries()?.into_iter().map(|(name, _)| name).collect();
         keys.sort();
@@ -996,6 +1025,14 @@ mod tests {
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn quota_from_about() {
+        let about: About = serde_json::from_str(r#"{"storageQuota":{"limit":"16106127360","usage":"5368709120","usageInDrive":"1"}}"#).unwrap();
+        assert_eq!(about_quota(&about), Quota { total: Some(16_106_127_360), used: Some(5_368_709_120), free: None });
+        let unlimited: About = serde_json::from_str(r#"{"storageQuota":{"usage":"42"}}"#).unwrap();
+        assert_eq!(about_quota(&unlimited), Quota { total: None, used: Some(42), free: None });
     }
 
     #[test]

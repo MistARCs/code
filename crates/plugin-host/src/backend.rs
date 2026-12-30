@@ -272,6 +272,28 @@ impl Backend for PluginBackend {
         check(self.inner.plugin.kind, code, &out)
     }
 
+    async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
+        if !self.inner.plugin.has_call() {
+            return Ok(None);
+        }
+        let r = self
+            .call(move |i| {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let op = mistarcs_plugin_sdk::QUOTA;
+                // SAFETY: `node` is open while `inner` lives
+                let code = unsafe { (i.plugin.vt().call)(i.node, Slice::of(op.as_bytes()), Slice::of(b""), Sink::bytes(&mut out), Sink::bytes(&mut err)) };
+                if code == abi::OK { Ok(out) } else { Err(anyhow!("{}", String::from_utf8_lossy(&err))) }
+            })
+            .await;
+        match r {
+            Ok(out) if out.is_empty() => Ok(None),
+            Ok(out) => Ok(Some(serde_json::from_slice(&out).map_err(|e| anyhow!("{}: invalid quota answer: {e}", self.inner.plugin.kind))?)),
+            // an older plugin
+            Err(e) if format!("{e:#}").contains("has no operation") => Ok(None),
+            Err(e) => Err(e.context(format!("{}: quota", self.inner.plugin.kind))),
+        }
+    }
+
     async fn delete_many(&self, targets: &[mistarcs_core::Target]) -> Vec<(String, String)> {
         if self.inner.plugin.has_call() && self.batch.load(Ordering::Relaxed) {
             // hints only for plugins that understand them

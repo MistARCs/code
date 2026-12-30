@@ -17,6 +17,7 @@
 //!   fingerprints, so existing nodes and manifests stay valid.
 
 mod backend;
+mod disk;
 mod host_api;
 mod smartcard;
 mod native;
@@ -329,9 +330,15 @@ impl Connectors {
         };
         let tag = self.fingerprint(kind, opts);
         let (ctx, options_json, max_concurrency, throttle_kbps) = prepare(plugin.manifest(), tag, opts, proxy)?;
+        let dir = ctx.dir.clone();
         let inner: Arc<dyn Backend> = match plugin {
             Loaded::Native(p) => Arc::new(backend::PluginBackend::open(p.clone(), host_api::HostTable::new(ctx), options_json)?),
             Loaded::Wasm(p) => Arc::new(wasm::WasmBackend::open(p.clone(), ctx, options_json)?),
+        };
+        // a storage in a directory of this computer: the drive's free space
+        let inner: Arc<dyn Backend> = match dir {
+            Some(dir) => Arc::new(disk::DiskQuota::new(inner, dir)),
+            None => inner,
         };
         let max_file_size = opts
             .get("max_file_size")

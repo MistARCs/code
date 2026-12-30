@@ -366,6 +366,10 @@ impl Backend for ContainerBackend {
         self.inner.list().await
     }
 
+    async fn quota(&self) -> Result<Option<crate::backend::Quota>> {
+        self.inner.quota().await
+    }
+
     fn as_container(&self) -> Option<&ContainerBackend> {
         Some(self)
     }

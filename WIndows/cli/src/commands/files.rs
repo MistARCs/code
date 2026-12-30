@@ -84,7 +84,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             };
             // nodes that are down get no fragments (the file has fewer then)
             let down = ctx.down_nodes();
-            let (skipped, pool): (Vec<String>, Vec<String>) = pool.into_iter().partition(|n| down.contains(n));
+            let (skipped, mut pool): (Vec<String>, Vec<String>) = pool.into_iter().partition(|n| down.contains(n));
             if !skipped.is_empty() && !ctx.json {
                 eprintln!("note: left out because down: {} (see node list)", skipped.join(", "));
             }
@@ -94,6 +94,34 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 if !distinct.contains(nm) {
                     distinct.push(nm.clone());
                 }
+            }
+            // storages without room for a fragment get none; a storage that does
+            // not say how much space it has is used as before
+            let size = std::fs::metadata(&file).with_context(|| format!("cannot read {}", file.display()))?.len();
+            let k_guess = k.or(ctx.config.defaults.k).unwrap_or(2).max(1) as u64;
+            let need = fragment_need(size, k_guess);
+            let quotas = engine.quotas(&distinct, std::time::Duration::from_secs(15)).await;
+            let (mut full, mut full_names) = (Vec::new(), Vec::new());
+            for (name, q) in &quotas {
+                let Ok(Some(q)) = q else { continue };
+                match q.free_bytes() {
+                    Some(free) if free < need => {
+                        full.push(format!("{name} ({} free, needs about {})", human(free), human(need)));
+                        full_names.push(name.clone());
+                    }
+                    _ if q.used_share().is_some_and(|s| s >= NEARLY_FULL) => eprintln!("warning: {name} is nearly full: {}", space(q)),
+                    _ => {}
+                }
+            }
+            if !full.is_empty() {
+                if explicit {
+                    bail!("not enough space on: {}", full.join(", "));
+                }
+                if !ctx.json {
+                    eprintln!("note: left out because full: {}", full.join(", "));
+                }
+                distinct.retain(|n| !full_names.contains(n));
+                pool.retain(|n| !full_names.contains(n));
             }
             if distinct.len() < 2 {
                 bail!("at least 2 nodes are needed (available: {})", distinct.len());
@@ -311,5 +339,25 @@ mod tests {
         let d = Path::new("out");
         assert_eq!(manifest_file_for(d, "/work/a.pdf"), d.join("work").join("a.pdf.mam"));
         assert_eq!(manifest_file_for(d, "/x/../y:z?.txt"), d.join("x").join("__").join("y_z_.txt.mam"));
+    }
+}
+
+/// About what one fragment of a `size`-byte file takes on a storage when any
+/// `k` fragments restore it: its share, a little per-segment overhead and
+/// room for one container (privacy mode).
+fn fragment_need(size: u64, k: u64) -> u64 {
+    let share = size.div_ceil(k.max(1));
+    share + share / 64 + 4 * 1024 * 1024
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::fragment_need;
+
+    #[test]
+    fn a_fragment_needs_its_share_and_some_room() {
+        assert_eq!(fragment_need(0, 2), 4 * 1024 * 1024);
+        let need = fragment_need(100 * 1024 * 1024, 2);
+        assert!(need > 50 * 1024 * 1024 && need < 56 * 1024 * 1024, "{need}");
     }
 }
