@@ -16,6 +16,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
         Cmd::Db(DbCmd::Fetch) => fetch(ctx).await,
         Cmd::Db(DbCmd::Status) => status(ctx).await,
         Cmd::Db(DbCmd::Copy { path }) => copy(ctx, &path),
+        Cmd::Db(DbCmd::Config { values, import }) => settings(ctx, &values, import),
         _ => bail!("not a stick command"),
     }
 }
@@ -87,6 +88,8 @@ async fn new(ctx: &Ctx) -> Result<u8> {
 
 async fn store(ctx: &Ctx) -> Result<u8> {
     let mut db = ctx.stick_db()?.cloned().context("no database on the stick: nothing to store (`mistarcs db status` shows where it is)")?;
+    // the settings travel too, so a new stick finds everything again
+    db.settings = ctx.stick_file()?.settings.as_ref().filter(|t| !t.is_empty()).map(toml::to_string).transpose()?;
     // the nodes travel with it, so a lost node file can be rebuilt
     let set = ctx.nodes()?;
     db.nodes = set
@@ -197,6 +200,19 @@ async fn fetch(ctx: &Ctx) -> Result<u8> {
             }
         }
     }
+    // the settings it carries fill in what the stick lacks (a value set on
+    // the stick, e.g. db.nodes to find the database again, wins)
+    if let Some(text) = db.settings.take() {
+        let carried: toml::Table = toml::from_str(&text).context("the database's settings are damaged")?;
+        let settings = file.settings.get_or_insert_with(toml::Table::new);
+        for (section, values) in carried {
+            if let (Some(dst), toml::Value::Table(src)) = (settings.entry(section).or_insert_with(|| toml::Value::Table(toml::Table::new())).as_table_mut(), values) {
+                for (k, v) in src {
+                    dst.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
     file.database = Some(Zeroizing::new(db.to_json()?));
     config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
     // on the stick and read back: now the storages let go of it
@@ -255,6 +271,52 @@ async fn status(ctx: &Ctx) -> Result<u8> {
             s
         },
     );
+    Ok(0)
+}
+
+/// `db config`: the settings the stick file keeps.
+fn settings(ctx: &Ctx, values: &[String], import: bool) -> Result<u8> {
+    let path = stick_path(ctx)?;
+    let key = ctx.locator()?.node_file_key();
+    let (mut file, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
+    let mut table = file.settings.clone().unwrap_or_default();
+    if values.is_empty() && !import {
+        let text = if table.is_empty() { String::new() } else { toml::to_string(&table)? };
+        ctx.out(json!({ "settings": table }), || {
+            if text.is_empty() {
+                "no settings in the stick file (`mistarcs db config db.nodes=a,b,c,d`, or --import from config.toml)".to_string()
+            } else {
+                format!("settings in the stick file ({}):\n{}", path.display(), text.trim_end())
+            }
+        });
+        return Ok(0);
+    }
+    let mut changed = Vec::new();
+    if import {
+        let (from, found) = ctx.config.stick_settings();
+        ensure!(!found.is_empty(), "config.toml has none of the settings a stick file keeps; nothing imported");
+        for (section, v) in from {
+            let dst = table.entry(section).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let (Some(d), toml::Value::Table(src)) = (dst.as_table_mut(), v) {
+                d.extend(src);
+            }
+        }
+        changed.extend(found.iter().map(|k| k.to_string()));
+    }
+    for v in values {
+        let (k, val) = v.split_once('=').with_context(|| format!("'{v}' is not key=value"))?;
+        config::set_stick_setting(&mut table, k.trim(), val)?;
+        changed.push(k.trim().to_string());
+    }
+    file.settings = Some(table);
+    config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+    ctx.out(json!({ "changed": changed, "imported": import }), || {
+        let mut s = format!("stick file settings changed: {}", changed.join(", "));
+        if import {
+            s.push_str("\nremove them from config.toml now: there they lie in plain text (only mode and the second factor stay there)");
+        }
+        s
+    });
     Ok(0)
 }
 

@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 use zeroize::Zeroizing;
 use serde::Deserialize;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub defaults: Defaults,
@@ -42,7 +42,7 @@ pub struct Config {
 
 /// Plugins (see ARCHITECTURE.md). Official plugins (installed with the
 /// program) load automatically; the user's own plugins load once activated.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct PluginsSection {
     /// File names of the user's own plugins that the user activated.
     #[serde(default)]
@@ -54,7 +54,7 @@ pub struct PluginsSection {
 
 /// SOCKS5 proxy (e.g. Tor) for all network connections: plugins connect only
 /// through the program's transport layer, which applies it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct ProxySection {
     /// SOCKS5 address, e.g. "127.0.0.1:9050".
     pub socks5: Option<String>,
@@ -65,14 +65,14 @@ pub struct ProxySection {
 }
 
 /// Settings for development and testing only.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct DevConfig {
     /// allow consumer and experimental node kinds in the team edition
     pub allow_any_storage_class: Option<bool>,
 }
 
 /// The wandering remote database.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct DbConfig {
     /// nodes the database may move between (must support listing)
     pub nodes: Option<Vec<String>>,
@@ -92,7 +92,7 @@ pub struct DbConfig {
     pub unlock: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct Defaults {
     pub k: Option<usize>,
     pub nodes: Option<Vec<String>>,
@@ -330,6 +330,9 @@ pub fn save_node_file_with(path: &Path, key: &mistarcs_core::crypto::SecretKey, 
 #[derive(Default, Clone)]
 pub struct StickFile {
     pub nodes: NodeSet,
+    /// privacy mode's settings ([db] nodes/n/k, [defaults], [proxy]): kept
+    /// here instead of in config.toml, where they would lie in plain text
+    pub settings: Option<toml::Table>,
     /// the database as JSON (`RemoteDb`); `None` while it is stored on the
     /// storages, or before one exists
     pub database: Option<Zeroizing<String>>,
@@ -339,6 +342,9 @@ impl StickFile {
     fn to_text(&self) -> Result<Zeroizing<String>> {
         let mut root = toml::Table::new();
         root.insert("nodes".into(), toml::Value::Table(self.nodes.nodes.iter().map(|(k, v)| (k.clone(), toml::Value::Table(v.clone()))).collect()));
+        if let Some(settings) = self.settings.as_ref().filter(|t| !t.is_empty()) {
+            root.insert("settings".into(), toml::Value::Table(settings.clone()));
+        }
         if let Some(db) = &self.database {
             root.insert("database".into(), toml::Value::String(db.to_string()));
         }
@@ -352,14 +358,145 @@ impl StickFile {
             nodes: BTreeMap<String, toml::Table>,
             #[serde(default)]
             database: Option<String>,
+            #[serde(default)]
+            settings: Option<toml::Table>,
         }
         let raw: Raw = toml::from_str(text).context("not valid TOML")?;
         let nodes = NodeSet { nodes: raw.nodes };
         for name in nodes.names() {
             nodes.node(name)?;
         }
-        Ok(Self { nodes, database: raw.database.map(Zeroizing::new) })
+        if let Some(t) = &raw.settings {
+            StickSettings::parse(t)?;
+        }
+        Ok(Self { nodes, settings: raw.settings, database: raw.database.map(Zeroizing::new) })
     }
+}
+
+/// The settings a stick file can keep: what privacy mode needs beyond the
+/// second factor (which must be known before the file opens).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StickSettings {
+    #[serde(default)]
+    db: DbConfig,
+    #[serde(default)]
+    defaults: Defaults,
+    #[serde(default)]
+    proxy: ProxySection,
+}
+
+/// Keys `db config` accepts, with their kind of value.
+pub const STICK_KEYS: &[(&str, &str)] = &[
+    ("db.nodes", "list"),
+    ("db.n", "number"),
+    ("db.k", "number"),
+    ("defaults.n", "number"),
+    ("defaults.k", "number"),
+    ("defaults.nodes", "list"),
+    ("defaults.segment_size", "size"),
+    ("defaults.max_ram", "text"),
+    ("defaults.probe_min_segments", "number"),
+    ("defaults.slow_factor", "decimal"),
+    ("proxy.tor", "bool"),
+    ("proxy.socks5", "text"),
+    ("proxy.stream_isolation", "bool"),
+];
+
+impl StickSettings {
+    fn parse(t: &toml::Table) -> Result<Self> {
+        let s: Self = toml::Value::Table(t.clone()).try_into().context("the stick file's settings are damaged")?;
+        ensure!(
+            s.db.factor.is_none() && s.db.yubikey_slot.is_none() && s.db.unlock.is_none() && s.db.remote.is_none(),
+            "the stick file's settings may not hold the second factor"
+        );
+        ensure!(s.defaults.mode.is_none() && s.defaults.edition.is_none(), "the stick file's settings may not hold the mode");
+        Ok(s)
+    }
+}
+
+impl Config {
+    /// This configuration with a stick file's settings over it: privacy mode
+    /// keeps [db] nodes/n/k, [defaults] and [proxy] in the encrypted stick
+    /// file; mode and second factor stay in config.toml.
+    pub fn with_stick_settings(&self, settings: &toml::Table) -> Result<Config> {
+        let s = StickSettings::parse(settings)?;
+        let mut c = self.clone();
+        macro_rules! over {
+            ($($dst:expr => $src:expr),* $(,)?) => { $( if $src.is_some() { $dst = $src.clone(); } )* };
+        }
+        over!(
+            c.db.nodes => s.db.nodes, c.db.n => s.db.n, c.db.k => s.db.k,
+            c.defaults.n => s.defaults.n, c.defaults.k => s.defaults.k, c.defaults.nodes => s.defaults.nodes,
+            c.defaults.segment_size => s.defaults.segment_size, c.defaults.max_ram => s.defaults.max_ram,
+            c.defaults.probe_min_segments => s.defaults.probe_min_segments, c.defaults.slow_factor => s.defaults.slow_factor,
+            c.proxy.tor => s.proxy.tor, c.proxy.socks5 => s.proxy.socks5, c.proxy.stream_isolation => s.proxy.stream_isolation,
+        );
+        Ok(c)
+    }
+
+    /// The settings of this configuration a stick file can keep (`db config
+    /// --import`), and the keys found.
+    pub fn stick_settings(&self) -> (toml::Table, Vec<&'static str>) {
+        let mut t = toml::Table::new();
+        let mut found = Vec::new();
+        let list = |v: &Vec<String>| toml::Value::Array(v.iter().map(|s| toml::Value::String(s.clone())).collect());
+        let mut put = |key: &'static str, v: Option<toml::Value>| {
+            if let Some(v) = v {
+                let (section, name) = key.split_once('.').expect("section.key");
+                t.entry(section).or_insert_with(|| toml::Value::Table(toml::Table::new())).as_table_mut().expect("a table").insert(name.into(), v);
+                found.push(key);
+            }
+        };
+        put("db.nodes", self.db.nodes.as_ref().map(list));
+        put("db.n", self.db.n.map(|v| toml::Value::Integer(v as i64)));
+        put("db.k", self.db.k.map(|v| toml::Value::Integer(v as i64)));
+        put("defaults.n", self.defaults.n.map(|v| toml::Value::Integer(v as i64)));
+        put("defaults.k", self.defaults.k.map(|v| toml::Value::Integer(v as i64)));
+        put("defaults.nodes", self.defaults.nodes.as_ref().map(list));
+        put("defaults.segment_size", self.defaults.segment_size.map(|v| toml::Value::Integer(v as i64)));
+        put("defaults.max_ram", self.defaults.max_ram.clone().map(toml::Value::String));
+        put("defaults.probe_min_segments", self.defaults.probe_min_segments.map(|v| toml::Value::Integer(v as i64)));
+        put("defaults.slow_factor", self.defaults.slow_factor.map(toml::Value::Float));
+        put("proxy.tor", self.proxy.tor.map(toml::Value::Boolean));
+        put("proxy.socks5", self.proxy.socks5.clone().map(toml::Value::String));
+        put("proxy.stream_isolation", self.proxy.stream_isolation.map(toml::Value::Boolean));
+        (t, found)
+    }
+}
+
+/// Sets one key of a stick file's settings (`db config key=value`); an empty
+/// value removes it.
+pub fn set_stick_setting(settings: &mut toml::Table, key: &str, value: &str) -> Result<()> {
+    let Some((_, kind)) = STICK_KEYS.iter().find(|(k, _)| *k == key) else {
+        let keys: Vec<&str> = STICK_KEYS.iter().map(|(k, _)| *k).collect();
+        bail!("'{key}' is not kept in the stick file (keys: {}); mode and second factor stay in config.toml", keys.join(", "));
+    };
+    let (section, name) = key.split_once('.').expect("section.key");
+    let value = value.trim();
+    let table = settings.entry(section).or_insert_with(|| toml::Value::Table(toml::Table::new())).as_table_mut().context("damaged settings")?;
+    if value.is_empty() {
+        table.remove(name);
+        if table.is_empty() {
+            settings.remove(section);
+        }
+        return Ok(());
+    }
+    let v = match *kind {
+        "list" => toml::Value::Array(value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| toml::Value::String(s.into())).collect()),
+        "number" => toml::Value::Integer(value.parse::<u32>().with_context(|| format!("{key} is a whole number"))?.into()),
+        "size" => toml::Value::Integer(i64::try_from(parse_size(value)?).context("too large")?),
+        "decimal" => toml::Value::Float(value.parse().with_context(|| format!("{key} is a number"))?),
+        "bool" => toml::Value::Boolean(match value {
+            "true" | "on" | "yes" => true,
+            "false" | "off" | "no" => false,
+            _ => bail!("{key} is true or false"),
+        }),
+        _ => toml::Value::String(value.into()),
+    };
+    table.insert(name.into(), v);
+    StickSettings::parse(settings)?;
+    Ok(())
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -821,9 +958,9 @@ mod tests {
         let (empty, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();
         assert!(empty.nodes.nodes.is_empty() && empty.database.is_none() && note.is_none(), "no file: empty");
 
-        let file = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("{\"db\":\"one \\\"quoted\\\"\"}".into())) };
+        let file = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("{\"db\":\"one \\\"quoted\\\"\"}".into())) };
         save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &file).unwrap();
-        let second = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("{\"db\":2}".into())) };
+        let second = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("{\"db\":2}".into())) };
         save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &second).unwrap();
         assert!(!sibling(&path, ".prev").exists(), "the previous version is wiped after the write");
         assert!(!sibling(&path, ".new").exists());
@@ -840,14 +977,49 @@ mod tests {
     }
 
     #[test]
+    fn the_stick_file_keeps_settings_over_config_toml() {
+        let mut t = toml::Table::new();
+        set_stick_setting(&mut t, "db.nodes", "a, b,c").unwrap();
+        set_stick_setting(&mut t, "db.k", "3").unwrap();
+        set_stick_setting(&mut t, "defaults.segment_size", "2MiB").unwrap();
+        set_stick_setting(&mut t, "proxy.tor", "off").unwrap();
+        assert!(set_stick_setting(&mut t, "db.factor", "yubikey").is_err(), "the factor stays outside");
+        assert!(set_stick_setting(&mut t, "defaults.mode", "single").is_err(), "the mode stays outside");
+        assert!(set_stick_setting(&mut t, "db.k", "three").is_err());
+
+        let outside: Config = toml::from_str("[defaults]\nmode = \"privacy\"\nn = 5\n[db]\nnodes = [\"x\"]\nk = 2\nfactor = \"codeword\"\n").unwrap();
+        let c = outside.with_stick_settings(&t).unwrap();
+        assert_eq!(c.db.nodes.as_deref(), Some(&["a".to_string(), "b".into(), "c".into()][..]), "the stick wins");
+        assert_eq!((c.db.k, c.defaults.n, c.defaults.segment_size), (Some(3), Some(5), Some(2 * 1024 * 1024)), "outside fills the rest");
+        assert_eq!((c.proxy.tor, c.db.factor.as_deref(), c.defaults.mode.as_deref()), (Some(false), Some("codeword"), Some("privacy")));
+
+        // an empty value removes a key, and an empty section with it
+        set_stick_setting(&mut t, "proxy.tor", "").unwrap();
+        assert!(!t.contains_key("proxy"));
+
+        // they round-trip through the encrypted file
+        let dir = stick_dir("settings");
+        let path = dir.join("nodes.mistarcs");
+        let key = mistarcs_core::crypto::random_key();
+        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &StickFile { nodes: sample_nodes(), settings: Some(t.clone()), database: None }).unwrap();
+        assert_eq!(load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap().0.settings, Some(t));
+
+        // what config.toml holds that the stick file can keep
+        let (from, found) = outside.stick_settings();
+        assert_eq!(found, vec!["db.nodes", "db.k", "defaults.n"]);
+        assert!(from["db"].get("factor").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_interrupted_stick_write_is_recovered() {
         let dir = stick_dir("recover");
         let path = dir.join("nodes.mistarcs");
         let key = mistarcs_core::crypto::random_key();
-        let old = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("old".into())) };
+        let old = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("old".into())) };
         save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &old).unwrap();
         // crashed after the old file became .prev, before .new took its place
-        let new = StickFile { nodes: sample_nodes(), database: Some(Zeroizing::new("new".into())) };
+        let new = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("new".into())) };
         save_stick(&sibling(&path, ".new"), &key, PRIVATE_NODE_FILE_AAD, &new).unwrap();
         std::fs::rename(&path, sibling(&path, ".prev")).unwrap();
         let (back, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();

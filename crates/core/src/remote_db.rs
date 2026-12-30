@@ -165,6 +165,9 @@ pub struct RemoteDb {
     /// node file can be rebuilt from it
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nodes: BTreeMap<String, BTreeMap<String, String>>,
+    /// privacy mode: the stick file's settings (TOML), carried with the nodes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
     /// what the conversion from version 1 had to change
     #[serde(skip)]
     pub notes: Vec<String>,
@@ -180,6 +183,7 @@ impl RemoteDb {
             files: BTreeMap::new(),
             tree,
             nodes: BTreeMap::new(),
+            settings: None,
             notes: Vec::new(),
         }
     }

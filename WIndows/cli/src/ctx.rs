@@ -5,7 +5,7 @@ use crate::*;
 pub(crate) type NodeList = Vec<Arc<mistarcs_core::engine::Node>>;
 
 /// Resolves the operating mode: policy wins, then config, then the legacy
-/// `edition = "team"`, otherwise single.
+/// `edition = "team"`, then privacy in Tails, otherwise single.
 pub(crate) fn resolve_mode(config: &Config, policy: &Policy) -> Result<Mode> {
     if let Some(m) = &policy.policy.mode {
         return Mode::parse(m).context("invalid mode in policy");
@@ -15,6 +15,10 @@ pub(crate) fn resolve_mode(config: &Config, policy: &Policy) -> Result<Mode> {
     }
     if config.defaults.edition.as_deref().map(str::trim) == Some("team") {
         return Ok(Mode::Team);
+    }
+    // Tails is what privacy mode is made for: no config.toml needed there
+    if crate::tails::is_tails() {
+        return Ok(Mode::Privacy);
     }
     Ok(Mode::Single)
 }
@@ -69,6 +73,8 @@ pub(crate) struct Ctx {
     pub(crate) stick_cache: std::sync::OnceLock<config::StickFile>,
     /// the database on the stick (privacy mode), parsed once per run
     pub(crate) stick_db_cache: std::sync::OnceLock<Option<RemoteDb>>,
+    /// config.toml with the stick file's settings over it (see `cfg`)
+    pub(crate) effective: std::sync::OnceLock<Config>,
 }
 
 /// Privacy mode with a stick file, but no database on it.
@@ -345,6 +351,31 @@ impl Ctx {
         Ok(self.locator_cache.get_or_init(|| l))
     }
 
+    /// The settings in effect: config.toml, and with a stick the settings the
+    /// stick file keeps ([db] nodes/n/k, [defaults], [proxy]) over it. Mode,
+    /// second factor and plugins always come from config.toml.
+    pub(crate) fn cfg(&self) -> &Config {
+        if !self.stick() {
+            return &self.config;
+        }
+        self.effective.get_or_init(|| {
+            let merged = self.stick_file().ok().and_then(|f| f.settings.as_ref()).map(|t| self.config.with_stick_settings(t));
+            match merged {
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
+                    eprintln!("warning: {e:#}; config.toml alone is used");
+                    self.config.clone()
+                }
+                None => {
+                    if !self.quiet && !self.json && !self.config.stick_settings().1.is_empty() {
+                        eprintln!("note: config.toml holds settings in plain text that the stick file can keep: `mistarcs db config --import`");
+                    }
+                    self.config.clone()
+                }
+            }
+        })
+    }
+
     /// Privacy mode with a stick file: the database lives on the stick while
     /// the user works (written after every change), and on the storages only
     /// when moved there (`db store`).
@@ -482,7 +513,13 @@ impl Ctx {
 
     /// Nodes released for the remote database.
     pub(crate) fn db_nodes(&self) -> Result<Vec<String>> {
-        let nodes = self.config.db.nodes.clone().context("no nodes released for the database ([db] nodes in config.toml)")?;
+        let nodes = self.cfg().db.nodes.clone().with_context(|| {
+            if self.stick() {
+                "no nodes released for the database: `mistarcs db config db.nodes=a,b,c,d` keeps them in the stick file"
+            } else {
+                "no nodes released for the database ([db] nodes in config.toml)"
+            }
+        })?;
         ensure!(nodes.len() >= 2, "[db] nodes needs at least 2 nodes");
         Ok(nodes)
     }
@@ -598,8 +635,8 @@ impl Ctx {
     /// and k.
     pub(crate) fn db_targets(&self, engine: &Engine) -> Result<(NodeList, NodeList, usize)> {
         let names = self.db_nodes()?;
-        let n = self.config.db.n.unwrap_or(4).min(names.len());
-        let k = self.config.db.k.unwrap_or(n - n / 2);
+        let n = self.cfg().db.n.unwrap_or(4).min(names.len());
+        let k = self.cfg().db.k.unwrap_or(n - n / 2);
         let candidates = self.candidates(engine, &names);
         let placement = placement::choose(&candidates, n, k, true)?;
         for w in &placement.warnings {
@@ -977,7 +1014,11 @@ impl Ctx {
     }
 
     pub(crate) fn proxy(&self) -> mistarcs_backends::ProxyConfig {
-        let p = &self.config.proxy;
+        Self::proxy_from(&self.cfg().proxy)
+    }
+
+    /// The proxy a [proxy] section gives (Tails: Tor unless switched off).
+    pub(crate) fn proxy_from(p: &config::ProxySection) -> mistarcs_backends::ProxyConfig {
         let socks5 = match (&p.socks5, p.tor) {
             (Some(a), _) => Some(a.clone()),
             (None, Some(true)) => Some(crate::tails::TOR_SOCKS.to_string()),
@@ -1048,15 +1089,15 @@ impl Ctx {
         }
         let privacy = self.mode == Mode::Privacy;
         let mut options = EngineOptions { keys_only_in_catalog: privacy, mix_order: privacy, ..Default::default() };
-        if let Some(s) = self.config.defaults.segment_size {
+        if let Some(s) = self.cfg().defaults.segment_size {
             options.segment_size = s;
         }
-        let ram = self.policy.policy.max_ram.as_deref().or(self.config.defaults.max_ram.as_deref());
+        let ram = self.policy.policy.max_ram.as_deref().or(self.cfg().defaults.max_ram.as_deref());
         options.ram_budget = config::ram_budget(ram)?;
-        if let Some(p) = self.config.defaults.probe_min_segments {
+        if let Some(p) = self.cfg().defaults.probe_min_segments {
             options.probe_min_segments = p;
         }
-        if let Some(f) = self.config.defaults.slow_factor {
+        if let Some(f) = self.cfg().defaults.slow_factor {
             options.slow_factor = f.max(1.0);
         }
         let mut engine = Engine::new(nodes, catalog, options);

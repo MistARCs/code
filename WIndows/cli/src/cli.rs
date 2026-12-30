@@ -420,6 +420,16 @@ pub(crate) enum DbCmd {
     /// to the stick, read back, then deleted on the storages); restores the
     /// nodes it carries
     Fetch,
+    /// Privacy mode: the settings the stick file keeps instead of config.toml
+    /// ([db] nodes/n/k, [defaults], [proxy]): show them, set key=value
+    /// (empty value removes), or take them over from config.toml
+    Config {
+        /// key=value, e.g. db.nodes=aws,gd,od,s3 db.n=5 db.k=3 proxy.tor=true
+        values: Vec<String>,
+        /// Take the settings from config.toml into the stick file
+        #[arg(long, conflicts_with = "values")]
+        import: bool,
+    },
     /// Privacy mode: copy the stick file to another place (a second stick)
     Copy {
         /// Where the copy goes

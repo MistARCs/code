@@ -77,7 +77,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             let explicit = !nodes.is_empty();
             let pool = if explicit {
                 nodes
-            } else if let Some(d) = &ctx.config.defaults.nodes {
+            } else if let Some(d) = &ctx.cfg().defaults.nodes {
                 d.clone()
             } else {
                 engine.node_names()
@@ -97,7 +97,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             }
             // storages without room for a fragment get none
             let size = std::fs::metadata(&file).with_context(|| format!("cannot read {}", file.display()))?.len();
-            let k_guess = k.or(ctx.config.defaults.k).unwrap_or(2).max(1) as u64;
+            let k_guess = k.or(ctx.cfg().defaults.k).unwrap_or(2).max(1) as u64;
             let quotas = engine.quotas(&distinct, std::time::Duration::from_secs(15)).await;
             // what a fragment takes on each storage (a mail: about a third more)
             let overheads = engine.overheads(&distinct).await;
@@ -138,7 +138,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     UnknownSpace::Normal => unknown.clone(),
                     UnknownSpace::Explicit => Vec::new(),
                     UnknownSpace::Last => {
-                        let wanted = ctx.config.defaults.n.unwrap_or(2).max(2);
+                        let wanted = ctx.cfg().defaults.n.unwrap_or(2).max(2);
                         let known = distinct.len() - unknown.len();
                         unknown.iter().take(wanted.saturating_sub(known)).cloned().collect()
                     }
@@ -162,12 +162,12 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             let n = match shards {
                 Some(s) => s,
                 None if explicit => pool.len(),
-                None => ctx.config.defaults.n.unwrap_or(distinct.len()).min(distinct.len()),
+                None => ctx.cfg().defaults.n.unwrap_or(distinct.len()).min(distinct.len()),
             };
             if n < 2 {
                 bail!("at least 2 fragments are needed");
             }
-            let k = k.or(ctx.config.defaults.k).unwrap_or(n - n / 2);
+            let k = k.or(ctx.cfg().defaults.k).unwrap_or(n - n / 2);
             // --shards (more fragments than nodes) uses weighted placement;
             // explicit nodes without --shards are used as given (and checked);
             // otherwise placement spreads one fragment per node by jurisdiction.
