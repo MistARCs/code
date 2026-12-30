@@ -736,7 +736,7 @@ impl Ctx {
                 let set = self.nodes().ok();
                 let weight = set.and_then(|s| s.weight(n)).or(capacity).unwrap_or(1.0);
                 let jurisdiction = set.and_then(|s| s.jurisdiction_effective(n)).map(|(code, _)| code);
-                placement::Candidate { name: n.clone(), jurisdiction, capacity, weight, site: set.and_then(|s| s.site(n)) }
+                placement::Candidate { name: n.clone(), jurisdiction, capacity, weight, site: set.and_then(|s| s.site(n)), fill: None }
             })
             .collect()
     }

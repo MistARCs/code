@@ -169,14 +169,31 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             // --shards (more fragments than nodes) uses weighted placement;
             // explicit nodes without --shards are used as given (and checked);
             // otherwise placement spreads one fragment per node by jurisdiction.
+            // settings placement.balance: the emptiest storages (in percent) first;
+            // jurisdictions and sites still come first. A storage without a
+            // limit (S3 without size) or without a known fill counts as unknown.
+            let balance = engine.catalog.tree().settings.balance;
+            let fills: HashMap<String, f64> = quotas
+                .iter()
+                .filter_map(|(n, q)| match q {
+                    Ok(Some(q)) if balance && !q.unlimited => q.used_share().map(|s| (n.clone(), s)),
+                    _ => None,
+                })
+                .collect();
+            let with_fill = |mut c: Vec<placement::Candidate>| {
+                for x in &mut c {
+                    x.fill = fills.get(&x.name).copied();
+                }
+                c
+            };
             let (nodes, warnings) = if shards.is_some() {
-                let p = placement::spread(&ctx.candidates(&engine, &distinct), n, k, false)?;
+                let p = placement::spread(&with_fill(ctx.candidates(&engine, &distinct)), n, k, false)?;
                 (p.nodes, p.warnings)
             } else if explicit {
                 let w = placement::check(&ctx.candidates(&engine, &pool), k);
                 (pool, w)
             } else {
-                let p = placement::choose(&ctx.candidates(&engine, &distinct), n, k, false)?;
+                let p = placement::choose(&with_fill(ctx.candidates(&engine, &distinct)), n, k, false)?;
                 (p.nodes, p.warnings)
             };
             // warnings are shown even with --quiet
