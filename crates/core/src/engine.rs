@@ -149,7 +149,8 @@ where
     loop {
         match f().await {
             Ok(v) => return Ok(v),
-            Err(e) if attempt + 1 >= RETRIES => return Err(e),
+            // a full storage stays full: no point asking again
+            Err(e) if attempt + 1 >= RETRIES || crate::backend::is_full(&e) => return Err(e),
             Err(_) => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
@@ -260,6 +261,9 @@ pub struct NodeTransfer {
 pub struct UploadReport {
     pub elapsed_ms: u128,
     pub nodes: BTreeMap<String, NodeTransfer>,
+    /// storages that ran full during the upload, and where their fragments
+    /// went instead (full, replacement)
+    pub redirected: Vec<(String, String)>,
 }
 
 /// Live counters of one upload, shared by its segment tasks.
@@ -307,11 +311,11 @@ impl UploadLive {
                 *b
             };
             let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = nodes.get_mut(&node.name) {
-                e.fragments += 1;
-                e.bytes += len as u64;
-                e.bps = Some(e.bytes as f64 / busy.as_secs_f64().max(0.001));
-            }
+            // a storage that took over from a full one is shown too
+            let e = nodes.entry(node.name.clone()).or_insert_with(|| NodeTransfer { streams: node.streams, planned: Some(0), ..Default::default() });
+            e.fragments += 1;
+            e.bytes += len as u64;
+            e.bps = Some(e.bytes as f64 / busy.as_secs_f64().max(0.001));
         }
         self.send();
     }
@@ -336,7 +340,7 @@ impl UploadLive {
     }
 
     fn report(&self) -> UploadReport {
-        UploadReport { elapsed_ms: self.started.elapsed().as_millis(), nodes: self.nodes.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+        UploadReport { elapsed_ms: self.started.elapsed().as_millis(), nodes: self.nodes.lock().unwrap_or_else(|e| e.into_inner()).clone(), redirected: Vec::new() }
     }
 }
 
@@ -437,6 +441,9 @@ pub struct Engine {
     keys: Option<Arc<Keys>>,
     /// nodes that did not answer during this engine's life (one command)
     unreachable: Arc<Unreachable>,
+    /// storages that may take fragments when one runs full during an upload,
+    /// in the order to try; None = every other storage
+    spares: Option<Vec<String>>,
 }
 
 /// After this many requests that could not reach a node (each already
@@ -506,7 +513,13 @@ pub struct NodeStates {
 impl Engine {
     pub fn new(nodes: Vec<(String, Arc<dyn Backend>)>, catalog: Catalog, options: EngineOptions) -> Self {
         let map = nodes.into_iter().map(|(name, b)| (name.clone(), Arc::new(Node::new(name, b)))).collect();
-        Self { nodes: Arc::new(map), catalog, options, progress: None, keys: None, unreachable: Arc::default() }
+        Self { nodes: Arc::new(map), catalog, options, progress: None, keys: None, unreachable: Arc::default(), spares: None }
+    }
+
+    /// Storages that may take fragments when one runs full during an upload
+    /// (in the order to try). Without it every other storage may.
+    pub fn set_spares(&mut self, names: Vec<String>) {
+        self.spares = Some(names);
     }
 
     pub fn set_progress(&mut self, f: ProgressFn) {
@@ -831,13 +844,19 @@ impl Engine {
         let jobs: Vec<(String, (u32, usize))> =
             (0..segment_count).flat_map(|seg| nodes.iter().enumerate().map(move |(i, node)| (node.name.clone(), (seg, i)))).collect();
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // a storage that runs full hands its fragments to another one
+        let spares: Vec<Arc<Node>> = match &self.spares {
+            Some(names) => names.iter().filter(|s| !node_names.contains(s)).filter_map(|s| self.nodes.get(s).cloned()).collect(),
+            None => self.nodes.values().filter(|x| !node_names.contains(&x.name)).cloned().collect(),
+        };
+        let fallback = Arc::new(Fallback::new(&nodes, spares, n - k));
         let results: Vec<Result<Option<StoredFragment>>> = per_node(&self.nodes, jobs, |(seg, shard)| {
-            let (node, source, live, failed) = (nodes[shard].clone(), source.clone(), live.clone(), failed.clone());
+            let (node, source, live, failed, fallback) = (nodes[shard].clone(), source.clone(), live.clone(), failed.clone(), fallback.clone());
             async move {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(None); // another fragment failed: the upload is rolled back anyway
                 }
-                let r = store_fragment(&node, &source, &live, seg, shard).await;
+                let r = store_placed(&fallback, &node, &source, &live, seg, shard).await;
                 if r.is_err() {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -902,7 +921,9 @@ impl Engine {
             self.purge(&HashSet::new(), None).await;
             self.catalog.save()?;
         }
-        Ok((manifest, live.report()))
+        let mut report = live.report();
+        report.redirected = fallback.moved();
+        Ok((manifest, report))
     }
 
     // -- read ----------------------------------------------------------------
@@ -1725,6 +1746,96 @@ struct StoredFragment {
     segment_len: usize,
     shard_len: usize,
     info: ShardInfo,
+}
+
+/// Where fragments go when a storage runs full during an upload: the spare
+/// storages first, then the file's own ones, while no storage holds more than
+/// n - k fragments of a segment (losing it must leave k).
+struct Fallback {
+    order: Vec<Arc<Node>>,
+    cap: usize,
+    state: std::sync::Mutex<FallbackState>,
+}
+
+struct FallbackState {
+    full: HashSet<String>,
+    /// shard -> the storage that takes it from now on
+    redirect: HashMap<usize, Arc<Node>>,
+    /// the storage of every shard, after redirects
+    holder: Vec<String>,
+    moved: Vec<(String, String)>,
+}
+
+impl Fallback {
+    fn new(planned: &[Arc<Node>], spares: Vec<Arc<Node>>, cap: usize) -> Self {
+        let mut order = spares;
+        for p in planned {
+            if !order.iter().any(|o| o.name == p.name) {
+                order.push(p.clone());
+            }
+        }
+        let holder = planned.iter().map(|p| p.name.clone()).collect();
+        Self { order, cap, state: std::sync::Mutex::new(FallbackState { full: HashSet::new(), redirect: HashMap::new(), holder, moved: Vec::new() }) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FallbackState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The storage for `shard`: the planned one, or the one that took over.
+    fn node_for(&self, shard: usize, planned: &Arc<Node>) -> Arc<Node> {
+        self.state().redirect.get(&shard).cloned().unwrap_or_else(|| planned.clone())
+    }
+
+    fn is_full(&self, name: &str) -> bool {
+        self.state().full.contains(name)
+    }
+
+    /// `full` has no room for `shard`: the storage that takes it from now on,
+    /// or None if no storage with room may take it.
+    fn replace(&self, shard: usize, full: &Node) -> Option<Arc<Node>> {
+        let mut s = self.state();
+        s.full.insert(full.name.clone());
+        if let Some(r) = s.redirect.get(&shard)
+            && !s.full.contains(&r.name)
+        {
+            return Some(r.clone());
+        }
+        let pick = self
+            .order
+            .iter()
+            .find(|c| !s.full.contains(&c.name) && s.holder.iter().enumerate().filter(|(i, h)| *i != shard && **h == c.name).count() < self.cap)?
+            .clone();
+        s.holder[shard] = pick.name.clone();
+        s.redirect.insert(shard, pick.clone());
+        let step = (full.name.clone(), pick.name.clone());
+        if !s.moved.contains(&step) {
+            s.moved.push(step);
+        }
+        Some(pick)
+    }
+
+    fn moved(&self) -> Vec<(String, String)> {
+        self.state().moved.clone()
+    }
+}
+
+/// Stores fragment `shard` of segment `seg` on its storage; when that one is
+/// full, on the next one with room (see [`Fallback`]).
+async fn store_placed(fb: &Fallback, planned: &Arc<Node>, source: &Arc<UploadSource>, live: &UploadLive, seg: u32, shard: usize) -> Result<StoredFragment> {
+    let mut node = fb.node_for(shard, planned);
+    loop {
+        if fb.is_full(&node.name) {
+            node = fb.replace(shard, &node).with_context(|| format!("segment {seg}: '{}' is full and no other storage may take its fragment", node.name))?;
+        }
+        match store_fragment(&node, source, live, seg, shard).await {
+            Err(e) if crate::backend::is_full(&e) => match fb.replace(shard, &node) {
+                Some(next) => node = next,
+                None => return Err(e.context("no other storage has room for it")),
+            },
+            r => return r,
+        }
+    }
 }
 
 /// Builds fragment `shard` of segment `seg` and stores it on `node`.
@@ -2639,6 +2750,80 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(*seen, (0..=12).collect::<Vec<u32>>());
         assert_eq!(done.lock().unwrap().len(), 12);
+    }
+
+    /// A storage that takes `room` objects and then reports that it is full.
+    struct Filling {
+        inner: Arc<Store>,
+        room: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Filling {
+        fn kind(&self) -> &'static str {
+            "filling"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { max_object_size: None, can_list: true, max_concurrency: 1, batch_delete: false }
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+            if self.inner.data.lock().unwrap().len() >= self.room {
+                return Err(crate::backend::StorageFull("filling: no room left".into()).into());
+            }
+            self.inner.put(key, data).await
+        }
+        async fn get(&self, locator: &str) -> Result<Bytes> {
+            self.inner.get(locator).await
+        }
+        async fn exists(&self, locator: &str) -> Result<bool> {
+            self.inner.exists(locator).await
+        }
+        async fn delete(&self, locator: &str) -> Result<()> {
+            self.inner.delete(locator).await
+        }
+    }
+
+    fn filling_engine() -> (Engine, Vec<Arc<Store>>) {
+        let stores: Vec<Arc<Store>> = (0..4).map(|_| Store::new(0, 1)).collect();
+        let mut nodes: Vec<(String, Arc<dyn Backend>)> = vec![("n0".into(), Arc::new(Filling { inner: stores[0].clone(), room: 2 }))];
+        for (i, s) in stores.iter().enumerate().skip(1) {
+            nodes.push((format!("n{i}"), s.clone() as Arc<dyn Backend>));
+        }
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        (e, stores)
+    }
+
+    #[tokio::test]
+    async fn a_storage_that_runs_full_hands_its_fragments_to_a_spare() {
+        let (mut e, stores) = filling_engine();
+        e.set_spares(vec!["n3".into()]);
+        let names: Vec<String> = (0..3).map(|i| format!("n{i}")).collect();
+        let (path, data) = temp_file("full-spare", 5 * 64 * 1024 + 10);
+        let (m, report) = e.put_file(&path, "/f.bin", &names, 2, false).await.unwrap();
+        assert_eq!(report.redirected, vec![("n0".to_string(), "n3".to_string())]);
+        let on = |n: &str| m.segments.iter().flat_map(|s| &s.shards).filter(|sh| sh.node == n).count();
+        assert_eq!(on("n0"), 2, "n0 took what fitted");
+        assert_eq!(on("n3"), m.segments.len() - 2, "the spare took the rest of its shard");
+        assert_eq!(stores[3].data.lock().unwrap().len(), m.segments.len() - 2);
+        let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+        e.get_file("/f.bin", &out).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn without_a_storage_that_may_take_it_the_upload_is_rolled_back() {
+        let (mut e, stores) = filling_engine();
+        // no spares, and every other storage already holds n - k = 1 fragment of each segment
+        e.set_spares(Vec::new());
+        let names: Vec<String> = (0..3).map(|i| format!("n{i}")).collect();
+        let (path, _) = temp_file("full-none", 5 * 64 * 1024 + 10);
+        let err = e.put_file(&path, "/f.bin", &names, 2, false).await.unwrap_err();
+        assert!(crate::backend::is_full(&err), "{err:#}");
+        assert!(format!("{err:#}").contains("no other storage"), "{err:#}");
+        assert!(stores.iter().all(|s| s.data.lock().unwrap().is_empty()), "everything uploaded was removed");
+        assert!(!e.catalog.contains("/f.bin"));
     }
 
     /// A node that refuses every connection and counts how often it is asked.

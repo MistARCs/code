@@ -226,6 +226,9 @@ fn api_error(what: &str, resp: &HttpResponse) -> Error {
                 "rateLimitExceeded" | "userRateLimitExceeded"
             ) || message == "User rate limit exceeded."));
     let message: String = message.chars().take(300).collect();
+    if reason == "storageQuotaExceeded" {
+        return Error::full(format!("Google Drive {what} failed: storage quota exceeded: {message}"));
+    }
     if rate_limited {
         Error::msg(format!(
             "Google Drive rate limit ({what}, HTTP {s}): {message}"

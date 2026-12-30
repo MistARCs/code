@@ -247,7 +247,8 @@ impl Dropbox {
             Auth::Refresh { refresh_token, client_secret, .. } => secrets.extend([refresh_token.as_str(), client_secret.as_str()]),
         }
         let detail: String = redact(&detail, &secrets).chars().take(200).collect();
-        Error::msg(format!("Dropbox {what} failed (HTTP {}): {}", r.status, detail.trim()))
+        let text = format!("Dropbox {what} failed (HTTP {}): {}", r.status, detail.trim());
+        if detail.contains("insufficient_space") || detail.contains("insufficient_quota") { Error::full(text) } else { Error::msg(text) }
     }
 }
 

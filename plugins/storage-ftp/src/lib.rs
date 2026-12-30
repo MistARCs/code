@@ -61,6 +61,13 @@ struct Reply {
     text: String,
 }
 
+/// A refused upload; 452 (insufficient storage) and 552 (exceeded storage
+/// allocation) say the server is full.
+fn store_error(r: &Reply) -> Error {
+    let text = format!("FTP upload: {}", r.text);
+    if r.code == 452 || r.code == 552 { Error::full(text) } else { Error::msg(text) }
+}
+
 impl Session {
     fn read_reply(&mut self) -> Result<Reply> {
         let mut line = String::new();
@@ -190,11 +197,14 @@ impl Session {
 
     fn store(&mut self, host: &Host, c: &Config, name: &str, bytes: &[u8]) -> Result<()> {
         let mut data = self.data(host, c)?;
-        self.expect(&format!("STOR {name}"), &[125, 150])?;
+        let r = self.cmd(&format!("STOR {name}"))?;
+        if r.code != 125 && r.code != 150 {
+            return Err(store_error(&r));
+        }
         self.secure(&mut data, c)?;
         data.write_all(bytes)?;
         drop(data); // end of file for the server
-        self.read_reply().and_then(|r| if r.code == 226 || r.code == 250 { Ok(()) } else { Err(Error::msg(format!("FTP upload: {}", r.text))) })
+        self.read_reply().and_then(|r| if r.code == 226 || r.code == 250 { Ok(()) } else { Err(store_error(&r)) })
     }
 
     fn retrieve(&mut self, host: &Host, c: &Config, name: &str) -> Result<Vec<u8>> {

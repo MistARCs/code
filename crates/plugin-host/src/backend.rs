@@ -173,6 +173,7 @@ fn check(kind: &str, code: i32, err: &[u8]) -> Result<()> {
     match code {
         abi::OK => Ok(()),
         abi::NOT_FOUND => bail!("{kind}: not found: {}", String::from_utf8_lossy(err)),
+        abi::FULL => Err(mistarcs_core::backend::StorageFull(format!("{kind}: {}", String::from_utf8_lossy(err))).into()),
         _ => bail!("{kind}: {}", String::from_utf8_lossy(err)),
     }
 }

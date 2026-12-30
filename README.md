@@ -269,6 +269,18 @@ refused instead. A storage that is 90 % full or more is reported with a
 warning, here and in `node list`, whose SPACE column shows free and total
 space (JSON: `quota` with `total`, `used`, `free`, `used_share`, `unlimited`).
 
+**When a storage runs full during an upload** (a quota or a disk that the
+check beforehand did not foresee, or a storage that does not tell its space),
+its fragments go to another storage instead of failing the upload: first one
+that this file does not use yet (emptiest first), then one of the file's own,
+as long as no storage holds more than n - k fragments of a segment. The upload
+names the storage that ran full and where its fragments went; only if no
+storage may take them is the upload rolled back. Storages say "full" in their
+own way, which the plugins recognize: HTTP 507 (WebDAV, OneDrive, S3-compatible
+servers), Google Drive `storageQuotaExceeded`, Dropbox `insufficient_space`,
+IMAP `[OVERQUOTA]`, FTP 452/552, SMB disk full or quota exceeded, a full local
+disk. With `--nodes` only the named storages are used.
+
 Every account may have a `size`: how much MistARCs may store there (e.g.
 `500G`, `2T`), kept with the node. It caps what the storage reports, and what
 counts against it is what MistARCs keeps there. S3 and FTP report no limit of

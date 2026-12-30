@@ -31,6 +31,9 @@ pub const ERROR: i32 = 2;
 pub const DENIED: i32 = 3;
 /// No data within the time limit (`read_timeout`); nothing was lost.
 pub const TIMEOUT: i32 = 4;
+/// The storage has no room left (quota or disk full); the object was not
+/// stored. Older hosts treat it like [`ERROR`].
+pub const FULL: i32 = 5;
 
 /// Log levels for [`HostV1::log`].
 pub const LOG_ERROR: u32 = 1;

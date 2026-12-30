@@ -46,7 +46,9 @@ impl Dav {
     }
 
     fn fail(what: &str, r: &HttpResponse) -> Error {
-        Error::msg(format!("WebDAV {what}: HTTP {} {}", r.status, r.text().chars().take(200).collect::<String>()))
+        let text = format!("WebDAV {what}: HTTP {} {}", r.status, r.text().chars().take(200).collect::<String>());
+        // 507 Insufficient Storage (RFC 4918)
+        if r.status == 507 { Error::full(text) } else { Error::msg(text) }
     }
 
     /// Creates the collections down to `base` (existing ones are fine).

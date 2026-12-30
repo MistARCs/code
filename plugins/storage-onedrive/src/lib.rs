@@ -220,7 +220,13 @@ fn fail(what: &str, r: &HttpResponse) -> Error {
     };
     let detail = describe(&r.body);
     let detail = if detail.is_empty() { String::new() } else { format!(": {detail}") };
-    Error::msg(format!("OneDrive {what}: HTTP {}{kind}{detail}", r.status))
+    let text = format!("OneDrive {what}: HTTP {}{kind}{detail}", r.status);
+    let body = r.text();
+    if r.status == 507 || body.contains("quotaLimitReached") || body.contains("insufficientStorage") {
+        Error::full(text)
+    } else {
+        Error::msg(text)
+    }
 }
 
 impl OneDrive {

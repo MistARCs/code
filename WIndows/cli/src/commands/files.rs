@@ -217,6 +217,11 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 new_dirs.push(d.to_string());
                 dir = mistarcs_core::vfs::parent(d);
             }
+            // a storage that runs full during the upload hands its fragments to
+            // one of the others that may be used (emptiest first)
+            let mut spares: Vec<String> = distinct.iter().filter(|d| !nodes.contains(d)).cloned().collect();
+            spares.sort_by(|a, b| fills.get(a).unwrap_or(&2.0).total_cmp(fills.get(b).unwrap_or(&2.0)));
+            engine.set_spares(spares);
             let result = engine.put_file(&file, &vpath, &nodes, k, overwrite).await;
             ctx.save_speeds(&engine);
             ctx.note_node_states(&mut engine).await;
@@ -256,7 +261,11 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         m.k,
                         m.n,
                         describe_upload(&upload, m.size)
-                    )
+                    ) + &upload
+                        .redirected
+                        .iter()
+                        .map(|(full, to)| format!("\nnote: {full} ran full during the upload; its fragments went to {to}"))
+                        .collect::<String>()
                 },
             );
             ctx.report_containers(&engine, false);

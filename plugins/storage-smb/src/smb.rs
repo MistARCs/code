@@ -31,6 +31,8 @@ const QUERY_INFO: u16 = 0x0010;
 
 // status codes
 pub const STATUS_SUCCESS: u32 = 0;
+pub const STATUS_DISK_FULL: u32 = 0xc000_007f;
+pub const STATUS_QUOTA_EXCEEDED: u32 = 0xc000_0044;
 const STATUS_PENDING: u32 = 0x0000_0103;
 const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
 const STATUS_MORE_PROCESSING_REQUIRED: u32 = 0xc000_0016;
@@ -690,6 +692,9 @@ impl Conn {
             b.extend_from_slice(&[0; 16]); // channel, remaining, channel info, flags
             b.extend_from_slice(&data[done..done + n]);
             let r = self.call(WRITE, &b, self.charge(n))?;
+            if matches!(r.status, STATUS_DISK_FULL | STATUS_QUOTA_EXCEEDED) {
+                return Err(Error::full(format!("SMB write: {}", status_text(r.status))));
+            }
             if r.status != STATUS_SUCCESS {
                 return Err(Error::msg(format!("SMB write: {}", status_text(r.status))));
             }
