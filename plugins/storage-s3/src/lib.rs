@@ -181,8 +181,8 @@ impl StorageConnector for S3 {
             .option("endpoint", &["identity"], "https://host[:port] (empty: AWS for the region)")
             .option("region", &["required", "identity"], "region, e.g. eu-central-1")
             .option("bucket", &["required", "identity"], "bucket name")
-            .option("access_key_id", &["secret"], "access key")
-            .option("secret_access_key", &["secret"], "secret key")
+            .option("access_key_id", &["required", "secret"], "access key")
+            .option("secret_access_key", &["required", "secret"], "secret key")
             .option("root", &["identity", "advanced"], "prefix for the fragments")
             .default_value("/mistarcs/")
             .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
@@ -218,8 +218,9 @@ impl StorageConnector for S3 {
             region,
             prefix,
             virtual_host,
-            access_key: get("access_key_id").unwrap_or_default(),
-            secret_key: get("secret_access_key").unwrap_or_default(),
+            // every write needs them: an empty key only shows later as "403 AccessDenied"
+            access_key: get("access_key_id").ok_or_else(|| Error::msg("missing option 'access_key_id' (the access key); set it with: account set <name> access_key_id=..."))?,
+            secret_key: get("secret_access_key").ok_or_else(|| Error::msg("missing option 'secret_access_key' (the secret key); set it with: account set <name> secret_access_key=..."))?,
             streams: get("streams").and_then(|s| s.parse().ok()).unwrap_or(4u32).max(1),
             used: std::sync::Mutex::new(None),
         })
@@ -333,6 +334,9 @@ mod tests {
         let opt = |n: &str| m.options.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("option {n}"));
         assert!(opt("size").required && opt("size").default.is_none());
         assert_eq!(opt("root").default.as_deref(), Some("/mistarcs/"));
+        // an account without keys is refused when it is added, not later with 403
+        assert!(opt("access_key_id").required && opt("secret_access_key").required);
+        assert!(opt("access_key_id").secret && opt("secret_access_key").secret);
     }
 
     #[test]
