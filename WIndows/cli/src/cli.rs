@@ -288,7 +288,7 @@ pub(crate) enum Cmd {
     Lcd { path: PathBuf },
     /// Show the local directory
     Lpwd,
-    /// List the local directory
+    /// List the local directory; `lls *.exe` or `lls docs\\*.pdf` shows only matching names (* any run, ? one character)
     Lls { path: Option<PathBuf> },
     /// Check files for missing or broken fragments
     Health {
