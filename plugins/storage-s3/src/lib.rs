@@ -182,8 +182,8 @@ impl StorageConnector for S3 {
             .option("access_key_id", &["secret"], "access key")
             .option("secret_access_key", &["secret"], "secret key")
             .option("root", &["identity", "advanced"], "prefix for the fragments")
-            .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .default_value("/mistarcs/")
+            .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .option("enable_virtual_host_style", &["advanced"], "true: bucket.host URLs instead of path-style (default: true for AWS, false with an own endpoint)")
             .option("streams", &["advanced"], "parallel requests")
             .default_value("4")
@@ -324,6 +324,14 @@ export_storage_plugin!(S3);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_is_asked_without_a_default_and_root_keeps_its_own() {
+        let m = <S3 as StorageConnector>::manifest();
+        let opt = |n: &str| m.options.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("option {n}"));
+        assert!(opt("size").required && opt("size").default.is_none());
+        assert_eq!(opt("root").default.as_deref(), Some("/mistarcs/"));
+    }
 
     #[test]
     fn aws_puts_the_bucket_in_the_host_name() {
