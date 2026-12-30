@@ -810,6 +810,34 @@ nothing.
   personal accounts with public client flows allowed and `Files.ReadWrite`
   (client ID only); Dropbox: an app with `files.content.read/write` (app key +
   secret). [check the consoles' current wording before publishing]
+- **Amazon S3 (AWS):**
+
+  ```bash
+  mistarcs account add s3 --name aws
+  ```
+
+  Leave `endpoint` empty (that means AWS), give the `region` (e.g.
+  `eu-north-1`), the full bucket name and a `size`. With AWS the plugin puts
+  the bucket in the host name (`<bucket>.s3.<region>.amazonaws.com`), as AWS
+  wants it; it has announced that it will switch off the other form (bucket in
+  the path). With an own `endpoint` (MinIO and other S3-compatible servers) the
+  bucket goes in the path, as they usually need it. `--opt
+  enable_virtual_host_style=true|false` overrides either; a bucket name with
+  dots stays in the path at AWS (it would not match the TLS certificate). In the AWS
+  console: a general purpose bucket ("Allzweck"; directory buckets of S3
+  Express One Zone do not work), versioning off (old versions would keep
+  deleted fragments and their cost), public access blocked; then an IAM user
+  that may only use this bucket, with an access key for MistARCs:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::BUCKET-NAME" },
+      { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": "arn:aws:s3:::BUCKET-NAME/*" }
+    ]
+  }
+  ```
 - **Where the secrets go:** `<home>/secrets.vault`, encrypted with a key
   derived from the vault's master key (XChaCha20-Poly1305). The node itself
   (in the encrypted `nodes.vault`) holds only references such as
