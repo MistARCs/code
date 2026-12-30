@@ -708,7 +708,7 @@ impl Ctx {
         let generation = expected.map(|g| g + 1).unwrap_or(1);
         let db = RemoteDb::new(keys.master(), tree.clone(), generation);
         let avoid: Vec<u16> = fresh.iter().flat_map(|l| std::iter::once(l.current.slot).chain(l.stale.iter().map(|v| v.slot))).collect();
-        let written = remote_db::write(&state.locator, &db, &targets, k, &avoid, self.db_padding()).await?;
+        let written = remote_db::write(&state.locator, &db, &targets, &all, k, &avoid, self.db_padding()).await?;
         *self.written_generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
         // the new version is complete: remove all older ones
         let mut failed = 0;
