@@ -52,12 +52,15 @@ operation, very large data sets.
   design; MistARCs makes no anti-forensic promise there.
 - **Second factor on Linux.** The YubiKey works on Windows and macOS; on Linux
   and in the static Tails build only its backup secret works so far.
-- **Credentials.** Storage credentials are kept in the encrypted vault
-  (`account add`, `node add`, `oauth`) or referenced from environment
-  variables or `ask`; plain-text secrets in config.toml are refused, and
-  `account secure` moves older ones into the vault. The node list itself
-  (providers, hosts, user names) is still readable in config.toml; an
-  encrypted node file is still to come.
+- **Credentials and nodes.** In local mode the nodes (providers, hosts, user
+  names) are kept in the encrypted `nodes.vault`, their secrets in the
+  encrypted `secrets.vault`; `config.toml` holds only settings. Remote mode
+  still reads its nodes from `config.toml` (secrets as `env:` or `ask`); a
+  node file held only in RAM (privacy edition) is still to come.
+- **Format changes.** Formats still change between alpha versions. Example:
+  since the encrypted node file, a `[nodes]` section in `config.toml` is no
+  longer read in local mode, so test setups made with an older version have
+  to add their nodes again.
 - **Cloud app registrations.** OneDrive uses the MistARCs app registration;
   publisher verification with Microsoft is open. Google and Dropbox have no
   verified MistARCs app yet: you need your own developer app, and providers

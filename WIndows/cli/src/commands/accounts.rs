@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8> {
+pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
     match cmd {
         Cmd::Account(AccountCmd::Add { plugin, name, options, no_browser, no_test, auth_url, token_url }) => {
             if ctx.remote {
@@ -21,7 +21,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             }
             // unlock first: a wrong password should not cost a whole sign-in
             let mut store = ctx.secret_store()?;
-            let existing: Vec<String> = ctx.config.nodes.keys().cloned().collect();
+            let existing: Vec<String> = ctx.nodes()?.names().cloned().collect();
             let o = accounts::Overrides { auth_url, token_url, open_browser: !no_browser };
             let acc = accounts::assistant(&manifest, name, &existing, &options, &ctx.proxy(), &o).await?;
             // build it with the real values before anything is written
@@ -45,12 +45,12 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 store.set(k, v);
             }
             store.save()?;
-            config::write_node(&config_path, &acc.name, &plugin, &acc.options)?;
+            ctx.save_node(&acc.name, &plugin, &acc.options)?;
             ctx.out(json!({ "added": acc.name, "kind": plugin, "secrets": acc.secrets.len() }), || {
                 format!(
                     "account '{}' saved: node in {}, {} secret(s) encrypted in {}",
                     acc.name,
-                    config_path.display(),
+                    ctx.nodes_place(),
                     acc.secrets.len(),
                     ctx.secrets_path().display()
                 )
@@ -66,8 +66,9 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             } else {
                 None
             };
-            for name in ctx.config.nodes.keys() {
-                let nc = ctx.config.node(name)?;
+            let set = ctx.nodes()?;
+            for name in set.names() {
+                let nc = set.node(name)?;
                 let refs = nc.options.values().filter(|v| v.starts_with(accounts::PREFIX)).count();
                 let m = ctx.connectors.manifest(&nc.kind);
                 let identity = m
@@ -111,7 +112,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
 
         Cmd::Account(AccountCmd::Test { name }) => {
             // only this node: another account's missing secret must not matter
-            let nc = ctx.config.node(&name)?;
+            let nc = ctx.nodes()?.node(&name)?;
             ctx.check_storage_class(&name, &nc.kind)?;
             let opts = ctx.resolve_asks(&name, &nc.options)?;
             let backend = ctx.connectors.build(&nc.kind, &opts, &ctx.proxy()).with_context(|| format!("node '{name}'"))?;
@@ -128,7 +129,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         }
 
         Cmd::Account(AccountCmd::Reauth { name, no_browser, auth_url, token_url }) => {
-            let nc = ctx.config.node(&name)?;
+            let nc = ctx.nodes()?.node(&name)?;
             let manifest = ctx.connectors.manifest(&nc.kind).cloned().with_context(|| ctx.connectors.missing(&nc.kind))?;
             if matches!(accounts::auth_of(&manifest, &nc.options), mistarcs_plugin_host::Auth::Fields) {
                 bail!("{} accounts have no sign-in to renew; remove the account and add it again", nc.kind);
@@ -154,7 +155,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 let mut opts: Vec<(String, String)> = nc.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 opts.retain(|(k, _)| k != "refresh_token");
                 opts.push(("refresh_token".into(), format!("{}{key}", accounts::PREFIX)));
-                config::write_node(&config_path, &name, &nc.kind, &opts)?;
+                ctx.save_node(&name, &nc.kind, &opts)?;
             }
             ctx.out(json!({ "reauth": name }), || format!("account '{name}': new sign-in saved in the vault"));
             Ok(0)
@@ -200,7 +201,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             for p in &found {
                 let nc = match by_node.get_mut(&p.node) {
                     Some(nc) => nc,
-                    None => by_node.entry(p.node.clone()).or_insert(ctx.config.node(&p.node)?),
+                    None => by_node.entry(p.node.clone()).or_insert(ctx.nodes()?.node(&p.node)?),
                 };
                 let Some(current) = nc.options.get(&p.option).cloned() else { continue };
                 let value = match &p.plain {
@@ -217,13 +218,14 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             store.save()?;
             for (node, nc) in &by_node {
                 let opts: Vec<(String, String)> = nc.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                config::write_node(&config_path, node, &nc.kind, &opts)?;
+                ctx.save_node(node, &nc.kind, &opts)?;
             }
             // variables nothing refers to any more leave the env file
+            let set = ctx.nodes()?;
             let still_used = |var: &str| {
                 let reference = format!("env:{var}");
-                ctx.config.nodes.keys().any(|n| {
-                    let opts = by_node.get(n).map(|nc| nc.options.clone()).or_else(|| ctx.config.node(n).ok().map(|nc| nc.options));
+                set.names().any(|n| {
+                    let opts = by_node.get(n).map(|nc| nc.options.clone()).or_else(|| set.node(n).ok().map(|nc| nc.options));
                     opts.is_some_and(|o| o.values().any(|v| *v == reference))
                 })
             };
@@ -245,7 +247,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         }
 
         Cmd::Account(AccountCmd::Remove { name, force }) => {
-            let nc = ctx.config.node(&name)?;
+            let nc = ctx.nodes()?.node(&name)?;
             let refs = nc.options.values().any(|v| v.starts_with(accounts::PREFIX));
             if !force && ctx.catalog_path().exists() {
                 let engine = ctx.engine()?;
@@ -267,7 +269,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             } else {
                 0
             };
-            config::remove_node(&config_path, &name)?;
+            ctx.remove_node(&name)?;
             ctx.out(json!({ "removed": name, "secrets": removed }), || format!("account '{name}' removed ({removed} secret(s) deleted from the vault)"));
             Ok(0)
         }

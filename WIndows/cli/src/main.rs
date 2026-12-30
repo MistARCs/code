@@ -192,6 +192,7 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         seeded_down: Default::default(),
         started: Default::default(),
         busy,
+        node_set: Default::default(),
     };
     // what a shell session kept
     if let Some(pw) = session.password.clone() {
