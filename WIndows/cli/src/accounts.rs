@@ -275,6 +275,12 @@ pub async fn assistant(
                 }
                 break;
             }
+            if opt.name == "size"
+                && let Err(e) = mistarcs_backends::parse_size(&value)
+            {
+                eprintln!("  {e:#}");
+                continue;
+            }
             if opt.secret {
                 keep_secret(&mut acc, &opt.name, value);
             } else if opt.default.as_deref() != Some(value.as_str()) {
@@ -282,6 +288,26 @@ pub async fn assistant(
             }
             break;
         }
+    }
+
+    // every account may get a size; where the plugin does not ask for it
+    if !given(&acc, "size") && !m.options.iter().any(|o| o.name == "size") {
+        loop {
+            let value = ask("how much MistARCs may store here, e.g. 500G (empty: as the storage reports) (size)", None)?;
+            if value.is_empty() {
+                break;
+            }
+            match mistarcs_backends::parse_size(&value) {
+                Ok(_) => {
+                    acc.options.push(("size".into(), value));
+                    break;
+                }
+                Err(e) => eprintln!("  {e:#}"),
+            }
+        }
+    }
+    if let Some(v) = option(&acc, "size") {
+        mistarcs_backends::parse_size(&v).context("option 'size'")?;
     }
 
     // sign-in

@@ -703,10 +703,11 @@ fn ask_password_again(ctx: &Ctx, prompt: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- settings
 
-const SETTINGS: [(&str, &str); 3] = [
+const SETTINGS: [(&str, &str); 4] = [
     ("immutable.password", "removing attribute i asks for the master password again"),
     ("trash", "rm moves files and directories to /.trash instead of deleting them"),
     ("trash.days", "days before the trash deletes an entry for good (0: only by hand, trash empty)"),
+    ("space.unknown", "storages that do not tell their space: last (only when needed), normal, explicit (only with --nodes)"),
 ];
 
 async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Result<u8> {
@@ -715,11 +716,16 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
     let Some(key) = key else {
         let s = &catalog.tree().settings;
         let days = s.trash_days.to_string();
-        let rows = [("immutable.password", show(s.immutable_needs_password)), ("trash", show(s.trash)), ("trash.days", days.as_str())];
+        let rows = [
+            ("immutable.password", show(s.immutable_needs_password)),
+            ("trash", show(s.trash)),
+            ("trash.days", days.as_str()),
+            ("space.unknown", s.unknown_space.as_str()),
+        ];
         ctx.out(json!(rows.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect::<Vec<_>>()), || {
             rows.iter()
                 .zip(SETTINGS)
-                .map(|((k, v), (_, about))| format!("{k:<20} {v:<4}  {about}"))
+                .map(|((k, v), (_, about))| format!("{k:<20} {v:<8}  {about}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         });
@@ -769,6 +775,15 @@ async fn settings(ctx: &Ctx, key: Option<String>, value: Option<String>) -> Resu
             };
             let days: u32 = value.trim().parse().map_err(|_| anyhow::anyhow!("trash.days must be a number of days (0: only by hand)"))?;
             catalog.tree_mut().settings.trash_days = days;
+        }
+        "space.unknown" => {
+            let Some(value) = value else {
+                let v = catalog.tree().settings.unknown_space.as_str();
+                ctx.out(json!({ "key": key, "value": v }), || v.to_string());
+                return Ok(0);
+            };
+            catalog.tree_mut().settings.unknown_space =
+                mistarcs_core::vfs::UnknownSpace::parse(&value).context("use last, normal or explicit")?;
         }
         _ => bail!("unknown setting '{key}' (known: {known})"),
     }

@@ -598,16 +598,22 @@ impl Engine {
 
     /// The space of each named storage, asked in parallel; one that does not
     /// answer within `wait` reports an error. `Ok(None)`: it does not say.
+    /// A storage with a `size` counts what the catalog keeps there (unless
+    /// the storage counted it itself).
     pub async fn quotas(&self, names: &[String], wait: Duration) -> Vec<(String, Result<Option<crate::backend::Quota>>)> {
-        join_all(names.iter().map(|name| async move {
-            let r = match self.node(name) {
-                Ok(node) => match tokio::time::timeout(wait, node.quota()).await {
-                    Ok(r) => r,
-                    Err(_) => Err(anyhow::anyhow!("no answer within {} s", wait.as_secs())),
-                },
-                Err(e) => Err(e),
-            };
-            (name.clone(), r)
+        let usage = self.node_usage();
+        join_all(names.iter().map(|name| {
+            let ours = usage.get(name).map(|u| u.bytes).unwrap_or(0);
+            async move {
+                let r = match self.node(name) {
+                    Ok(node) => match tokio::time::timeout(wait, node.quota()).await {
+                        Ok(r) => r.map(|q| q.map(|q| with_catalog_use(q, ours))),
+                        Err(_) => Err(anyhow::anyhow!("no answer within {} s", wait.as_secs())),
+                    },
+                    Err(e) => Err(e),
+                };
+                (name.clone(), r)
+            }
         }))
         .await
     }
@@ -2149,6 +2155,17 @@ where
     join_all(workers).await.into_iter().flatten().collect()
 }
 
+/// A quota with a size but no reported use: what MistARCs keeps there is
+/// the use, and the free space is at most what is left of the size.
+fn with_catalog_use(mut q: crate::backend::Quota, ours: u64) -> crate::backend::Quota {
+    if let (Some(total), None) = (q.total, q.used) {
+        q.used = Some(ours);
+        let left = total.saturating_sub(ours);
+        q.free = Some(q.free.map_or(left, |f| f.min(left)));
+    }
+    q
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2222,7 +2239,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn quotas_are_asked_at_once_and_a_silent_storage_times_out() {
         use crate::backend::Quota;
-        let q = Quota { total: Some(1000), used: Some(950), free: None };
+        let q = Quota { total: Some(1000), used: Some(950), free: None, unlimited: false };
         let nodes: Vec<(String, Arc<dyn Backend>)> = vec![
             ("full".into(), Arc::new(Sized(Some(q), false))),
             ("unknown".into(), Arc::new(Sized(None, false))),
@@ -2235,6 +2252,17 @@ mod tests {
         assert_eq!((full.free_bytes(), full.used_share()), (Some(50), Some(0.95)));
         assert!(got["unknown"].as_ref().unwrap().is_none());
         assert!(format!("{:#}", got["silent"].as_ref().unwrap_err()).contains("no answer"));
+    }
+
+    #[test]
+    fn a_sized_storage_counts_what_the_catalog_keeps() {
+        use crate::backend::Quota;
+        let ftp = Quota { total: Some(1000), ..Quota::default() };
+        assert_eq!(with_catalog_use(ftp, 300), Quota { total: Some(1000), used: Some(300), free: Some(700), unlimited: false });
+        let disk = Quota { total: Some(1000), free: Some(100), ..Quota::default() };
+        assert_eq!(with_catalog_use(disk, 300).free, Some(100));
+        let reported = Quota { total: Some(1000), used: Some(10), free: Some(990), unlimited: false };
+        assert_eq!(with_catalog_use(reported, 300), reported);
     }
 
     /// A backend with batch deletion that notes the size of every batch.

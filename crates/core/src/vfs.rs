@@ -169,6 +169,42 @@ pub struct Settings {
     /// parallel connections per node learned by `node train`
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub streams: BTreeMap<String, Trained>,
+    /// what an upload does with storages that do not tell their space
+    #[serde(default)]
+    pub unknown_space: UnknownSpace,
+}
+
+/// Storages that do not tell how much space they have left (older plugins,
+/// servers without a quota) can run full while being written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnknownSpace {
+    /// used only when the storages with known space are not enough
+    #[default]
+    Last,
+    /// used like any other
+    Normal,
+    /// used only when named with `--nodes`
+    Explicit,
+}
+
+impl UnknownSpace {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Last => "last",
+            Self::Normal => "normal",
+            Self::Explicit => "explicit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "last" => Some(Self::Last),
+            "normal" => Some(Self::Normal),
+            "explicit" => Some(Self::Explicit),
+            _ => None,
+        }
+    }
 }
 
 /// A node that did not answer.
@@ -223,7 +259,8 @@ fn thirty() -> u32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { immutable_needs_password: true, trash: false, trash_days: 30, streams: BTreeMap::new(), down: BTreeMap::new() }
+        Self { immutable_needs_password: true, trash: false, trash_days: 30, streams: BTreeMap::new(),
+            unknown_space: UnknownSpace::default(), down: BTreeMap::new() }
     }
 }
 

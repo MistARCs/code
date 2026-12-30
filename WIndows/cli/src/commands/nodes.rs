@@ -104,15 +104,16 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     let (quota, space_text, space_error) = match quotas.get(name) {
                         Some(Ok(Some(q))) => (quota_json(q), space(q), None),
                         Some(Err(e)) => (serde_json::Value::Null, "?".to_string(), Some(format!("{e:#}"))),
-                        _ => (serde_json::Value::Null, "-".to_string(), None),
+                        _ => (serde_json::Value::Null, "no quota".to_string(), None),
                     };
+                    let size = set.node(name).ok().and_then(|n| n.options.get("size").cloned());
                     let kind = set.node(name).map(|n| n.kind).unwrap_or_else(|_| "(not configured)".into());
                     let class = ctx.connectors.storage_class(&kind).as_str();
                     let (juris, juris_auto) = match set.jurisdiction_effective(name) {
                         Some((code, auto)) => (code, auto),
                         None => ("-".into(), false),
                     };
-                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error })
+                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error, "size": size })
                 })
                 .collect();
             ctx.out(json!(rows), || {
@@ -135,14 +136,25 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         r["space"].as_str().unwrap_or("-")
                     ));
                 }
+                let mut unknown = Vec::new();
                 for r in &rows {
                     let name = r["name"].as_str().unwrap_or("");
                     if let Some(e) = r["space_error"].as_str() {
                         s.push_str(&format!("\n{name}: space unknown ({e})"));
                     }
+                    if r["space"].as_str() == Some("no quota") || r["space"].as_str().is_some_and(|s| s.ends_with("no quota")) {
+                        unknown.push(name.to_string());
+                    }
                     if r["quota"]["used_share"].as_f64().is_some_and(|x| x >= NEARLY_FULL) {
                         s.push_str(&format!("\nwarning: {name} is nearly full: {}", r["space"].as_str().unwrap_or("")));
                     }
+                }
+                if !unknown.is_empty() {
+                    let policy = engine.catalog.tree().settings.unknown_space.as_str();
+                    s.push_str(&format!(
+                        "\nno quota: {} can run full while being written (settings space.unknown: {policy}; node option size= gives a size)",
+                        unknown.join(", ")
+                    ));
                 }
                 if rows.iter().any(|r| r["jurisdiction_guessed"].as_bool().unwrap_or(false)) {
                     s.push_str("\n(a guessed jurisdiction is marked \"?\"; set jurisdiction= to confirm)");

@@ -474,6 +474,9 @@ pub struct Quota {
     pub total: Option<u64>,
     pub used: Option<u64>,
     pub free: Option<u64>,
+    /// No limit to run into (pay per use, or a messenger without one).
+    #[serde(default)]
+    pub unlimited: bool,
 }
 
 /// A stored object to delete: its locator and the hint from storing it.

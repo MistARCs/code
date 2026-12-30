@@ -249,7 +249,19 @@ fragment (its share of the file, a little overhead and room for one
 container) gets none and is named in a note; with `--nodes` the upload is
 refused instead. A storage that is 90 % full or more is reported with a
 warning, here and in `node list`, whose SPACE column shows free and total
-space (JSON: `quota` with `total`, `used`, `free`, `used_share`).
+space (JSON: `quota` with `total`, `used`, `free`, `used_share`, `unlimited`).
+
+Every account may have a `size`: how much MistARCs may store there (e.g.
+`500G`, `2T`), kept with the node. It caps what the storage reports, and what
+counts against it is what MistARCs keeps there. S3 and FTP report no limit of
+their own, so `account add` asks for it there; a value larger than the real
+space lets the storage run full. Other accounts may leave it empty.
+
+Storages that still do not tell their space (older plugins, servers without a
+quota) are marked "no quota" in `node list`. `settings space.unknown` decides
+what an upload does with them: `last` (default) uses them only when the
+storages with known space are not enough, `normal` uses them like any other,
+`explicit` only when named with `--nodes`.
 
 ### Parallel connections per storage
 
@@ -698,9 +710,12 @@ mistarcs node add disk1 --kind local --opt path=D:/mistarcs/disk1
   as far as the service says. Google Drive (`about.storageQuota`; nothing for a
   shared drive), OneDrive (drive quota), Dropbox (`users/get_space_usage`),
   IMAP (`GETQUOTAROOT`, if the server offers QUOTA), WebDAV (RFC 4331), SMB
-  (volume size of the share) and SFTP (`statvfs@openssh.com`) do; S3, FTP and
-  Telegram report nothing. For a storage in a granted directory (`local`) the
-  host answers with the drive's space. Older plugins report nothing.
+  (volume size of the share) and SFTP (`statvfs@openssh.com`) do. Telegram
+  reports no limit (`unlimited`); S3 reports no limit but adds up the objects
+  under its prefix (at most every 5 minutes); FTP reports nothing (its `size`
+  and the catalog give the space). For a storage in a granted directory
+  (`local`) the host answers with the drive's space. Older plugins report
+  nothing.
 
 ## Tor / SOCKS5 proxy
 

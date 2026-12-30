@@ -278,7 +278,8 @@ pub(crate) enum Cmd {
         path: Option<String>,
     },
     /// Settings stored in the database: settings (show), settings immutable.password on|off,
-    /// settings trash on|off, settings trash.days N (0: empty the trash only by hand)
+    /// settings trash on|off, settings trash.days N (0: empty the trash only by hand),
+    /// settings space.unknown last|normal|explicit
     Settings {
         key: Option<String>,
         value: Option<String>,

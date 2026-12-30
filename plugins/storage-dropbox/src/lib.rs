@@ -264,7 +264,7 @@ struct Allocation {
 }
 
 fn space_quota(s: &SpaceUsage) -> Quota {
-    Quota { total: s.allocation.allocated, used: Some(s.used), free: None }
+    Quota { total: s.allocation.allocated, used: Some(s.used), free: None, unlimited: false }
 }
 
 impl StorageConnector for Dropbox {
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn quota_from_space_usage() {
         let individual: SpaceUsage = serde_json::from_str(r#"{"used":314,"allocation":{".tag":"individual","allocated":2000}}"#).unwrap();
-        assert_eq!(space_quota(&individual), Quota { total: Some(2000), used: Some(314), free: None });
+        assert_eq!(space_quota(&individual), Quota { total: Some(2000), used: Some(314), free: None, unlimited: false });
         let team: SpaceUsage = serde_json::from_str(r#"{"used":5,"allocation":{".tag":"team","used":900,"allocated":10000,"user_within_team_space_allocated":0}}"#).unwrap();
         assert_eq!(space_quota(&team).total, Some(10000));
     }

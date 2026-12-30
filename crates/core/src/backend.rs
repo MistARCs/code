@@ -43,12 +43,23 @@ pub struct Quota {
     pub total: Option<u64>,
     pub used: Option<u64>,
     pub free: Option<u64>,
+    /// No limit to run into (pay per use, or a messenger without one).
+    #[serde(default)]
+    pub unlimited: bool,
 }
 
 impl Quota {
-    /// Free space: as reported, or total minus used.
+    /// Free space: as reported, or total minus used (none if unlimited).
     pub fn free_bytes(&self) -> Option<u64> {
+        if self.unlimited {
+            return None;
+        }
         self.free.or_else(|| Some(self.total?.saturating_sub(self.used?)))
+    }
+
+    /// Whether the storage tells how much room is left (or has no limit).
+    pub fn known(&self) -> bool {
+        self.unlimited || self.free_bytes().is_some()
     }
 
     /// Used space: as reported, or total minus free.
@@ -58,6 +69,9 @@ impl Quota {
 
     /// Share in use (0..1), if total and used (or free) are known.
     pub fn used_share(&self) -> Option<f64> {
+        if self.unlimited {
+            return Some(0.0);
+        }
         let total = self.total.filter(|t| *t > 0)?;
         Some((self.used_bytes()? as f64 / total as f64).min(1.0))
     }

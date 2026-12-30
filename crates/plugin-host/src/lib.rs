@@ -17,7 +17,7 @@
 //!   fingerprints, so existing nodes and manifests stay valid.
 
 mod backend;
-mod disk;
+mod space;
 mod host_api;
 mod smartcard;
 mod native;
@@ -51,7 +51,7 @@ pub fn embed_manifest(path: &Path) -> Result<String> {
 }
 
 /// Options handled by the host for every node, never passed to a plugin.
-const HOST_OPTIONS: &[&str] = &["max_concurrency", "throttle_kbps", "jurisdiction", "data_location", "weight", "transform", "max_file_size", "site"];
+const HOST_OPTIONS: &[&str] = &["max_concurrency", "throttle_kbps", "jurisdiction", "data_location", "weight", "transform", "max_file_size", "site", "size"];
 
 /// Smallest `max_file_size`: below it the engine's smallest segment would not fit.
 const MIN_FILE_SIZE: u64 = 128 * 1024;
@@ -335,11 +335,10 @@ impl Connectors {
             Loaded::Native(p) => Arc::new(backend::PluginBackend::open(p.clone(), host_api::HostTable::new(ctx), options_json)?),
             Loaded::Wasm(p) => Arc::new(wasm::WasmBackend::open(p.clone(), ctx, options_json)?),
         };
-        // a storage in a directory of this computer: the drive's free space
-        let inner: Arc<dyn Backend> = match dir {
-            Some(dir) => Arc::new(disk::DiskQuota::new(inner, dir)),
-            None => inner,
-        };
+        // how much MistARCs may store there; a storage in a directory of this
+        // computer: the drive's free space
+        let size = opts.get("size").filter(|v| !v.trim().is_empty()).map(|v| mistarcs_backends::parse_size(v).context("option 'size'")).transpose()?;
+        let inner: Arc<dyn Backend> = if dir.is_some() || size.is_some() { Arc::new(space::Space::new(inner, dir, size)) } else { inner };
         let max_file_size = opts
             .get("max_file_size")
             .map(|v| mistarcs_backends::parse_size(v).context("option 'max_file_size'"))
@@ -366,7 +365,9 @@ fn prepare(m: &Manifest, tag: String, opts: &Options, proxy: &ProxyConfig) -> Re
         bail!("plugin '{}' needs UDP, which cannot go through the SOCKS proxy", m.kind);
     }
     let mut resolved = mistarcs_backends::resolve_options(opts)?;
-    for o in m.options.iter().filter(|o| o.required) {
+    // `size` is asked for when the account is added; a node from before
+    // still opens (it then has no known space)
+    for o in m.options.iter().filter(|o| o.required && o.name != "size") {
         if !resolved.contains_key(&o.name) {
             bail!("missing option '{}'{}", o.name, if o.help.is_empty() { String::new() } else { format!(" ({})", o.help) });
         }
