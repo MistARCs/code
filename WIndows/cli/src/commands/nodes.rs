@@ -46,7 +46,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 }
                 store.save()?;
             }
-            config::write_node(&config_path, &name, &kind, &options)?;
+            ctx.save_node(&name, &kind, &options)?;
             ctx.out(json!({ "added": name, "secrets_in_vault": plain }), || {
                 let mut s = format!("node '{name}' saved to {}", config_path.display());
                 if !plain.is_empty() {
@@ -78,7 +78,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                     u.files
                 );
             }
-            config::remove_node(&config_path, &name)?;
+            ctx.remove_node(&name)?;
             ctx.out(json!({ "removed": name }), || format!("node '{name}' removed"));
             Ok(0)
         }
@@ -89,12 +89,13 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             }
             let engine = ctx.engine()?;
             let usage = engine.node_usage();
+            let set = ctx.nodes()?;
             let rows: Vec<_> = usage
                 .iter()
                 .map(|(name, u)| {
-                    let kind = ctx.config.node(name).map(|n| n.kind).unwrap_or_else(|_| "(not configured)".into());
+                    let kind = set.node(name).map(|n| n.kind).unwrap_or_else(|_| "(not configured)".into());
                     let class = ctx.connectors.storage_class(&kind).as_str();
-                    let (juris, juris_auto) = match ctx.config.jurisdiction_effective(name) {
+                    let (juris, juris_auto) = match set.jurisdiction_effective(name) {
                         Some((code, auto)) => (code, auto),
                         None => ("-".into(), false),
                     };
@@ -193,7 +194,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         Cmd::Node(NodeCmd::Train { name, max, size, reset, test, set, set_up, set_down }) => {
             let mut catalog = ctx.catalog()?;
             if set.is_some() || set_up.is_some() || set_down.is_some() {
-                ctx.config.node(&name)?;
+                ctx.nodes()?.node(&name)?;
                 let kept = catalog.tree().settings.streams.get(&name).cloned();
                 // what is not given stays as it was (or follows the other direction)
                 let up = set.or(set_up).map(|n| n as u32).or(kept.as_ref().map(|k| k.up())).or(set_down.map(|n| n as u32)).unwrap_or(1);
@@ -223,7 +224,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 ctx.out(json!({ "node": name, "reset": gone }), || if gone { format!("{name}: learned connections forgotten") } else { format!("{name}: nothing learned yet") });
                 return Ok(0);
             }
-            let nc = ctx.config.node(&name)?;
+            let nc = ctx.nodes()?.node(&name)?;
             ctx.check_storage_class(&name, &nc.kind)?;
             let mut opts = ctx.resolve_asks(&name, &nc.options)?;
             // the user's own limit stays the upper bound of the levels too
@@ -304,12 +305,12 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
 
         Cmd::Node(NodeCmd::Speed) => {
             let chart = SpeedChart::load(&ctx.speed_path())?;
+            let set = ctx.nodes()?;
             ctx.out(serde_json::to_value(&chart)?, || {
                 let mut s = format!("{:<16} {:>12} {:>12} {:>8} {:>9}", "NODE", "DOWN/STREAM", "UP/STREAM", "STREAMS", "FAILURES");
-                for name in ctx.config.nodes.keys() {
+                for name in set.names() {
                     let sp = chart.nodes.get(name).cloned().unwrap_or_default();
-                    let streams = ctx
-                        .config
+                    let streams = set
                         .node(name)
                         .ok()
                         .and_then(|n| ctx.connectors.build(&n.kind, &n.options, &ctx.proxy()).ok())

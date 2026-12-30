@@ -116,10 +116,11 @@ mistarcs ls -l
 mistarcs get /work/report.pdf -o report.pdf
 ```
 
-Secrets: `account add` keeps them encrypted in the vault (`vault:` references
-in `config.toml`, see below). With `node add`, write `env:VARIABLE` to read a
-value from an environment variable, or `ask` (or `ask:Label`) to be prompted
-for it at runtime so it never sits in `config.toml`.
+Nodes and secrets: `account add` and `node add` keep the nodes encrypted in
+`nodes.vault` and their secrets in `secrets.vault` (both in the home, keys
+derived from the vault's master key); `config.toml` holds only settings. A
+secret can also be given as `env:VARIABLE` (read from an environment
+variable) or `ask` / `ask:Label` (asked for at runtime).
 
 **Home directory** (configuration, vault, catalog), in this order: `--home
 <dir>`, then `MISTARCS_HOME`, then a folder `home` next to the program
@@ -363,8 +364,18 @@ per file version: random data key --> XChaCha20-Poly1305 per segment
 - For scripts, the password can be given in `MISTARCS_PASSWORD`. Environment
   variables can be read by other processes of the same user; prefer the prompt.
 
-Not encrypted yet: `config.toml` (node credentials, use `env:` values) and
-`speed.json` (speed measurements).
+Encrypted with keys from the master key: the catalog, `nodes.vault` (the
+nodes: kinds, hosts, buckets, user names, options) and `secrets.vault` (their
+secrets). Not encrypted: `config.toml` (settings only, no nodes) and
+`speed.json` (speed measurements per node name).
+
+**Encrypted node file.** In local mode the nodes are kept only in
+`nodes.vault`; `node list`, `node add`, `account …` therefore need the master
+password too (once per shell). A `[nodes]` section in `config.toml` is not
+read in local mode any more: the program says so and asks to add the nodes
+again. Remote mode has no local vault and still takes its nodes from
+`[nodes]` in `config.toml` (secrets as `env:` or `ask` there); a node file
+held only in RAM is planned for the privacy edition.
 
 ## Manifest files (restore without catalog)
 
@@ -694,24 +705,24 @@ nothing.
   (client ID only); Dropbox: an app with `files.content.read/write` (app key +
   secret). [check the consoles' current wording before publishing]
 - **Where the secrets go:** `<home>/secrets.vault`, encrypted with a key
-  derived from the vault's master key (XChaCha20-Poly1305). `config.toml`
-  holds only references such as `refresh_token = "vault:gd/refresh_token"`;
-  they are resolved when a node is opened (master password needed, as for
-  every data command).
+  derived from the vault's master key (XChaCha20-Poly1305). The node itself
+  (in the encrypted `nodes.vault`) holds only references such as
+  `refresh_token = "vault:gd/refresh_token"`; they are resolved when a node is
+  opened (master password needed, as for every data command).
 - Not in remote mode yet (`--remote` keeps no local files): use `ask:` or
   `env:` there.
 - **No secrets in plain text.** Options a plugin marks as secret (passwords,
-  keys, tokens) never land in `config.toml` as they are: `node add` and
-  `account add` keep a value given with `--opt` encrypted in the vault and
-  write only the `vault:` reference; without a vault (remote mode, or before
-  `init`) such a value is refused and `ask` or `env:` is asked for instead.
-  `ask`, `ask:Label`, `env:VARIABLE` and `vault:` stay as they are.
-- **Older setups:** `mistarcs account secure` finds secrets that still lie in
-  plain text, as values in `config.toml` or as `env:` variables that come from
-  the env file (not from the environment), moves them into the vault, points
-  `config.toml` at them and removes the variables nothing uses any more from
-  the env file (a file with only comments left is deleted). Until then every
-  run warns once which nodes are affected.
+  keys, tokens) are never stored as they are: `node add` and `account add`
+  keep a value given with `--opt` in `secrets.vault` and write only the
+  `vault:` reference; in remote mode such a value is refused and `ask` or
+  `env:` is asked for instead. `ask`, `ask:Label`, `env:VARIABLE` and `vault:`
+  stay as they are.
+- **Secrets in an env file:** `mistarcs account secure` finds `env:` values
+  whose variables come from the env file (not from the environment) and, in
+  remote mode, plain values in `config.toml`; it moves them into the vault,
+  points the node at them and removes the variables nothing uses any more
+  from the env file (a file with only comments left is deleted). Until then
+  every run warns once which nodes are affected.
 - IMAP: `tls = starttls` or `tls = none` for servers on port 143; `none`
   sends the password unencrypted and belongs only on networks you trust.
 - **IMAP with OAuth (Outlook.com, Hotmail, Microsoft 365):** these mailboxes

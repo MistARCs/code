@@ -46,15 +46,9 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
             }
         }
     }
-    // team edition: every configured node must be allowed, except for the
-    // commands needed to look at and remove offending nodes
-    if ctx.enforce_classes {
-        for name in ctx.config.nodes.keys() {
-            let kind = ctx.config.node(name)?.kind;
-            ctx.check_storage_class(name, &kind)
-                .map_err(|e| e.context("remove the node (`mistarcs node remove`) or use the dev override"))?;
-        }
-    }
+    // team edition: every configured node must be allowed (checked when the
+    // nodes are loaded, see `Ctx::nodes`), except for the commands needed to
+    // look at and remove offending nodes
     let needs_vault = !matches!(
         cli.cmd,
         Cmd::Init { .. } | Cmd::Version | Cmd::FinishBackground | Cmd::Node(_) | Cmd::Account(_) | Cmd::Db(_) | Cmd::Vault(_) | Cmd::Plugins(_) | Cmd::Oauth { .. } | Cmd::Pwd | Cmd::Lcd { .. } | Cmd::Lpwd | Cmd::Lls { .. }

@@ -79,3 +79,6 @@ happened before, in short:
 - Issue forms for bug reports and suggestions; SECURITY.md with private
   vulnerability reporting
 - Shell: `rm` gives the prompt back at once and deletes in the background
+- Encrypted node file: in local mode the nodes live in `nodes.vault`, no
+  longer in `config.toml` (a `[nodes]` section from older versions is not read
+  any more)

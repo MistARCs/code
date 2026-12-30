@@ -46,5 +46,5 @@ advisory and in [HISTORY.md](HISTORY.md) unless you prefer not to be named.
 
 Limits already described in [ALPHA.md](ALPHA.md), for example the missing
 independent audit, unsigned builds, the node list in `config.toml` being
-readable, or Windows not meeting the privacy-mode guarantees, are known and
+readable in remote mode, or Windows not meeting the privacy-mode guarantees, are known and
 on the [roadmap](ROADMAP.md). Reports that go beyond them are very welcome.

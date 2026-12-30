@@ -171,18 +171,22 @@ pub fn ram_budget(setting: Option<&str>) -> Result<usize> {
     }
 }
 
-pub struct NodeConfig {
-    pub kind: String,
-    pub options: BTreeMap<String, String>,
+
+/// The configured nodes: from the encrypted node file (`nodes.vault`), or in
+/// remote mode from `[nodes]` in config.toml. Each node is a table with its
+/// `kind` and its options.
+#[derive(Debug, Default, Clone)]
+pub struct NodeSet {
+    pub nodes: BTreeMap<String, toml::Table>,
 }
 
-impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("invalid configuration {}", path.display()))
+impl NodeSet {
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.nodes.keys()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.nodes.contains_key(name)
     }
 
     /// Jurisdiction configured for a node (option `jurisdiction`).
@@ -237,6 +241,92 @@ impl Config {
             options.insert(k.clone(), value);
         }
         Ok(NodeConfig { kind: kind.to_string(), options })
+    }
+
+    /// Adds or replaces a node.
+    pub fn set(&mut self, name: &str, kind: &str, options: &[(String, String)]) {
+        let mut t = toml::Table::new();
+        t.insert("kind".into(), toml::Value::String(kind.into()));
+        for (k, v) in options {
+            t.insert(k.clone(), toml::Value::String(v.clone()));
+        }
+        self.nodes.insert(name.to_string(), t);
+    }
+
+    /// The nodes as `[nodes]` TOML.
+    pub fn to_toml(&self) -> Result<String> {
+        let mut root = toml::Table::new();
+        root.insert("nodes".into(), toml::Value::Table(self.nodes.iter().map(|(k, v)| (k.clone(), toml::Value::Table(v.clone()))).collect()));
+        Ok(toml::to_string(&root)?)
+    }
+
+    /// The `[nodes]` of a TOML text.
+    pub fn from_toml(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Only {
+            #[serde(default)]
+            nodes: BTreeMap<String, toml::Table>,
+        }
+        let only: Only = toml::from_str(text).context("not valid TOML")?;
+        let set = Self { nodes: only.nodes };
+        for name in set.names() {
+            set.node(name)?;
+        }
+        Ok(set)
+    }
+}
+
+const NODE_FILE_AAD: &[u8] = b"MistARCs nodes v1";
+
+/// The encrypted node file: the nodes as TOML, sealed with the vault's
+/// secrets key (XChaCha20-Poly1305). A missing file is an empty set.
+pub fn load_node_file(path: &Path, key: &mistarcs_core::crypto::SecretKey) -> Result<NodeSet> {
+    let blob = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NodeSet::default()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let plain = zeroize::Zeroizing::new(mistarcs_core::crypto::open_blob(key, NODE_FILE_AAD, &blob).context("cannot decrypt nodes.vault (another vault?)")?);
+    NodeSet::from_toml(std::str::from_utf8(&plain).context("nodes.vault is damaged")?).context("nodes.vault is damaged")
+}
+
+/// Writes the encrypted node file (through a temporary file).
+pub fn save_node_file(path: &Path, key: &mistarcs_core::crypto::SecretKey, set: &NodeSet) -> Result<()> {
+    let plain = zeroize::Zeroizing::new(set.to_toml()?);
+    let blob = mistarcs_core::crypto::seal_blob(key, NODE_FILE_AAD, plain.as_bytes())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("vault.tmp");
+    std::fs::write(&tmp, blob).with_context(|| format!("cannot write {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
+
+pub struct NodeConfig {
+    pub kind: String,
+    pub options: BTreeMap<String, String>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        toml::from_str(&raw).with_context(|| format!("invalid configuration {}", path.display()))
+    }
+
+    /// The nodes of config.toml (`[nodes]`): used in remote mode, where no
+    /// local vault can open the encrypted node file.
+    pub fn node_set(&self) -> NodeSet {
+        NodeSet { nodes: self.nodes.clone() }
     }
 }
 
@@ -447,10 +537,10 @@ pub fn remove_node(path: &Path, name: &str) -> Result<()> {
 
 pub const SAMPLE: &str = r#"# MistARCs client configuration
 #
-# Secrets: write "env:VARIABLE" instead of the value to read it from an
-# environment variable, e.g. password = "env:MISTARCS_IMAP_PASSWORD".
-# Or write "ask" (or "ask:Label") to be prompted for it at runtime, so the
-# secret never sits in this file, e.g. password = "ask".
+# The storage nodes are not in this file: `mistarcs account add <kind>` and
+# `mistarcs node add` keep them encrypted in nodes.vault next to it, their
+# secrets in secrets.vault. Only remote mode (no local vault) reads [nodes]
+# from here, as in the examples at the end.
 
 [defaults]
 # mode = "single"  # privacy | single | team | enterprise
@@ -494,7 +584,7 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 # [dev]
 # allow_any_storage_class = true
 
-# Options for every node kind:
+# Options for every node kind (node add --opt name=value):
 #   max_concurrency = 4     # parallel streams the node accepts
 #   throttle_kbps = 1024    # artificial bandwidth limit (testing)
 #   jurisdiction = "DE"     # legal jurisdiction (company seat), used for placement
@@ -508,6 +598,8 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 #                           # for storage that keeps files unchanged. Can be
 #                           # switched on or off any time: reading is automatic
 
+# Remote mode only: nodes in this file. Secrets as "env:VARIABLE" or "ask"
+# (asked at runtime), never as plain values.
 # [nodes.disk1]
 # kind = "local"
 # path = "D:/mistarcs/disk1"
@@ -565,3 +657,36 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 # token = "env:MISTARCS_TG_TOKEN"
 # chat_id = "-1001234567890"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_node_file_is_encrypted_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("mistarcs-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nodes.vault");
+        let key = mistarcs_core::crypto::random_key();
+        assert!(load_node_file(&path, &key).unwrap().nodes.is_empty(), "no file: no nodes");
+
+        let mut set = NodeSet::from_toml(
+            "[nodes.s3]\nkind = \"s3\"\nendpoint = \"https://s3.example.org\"\nweight = 2.5\n[nodes.disk]\nkind = \"local\"\npath = \"D:/n1\"\n",
+        )
+        .unwrap();
+        set.set("mail", "imap", &[("host".into(), "imap.example.org".into()), ("password".into(), "vault:mail/password".into())]);
+        save_node_file(&path, &key, &set).unwrap();
+
+        let raw = std::fs::read(&path).unwrap();
+        for plain in ["s3.example.org", "imap.example.org", "D:/n1", "kind"] {
+            assert!(!raw.windows(plain.len()).any(|w| w == plain.as_bytes()), "{plain} is not readable in the file");
+        }
+        let back = load_node_file(&path, &key).unwrap();
+        assert_eq!(back.names().cloned().collect::<Vec<_>>(), vec!["disk", "mail", "s3"]);
+        assert_eq!(back.node("mail").unwrap().options["password"], "vault:mail/password");
+        assert_eq!(back.weight("s3"), Some(2.5), "numbers keep their type");
+        assert!(load_node_file(&path, &mistarcs_core::crypto::random_key()).is_err(), "another vault cannot open it");
+        assert!(NodeSet::from_toml("[nodes.x]\nhost = \"no kind\"\n").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -52,6 +52,8 @@ pub(crate) struct Ctx {
     pub(crate) started: std::sync::Mutex<Vec<crate::shell::Background>>,
     /// fragments the shell's background deletions are deleting right now
     pub(crate) busy: std::collections::HashSet<(String, String)>,
+    /// the configured nodes, loaded on first use (see `nodes`)
+    pub(crate) node_set: std::sync::OnceLock<config::NodeSet>,
 }
 
 /// What a command mostly does: picks the learned connections per node.
@@ -190,11 +192,76 @@ impl Ctx {
         self.home.join("secrets.vault")
     }
 
+    /// The encrypted node file.
+    pub(crate) fn nodes_path(&self) -> PathBuf {
+        self.home.join("nodes.vault")
+    }
+
+    /// The configured nodes. Local mode: the encrypted node file (needs the
+    /// vault unlocked); remote mode: `[nodes]` in config.toml, since there is
+    /// no local vault there. In team mode every node must be allowed.
+    pub(crate) fn nodes(&self) -> Result<&config::NodeSet> {
+        if let Some(set) = self.node_set.get() {
+            return Ok(set);
+        }
+        let set = if self.remote {
+            self.config.node_set()
+        } else {
+            if !self.config.nodes.is_empty() {
+                bail!(
+                    "{} lists nodes ([nodes]): nodes are kept encrypted in {} now; remove the [nodes] section and add the nodes again (node add / account add)",
+                    Self::config_path(&self.home).display(),
+                    self.nodes_path().display()
+                );
+            }
+            if !self.vault_path().exists() {
+                if self.nodes_path().exists() {
+                    bail!("{}", self.no_vault_message());
+                }
+                config::NodeSet::default()
+            } else {
+                config::load_node_file(&self.nodes_path(), &self.keys()?.secrets)?
+            }
+        };
+        if self.enforce_classes {
+            for name in set.names() {
+                let kind = set.node(name)?.kind;
+                self.check_storage_class(name, &kind)
+                    .map_err(|e| e.context("remove the node (`mistarcs node remove`) or use the dev override"))?;
+            }
+        }
+        Ok(self.node_set.get_or_init(|| set))
+    }
+
+    /// Adds or replaces a node: in the encrypted node file, in remote mode
+    /// in config.toml.
+    pub(crate) fn save_node(&self, name: &str, kind: &str, options: &[(String, String)]) -> Result<()> {
+        if self.remote {
+            return config::write_node(&Self::config_path(&self.home), name, kind, options);
+        }
+        anyhow::ensure!(self.vault_path().exists(), "no vault yet: run `mistarcs init` first (the nodes are kept encrypted with it)");
+        let key = &self.keys()?.secrets;
+        let mut set = config::load_node_file(&self.nodes_path(), key)?;
+        set.set(name, kind, options);
+        config::save_node_file(&self.nodes_path(), key, &set)
+    }
+
+    /// Removes a node from where `save_node` keeps it.
+    pub(crate) fn remove_node(&self, name: &str) -> Result<()> {
+        if self.remote {
+            return config::remove_node(&Self::config_path(&self.home), name);
+        }
+        let key = &self.keys()?.secrets;
+        let mut set = config::load_node_file(&self.nodes_path(), key)?;
+        anyhow::ensure!(set.nodes.remove(name).is_some(), "node '{name}' is not configured");
+        config::save_node_file(&self.nodes_path(), key, &set)
+    }
+
     /// Secret node options whose values lie in plain text (config.toml or the
     /// env file).
     pub(crate) fn plain_secrets(&self) -> Vec<accounts::PlainSecret> {
-        let nodes: Vec<(String, config::NodeConfig)> =
-            self.config.nodes.keys().filter_map(|n| self.config.node(n).ok().map(|c| (n.clone(), c))).collect();
+        let Ok(set) = self.nodes() else { return Vec::new() };
+        let nodes: Vec<(String, config::NodeConfig)> = set.names().filter_map(|n| set.node(n).ok().map(|c| (n.clone(), c))).collect();
         accounts::plain_secrets(nodes.iter().map(|(n, c)| (n.as_str(), c.kind.as_str(), &c.options)), |k| self.connectors.manifest(k))
     }
 
@@ -480,20 +547,20 @@ impl Ctx {
             .iter()
             .map(|n| {
                 let capacity = engine.capacity(n);
-                let weight = self.config.weight(n).or(capacity).unwrap_or(1.0);
-                let jurisdiction = self.config.jurisdiction_effective(n).map(|(code, _)| code);
-                placement::Candidate { name: n.clone(), jurisdiction, capacity, weight, site: self.config.site(n) }
+                let set = self.nodes().ok();
+                let weight = set.and_then(|s| s.weight(n)).or(capacity).unwrap_or(1.0);
+                let jurisdiction = set.and_then(|s| s.jurisdiction_effective(n)).map(|(code, _)| code);
+                placement::Candidate { name: n.clone(), jurisdiction, capacity, weight, site: set.and_then(|s| s.site(n)) }
             })
             .collect()
     }
 
     /// Configured nodes as kind + fingerprint (for manifest files).
     pub(crate) fn node_refs(&self) -> Result<BTreeMap<String, NodeRef>> {
-        self.config
-            .nodes
-            .keys()
+        let set = self.nodes()?;
+        set.names()
             .map(|name| {
-                let nc = self.config.node(name)?;
+                let nc = set.node(name)?;
                 Ok((name.clone(), NodeRef { fingerprint: self.connectors.fingerprint(&nc.kind, &nc.options), kind: nc.kind }))
             })
             .collect()
@@ -667,8 +734,9 @@ impl Ctx {
     pub(crate) fn engine_with(&self, catalog: Catalog, dir: Direction) -> Result<Engine> {
         let mut nodes = Vec::new();
         let trained = catalog.tree().settings.streams.clone();
-        for name in self.config.nodes.keys() {
-            let nc = self.config.node(name)?;
+        let set = self.nodes()?;
+        for name in set.names() {
+            let nc = set.node(name)?;
             self.check_storage_class(name, &nc.kind)?;
             let mut opts = self.resolve_asks(name, &nc.options)?;
             if let Some(t) = trained.get(name) {
@@ -703,7 +771,7 @@ impl Ctx {
             .settings
             .down
             .iter()
-            .filter(|(n, d)| self.config.nodes.contains_key(*n) && now.saturating_sub(d.checked_unix) < RECHECK_SECS)
+            .filter(|(n, d)| set.contains(n) && now.saturating_sub(d.checked_unix) < RECHECK_SECS)
             .map(|(n, d)| (n.clone(), format!("node down since {}, asked again after {}", local_time(d.since_unix), local_time(d.checked_unix + RECHECK_SECS))))
             .collect();
         *self.seeded_down.lock().unwrap_or_else(|e| e.into_inner()) = down.iter().map(|(n, _)| n.clone()).collect();
