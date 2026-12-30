@@ -87,3 +87,6 @@ happened before, in short:
 - Privacy mode: nodes from an encrypted node file (`--nodes-file`, e.g. on a
   USB stick, opened with password + second factor) or typed into the shell
   (RAM only); nothing about the nodes stays on the computer
+- Privacy mode, containers step 1: storages keep only objects of one size
+  (4 MiB containers, random padding); data keys only in the catalog, so
+  removing a file makes it unreadable at once

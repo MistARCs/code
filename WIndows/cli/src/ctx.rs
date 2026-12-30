@@ -735,15 +735,24 @@ impl Ctx {
     /// Engine for one direction: learned connections for uploads or downloads.
     pub(crate) fn engine_for(&self, dir: Direction) -> Result<Engine> {
         let keys = self.keys()?;
-        let mut engine = self.engine_with(self.catalog()?, dir)?;
+        // privacy mode: files are stored in containers
+        let mut engine = self.engine_with(self.catalog()?, dir, self.mode == Mode::Privacy)?;
         engine.set_keys(keys);
         Ok(engine)
     }
 
-    /// Engine for node operations that need neither vault nor catalog.
+    /// Engine for node operations that need neither vault nor catalog. It
+    /// writes plain objects: the wandering database is found by the names of
+    /// its objects, and node tests delete what they write.
     pub(crate) fn engine_nodes_only(&self) -> Result<Engine> {
         // never saved: a throw-away catalog with a random key
-        self.engine_with(Catalog::open(self.home.join("unused.catalog"), mistarcs_core::crypto::random_key())?, Direction::Both)
+        self.engine_with(Catalog::open(self.home.join("unused.catalog"), mistarcs_core::crypto::random_key())?, Direction::Both, false)
+    }
+
+    /// Like `engine_nodes_only`, but reads fragments in containers too (e.g.
+    /// a restore from a manifest file).
+    pub(crate) fn engine_nodes_reading(&self) -> Result<Engine> {
+        self.engine_with(Catalog::open(self.home.join("unused.catalog"), mistarcs_core::crypto::random_key())?, Direction::Down, true)
     }
 
     pub(crate) fn team_edition(&self) -> bool {
@@ -834,7 +843,10 @@ impl Ctx {
         Ok(())
     }
 
-    pub(crate) fn engine_with(&self, catalog: Catalog, dir: Direction) -> Result<Engine> {
+    /// The engine over the configured nodes. With `containers`, every storage
+    /// keeps only containers of one size (privacy mode; reading plain objects
+    /// from before still works).
+    pub(crate) fn engine_with(&self, catalog: Catalog, dir: Direction, containers: bool) -> Result<Engine> {
         let mut nodes = Vec::new();
         let trained = catalog.tree().settings.streams.clone();
         let set = self.nodes()?;
@@ -851,9 +863,14 @@ impl Ctx {
                 self.apply_streams(&nc.kind, &mut opts, n as usize);
             }
             let backend = self.connectors.build(&nc.kind, &opts, &self.proxy()).with_context(|| format!("node '{name}'"))?;
+            let backend: Arc<dyn mistarcs_core::Backend> = if containers {
+                Arc::new(mistarcs_core::container::ContainerBackend::new(backend, mistarcs_core::container::DEFAULT_CAPACITY))
+            } else {
+                backend
+            };
             nodes.push((name.clone(), backend));
         }
-        let mut options = EngineOptions::default();
+        let mut options = EngineOptions { keys_only_in_catalog: self.mode == Mode::Privacy, ..Default::default() };
         if let Some(s) = self.config.defaults.segment_size {
             options.segment_size = s;
         }
