@@ -333,7 +333,7 @@ impl StorageConnector for Sftp {
                     Ok(i) => i,
                     Err(_) => s.fs_info(".").await.map_err(|e| Error::msg(format!("sftp statvfs failed: {e}")))?,
                 };
-                Ok(info.map(|v| statvfs_quota(v.fragment_size, v.blocks, v.blocks_avail)))
+                Ok(info.map(|v| statvfs_quota(v.fragment_size, v.blocks, v.blocks_free, v.blocks_avail)))
             })
         })
     }
@@ -350,9 +350,16 @@ impl StorageConnector for Sftp {
     }
 }
 
-/// statvfs counts in fragments; `blocks_avail` is what an unprivileged user may use.
-fn statvfs_quota(fragment: u64, blocks: u64, avail: u64) -> Quota {
-    Quota { total: Some(blocks.saturating_mul(fragment)), used: None, free: Some(avail.saturating_mul(fragment)), unlimited: false }
+/// statvfs counts in fragments; `blocks_avail` is what an unprivileged user may
+/// use, `blocks_free` includes the part reserved for root. Used is the whole
+/// file system, not only MistARCs (as a drive reports it).
+fn statvfs_quota(fragment: u64, blocks: u64, free: u64, avail: u64) -> Quota {
+    Quota {
+        total: Some(blocks.saturating_mul(fragment)),
+        used: Some(blocks.saturating_sub(free).saturating_mul(fragment)),
+        free: Some(avail.saturating_mul(fragment)),
+        unlimited: false,
+    }
 }
 
 export_storage_plugin!(Sftp);
@@ -363,7 +370,7 @@ mod tests {
 
     #[test]
     fn quota_from_statvfs() {
-        assert_eq!(statvfs_quota(4096, 1000, 250), Quota { total: Some(4_096_000), used: None, free: Some(1_024_000), unlimited: false });
+        assert_eq!(statvfs_quota(4096, 1000, 300, 250), Quota { total: Some(4_096_000), used: Some(2_867_200), free: Some(1_024_000), unlimited: false });
     }
 
     #[test]
