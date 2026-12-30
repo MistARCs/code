@@ -521,6 +521,49 @@ impl Engine {
         Self { nodes: Arc::new(map), catalog, options, progress: None, keys: None, unreachable: Arc::default(), spares: None }
     }
 
+    /// How many decoy containers an upload mixes in per storage (privacy
+    /// mode with `settings chaff`): that share of the containers it fills.
+    fn decoy_plan(&self, nodes: &[Arc<Node>], segments: u32, segment_size: usize, k: usize) -> Vec<(String, usize)> {
+        let pct = self.catalog.tree().settings.chaff as usize;
+        if pct == 0 {
+            return Vec::new();
+        }
+        let per_node = segments as usize * (crate::codec::shard_len(segment_size + TAG_LEN, k) + HEADER_LEN);
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for node in nodes {
+            let Some(c) = node.backend.as_container() else { continue };
+            if out.iter().any(|(n, _)| *n == node.name) {
+                continue;
+            }
+            let containers = per_node.div_ceil(c.capacity()).max(1);
+            out.push((node.name.clone(), (containers * pct).div_ceil(100)));
+        }
+        out
+    }
+
+    /// Keeps the decoy containers of each storage at `settings chaff` percent
+    /// of its containers: the excess, chosen at random, is queued for
+    /// deletion (all of them once chaff is 0). Returns how many were retired.
+    fn trim_chaff(&mut self, nodes: &[Arc<Node>]) -> usize {
+        let pct = self.catalog.tree().settings.chaff as usize;
+        let mut retired = 0;
+        let names: Vec<String> = self.catalog.tree().chaff().keys().filter(|n| pct == 0 || nodes.iter().any(|x| &x.name == *n)).cloned().collect();
+        for name in names {
+            let live = self.container_use(&name).len();
+            let target = (live * pct).div_ceil(100);
+            let mut have: Vec<String> = self.catalog.tree().chaff().get(&name).map(|c| c.keys().cloned().collect()).unwrap_or_default();
+            if have.len() <= target {
+                continue;
+            }
+            let _ = shuffle(&mut have);
+            for container in have.into_iter().skip(target) {
+                self.catalog.tree_mut().retire_chaff(&name, &container);
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Storages that may take fragments when one runs full during an upload
     /// (in the order to try). Without it every other storage may.
     pub fn set_spares(&mut self, names: Vec<String>) {
@@ -636,7 +679,12 @@ impl Engine {
     pub async fn quotas(&self, names: &[String], wait: Duration) -> Vec<(String, Result<Option<crate::backend::Quota>>)> {
         let usage = self.node_usage();
         join_all(names.iter().map(|name| {
-            let (bytes, objects) = usage.get(name).map(|u| (u.bytes, u.fragments as u64)).unwrap_or((0, 0));
+            let (mut bytes, mut objects) = usage.get(name).map(|u| (u.bytes, u.fragments as u64)).unwrap_or((0, 0));
+            // decoy containers take space too
+            if let (Some(decoys), Some(c)) = (self.catalog.tree().chaff().get(name), self.nodes.get(name).and_then(|n| n.backend.as_container())) {
+                bytes += (decoys.len() * c.capacity()) as u64;
+                objects += decoys.len() as u64;
+            }
             async move {
                 let r = match self.node(name) {
                     Ok(node) => match tokio::time::timeout(wait, node.quota()).await {
@@ -864,8 +912,17 @@ impl Engine {
 
         // one queue per storage, in segment order: no storage waits for another;
         // the encoded segments are shared in RAM as long as the budget allows
-        let jobs: Vec<(String, (u32, usize))> =
-            (0..segment_count).flat_map(|seg| nodes.iter().enumerate().map(move |(i, node)| (node.name.clone(), (seg, i)))).collect();
+        let mut jobs: Vec<(String, Job)> =
+            (0..segment_count).flat_map(|seg| nodes.iter().enumerate().map(move |(i, node)| (node.name.clone(), Job::Fragment(seg, i)))).collect();
+        // privacy mode: decoy containers mixed in at random places
+        let decoys = self.decoy_plan(&nodes, segment_count, segment_size, k);
+        for (name, count) in &decoys {
+            for _ in 0..*count {
+                let at = (u64::from_le_bytes(crate::crypto::random_bytes::<8>()) % (jobs.len() as u64 + 1)) as usize;
+                jobs.insert(at, (name.clone(), Job::Chaff(name.clone())));
+            }
+        }
+        let written_decoys: Arc<std::sync::Mutex<Vec<Decoy>>> = Arc::default();
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // a storage that runs full hands its fragments to another one
         let spares: Vec<Arc<Node>> = match &self.spares {
@@ -873,12 +930,32 @@ impl Engine {
             None => self.nodes.values().filter(|x| !node_names.contains(&x.name)).cloned().collect(),
         };
         let fallback = Arc::new(Fallback::new(&nodes, spares, n - k));
-        let results: Vec<Result<Option<StoredFragment>>> = per_node(&self.nodes, jobs, |(seg, shard)| {
-            let (node, source, live, failed, fallback) = (nodes[shard].clone(), source.clone(), live.clone(), failed.clone(), fallback.clone());
+        let all_nodes = self.nodes.clone();
+        let results: Vec<Result<Option<StoredFragment>>> = per_node(&self.nodes, jobs, |job| {
+            let (source, live, failed, fallback, decoys, all_nodes) = (source.clone(), live.clone(), failed.clone(), fallback.clone(), written_decoys.clone(), all_nodes.clone());
+            let nodes = &nodes;
             async move {
                 if failed.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(None); // another fragment failed: the upload is rolled back anyway
                 }
+                let (seg, shard) = match job {
+                    Job::Fragment(seg, shard) => (seg, shard),
+                    Job::Chaff(name) => {
+                        // a whole container of random bytes; a failed decoy fails nothing
+                        if let Some(node) = all_nodes.get(&name)
+                            && let Some(c) = node.backend.as_container()
+                        {
+                            let mut data = vec![0u8; c.capacity()];
+                            getrandom::fill(&mut data).ok();
+                            if let Ok(s) = node.put(&Uuid::new_v4().to_string(), Bytes::from(data)).await {
+                                let container = crate::container::container_of(&s.locator).unwrap_or(&s.locator).to_string();
+                                decoys.lock().unwrap_or_else(|e| e.into_inner()).push((name, container, s.hint));
+                            }
+                        }
+                        return Ok(None);
+                    }
+                };
+                let node = nodes[shard].clone();
                 let r = store_placed(&fallback, &node, &source, &live, seg, shard).await;
                 if r.is_err() {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -899,8 +976,12 @@ impl Engine {
                 }
             }
         }
+        let decoys_written = std::mem::take(&mut *written_decoys.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(e) = failure {
             // roll back: remove everything that was already uploaded
+            for (node, container, hint) in decoys_written {
+                self.catalog.tree_mut().queue_object(&node, &container, hint);
+            }
             delete_shards(&self.nodes, stored.into_iter().map(|f| f.info).collect(), None).await;
             return Err(e.context(format!("upload of {vpath} failed, uploaded fragments were removed")));
         }
@@ -939,6 +1020,10 @@ impl Engine {
         if let Some(old) = &old {
             self.catalog.tree_mut().queue_delete(std::slice::from_ref(old));
         }
+        for (node, container, hint) in decoys_written {
+            self.catalog.tree_mut().add_chaff(&node, &container, hint);
+        }
+        let retired = retired + self.trim_chaff(&nodes);
         self.catalog.save()?;
         if old.is_some() || retired > 0 {
             self.purge(&HashSet::new(), None).await;
@@ -1407,6 +1492,10 @@ impl Engine {
                 }
             }
         }
+        // decoy containers belong to the vault too
+        for (node, decoys) in self.catalog.tree().chaff() {
+            known.entry(node.as_str()).or_default().extend(decoys.keys().map(String::as_str));
+        }
         let ticker = Ticker::new(self.progress.clone(), "orphans: storage", names.len());
         join_all(names.iter().map(|name| {
             let (ticker, node, known) = (ticker.clone(), self.nodes.get(name).cloned(), known.get(name.as_str()));
@@ -1778,6 +1867,17 @@ struct StoredFragment {
     segment_len: usize,
     shard_len: usize,
     info: ShardInfo,
+}
+
+/// A decoy container written by an upload: storage, container, hint.
+type Decoy = (String, String, Option<String>);
+
+/// One piece of work of an upload on a storage.
+enum Job {
+    /// fragment `shard` of segment `seg`
+    Fragment(u32, usize),
+    /// a decoy container on the named storage
+    Chaff(String),
 }
 
 /// Where fragments go when a storage runs full during an upload: the spare
@@ -2519,6 +2619,47 @@ mod tests {
         let path = std::env::temp_dir().join(format!("mistarcs-test-{name}-{}", Uuid::new_v4()));
         std::fs::write(&path, &data).unwrap();
         (path, data)
+    }
+
+    #[tokio::test]
+    async fn decoy_containers_are_mixed_in_known_and_retired_when_chaff_is_off() {
+        use crate::container::ContainerBackend;
+        let stores: Vec<Arc<Store>> = (0..2).map(|_| Store::new(0, 4)).collect();
+        let capacity = 256 * 1024;
+        let nodes: Vec<(String, Arc<dyn Backend>)> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("n{i}"), Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, capacity)) as Arc<dyn Backend>))
+            .collect();
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        e.catalog.tree_mut().settings.chaff = 50;
+        let names: Vec<String> = vec!["n0".into(), "n1".into()];
+
+        let (pa, da) = temp_file("chaff-a", 16 * 64 * 1024);
+        e.put_file(&pa, "/a", &names, 1, false).await.unwrap();
+        let live = e.container_use("n0").len();
+        let decoys = e.catalog.tree().chaff()["n0"].len();
+        assert!(decoys >= 1 && decoys <= live.div_ceil(2), "{decoys} decoys for {live} containers");
+        let objects = stores[0].data.lock().unwrap().clone();
+        assert_eq!(objects.len(), live + decoys, "decoys lie on the storage next to the data");
+        assert!(objects.values().all(|d| d.len() == capacity), "decoys have the container size");
+        let names_all: Vec<String> = vec!["n0".into(), "n1".into()];
+        assert!(e.orphans(&names_all, &HashSet::new()).await.iter().all(|o| o.orphans.is_empty()), "decoys are no orphans");
+
+        // chaff off: the next upload retires them
+        e.catalog.tree_mut().settings.chaff = 0;
+        let (pb, db) = temp_file("chaff-b", 64 * 1024);
+        e.put_file(&pb, "/b", &names, 1, false).await.unwrap();
+        e.purge(&HashSet::new(), None).await;
+        assert!(e.catalog.tree().chaff().is_empty());
+        assert_eq!(stores[0].data.lock().unwrap().len(), e.container_use("n0").len(), "only data containers are left");
+        for (path, data) in [("/a", &da), ("/b", &db)] {
+            let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+            e.get_file(path, &out).await.unwrap();
+            assert_eq!(&std::fs::read(&out).unwrap(), data);
+        }
     }
 
     #[tokio::test]

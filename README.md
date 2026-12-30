@@ -428,6 +428,13 @@ containers stays readable.
   `rm`, `trash empty` and `health` suggest `mistarcs defrag`: it packs the
   live pieces of partly used containers into full ones, in a random order,
   and deletes the old containers (`--node NAME` for one storage).
+- **Decoy containers (chaff):** `settings containers.chaff PERCENT` (default
+  0: none) mixes containers of pure random bytes into every upload, at random
+  places, so the number and the times of the real containers cannot be read
+  off a storage. They look exactly like real ones, count against `size`, are
+  known to the catalog (so `orphans` keeps them) and stay at that share of the
+  containers: the excess, chosen at random, is deleted after an upload; with
+  0 the next upload removes them all.
 - Still to come: mixed upload order, chaff and the database in size
   classes. `repair --replace` and `move-fragments` leave the old containers
   behind; `orphans --delete` removes them.

@@ -279,7 +279,8 @@ pub(crate) enum Cmd {
     },
     /// Settings stored in the database: settings (show), settings immutable.password on|off,
     /// settings trash on|off, settings trash.days N (0: empty the trash only by hand),
-    /// settings space.unknown last|normal|explicit, settings placement.balance on|off
+    /// settings space.unknown last|normal|explicit, settings placement.balance on|off,
+    /// settings containers.chaff PERCENT (privacy mode, 0: none)
     Settings {
         key: Option<String>,
         value: Option<String>,
