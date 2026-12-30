@@ -88,8 +88,8 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         | Cmd::Lpwd
         | Cmd::Lls { .. }) => vfs::run(cmd, ctx).await,
         cmd @ (Cmd::Health { .. } | Cmd::Repair { .. } | Cmd::Scan { .. } | Cmd::Orphans { .. } | Cmd::Pending { .. } | Cmd::MoveFragments { .. }) => health::run(cmd, ctx).await,
-        cmd @ (Cmd::Account(_) | Cmd::Oauth { .. }) => accounts::run(cmd, ctx, config_path).await,
-        cmd @ Cmd::Node(_) => nodes::run(cmd, ctx, config_path).await,
+        cmd @ (Cmd::Account(_) | Cmd::Oauth { .. }) => accounts::run(cmd, ctx).await,
+        cmd @ Cmd::Node(_) => nodes::run(cmd, ctx).await,
         cmd @ Cmd::Plugins(_) => plugins::run(cmd, ctx, config_path).await,
     }
 }

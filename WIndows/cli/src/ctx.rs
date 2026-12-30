@@ -246,6 +246,15 @@ impl Ctx {
         config::save_node_file(&self.nodes_path(), key, &set)
     }
 
+    /// Where `save_node` keeps the nodes (for messages).
+    pub(crate) fn nodes_place(&self) -> String {
+        if self.remote {
+            Self::config_path(&self.home).display().to_string()
+        } else {
+            format!("{} (encrypted)", self.nodes_path().display())
+        }
+    }
+
     /// Removes a node from where `save_node` keeps it.
     pub(crate) fn remove_node(&self, name: &str) -> Result<()> {
         if self.remote {

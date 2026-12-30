@@ -2,7 +2,7 @@
 
 use crate::*;
 
-pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8> {
+pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
     match cmd {
         Cmd::Node(NodeCmd::Add { name, kind, options }) => {
             if !ctx.connectors.is_known(&kind) {
@@ -48,7 +48,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             }
             ctx.save_node(&name, &kind, &options)?;
             ctx.out(json!({ "added": name, "secrets_in_vault": plain }), || {
-                let mut s = format!("node '{name}' saved to {}", config_path.display());
+                let mut s = format!("node '{name}' saved to {}", ctx.nodes_place());
                 if !plain.is_empty() {
                     s.push_str(&format!("\n{} kept encrypted in {} (config.toml refers to it)", plain.join(", "), ctx.secrets_path().display()));
                 }
