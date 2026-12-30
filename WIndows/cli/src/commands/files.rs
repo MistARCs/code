@@ -193,7 +193,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 (_, Some(file)) => {
                     let bundle = ctx.read_manifest(file)?;
                     let m = bundle.resolve(&ctx.node_refs()?)?;
-                    (ctx.engine_nodes_only()?, m)
+                    (ctx.engine_nodes_reading()?, m)
                 }
                 (Some(p), None) => {
                     let engine = ctx.engine_for(crate::ctx::Direction::Down)?;
