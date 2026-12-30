@@ -18,6 +18,42 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             Ok(if failed == 0 { 0 } else { 1 })
         }
 
+        Cmd::Plugins(PluginsCmd::Info { kind }) => {
+            let m = ctx.connectors.manifest(&kind).with_context(|| ctx.connectors.missing(&kind))?;
+            let flags = |o: &mistarcs_plugin_host::OptionSpec| {
+                let mut f = Vec::new();
+                for (on, name) in [(o.required, "required"), (o.secret, "secret"), (o.identity, "location"), (o.advanced, "advanced")] {
+                    if on {
+                        f.push(name);
+                    }
+                }
+                f.join(",")
+            };
+            let options: Vec<serde_json::Value> = m
+                .options
+                .iter()
+                .map(|o| json!({ "name": o.name, "flags": flags(o), "default": o.default, "help": o.help }))
+                .collect();
+            let class = serde_json::to_value(m.class).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            let host: Vec<serde_json::Value> = NODE_OPTIONS.iter().map(|(n, h)| json!({ "name": n, "help": h })).collect();
+            ctx.out(json!({ "kind": m.kind, "name": m.name, "class": class, "description": m.description, "options": options, "node_options": host }), || {
+                let mut s = format!("{} ({}, {}): {}\n\nOPTIONS (set with account add --opt key=value or account set <name> key=value)", m.name, m.kind, class, m.description);
+                for o in &m.options {
+                    let default = o.default.as_deref().map(|d| format!(" [default: {d}]")).unwrap_or_default();
+                    let f = flags(o);
+                    let f = if f.is_empty() { String::new() } else { format!(" ({f})") };
+                    s.push_str(&format!("\n  {:<18} {}{default}{f}", o.name, o.help));
+                }
+                s.push_str("\n\nEVERY NODE");
+                for (n, h) in NODE_OPTIONS {
+                    s.push_str(&format!("\n  {n:<18} {h}"));
+                }
+                s.push_str("\n\n(location: says where the fragments lie, cannot be changed by account set)");
+                s
+            });
+            Ok(0)
+        }
+
         Cmd::Plugins(PluginsCmd::List) => {
             use mistarcs_plugin_host::PluginState;
             let user_dir = user_plugin_dir(&ctx.config, &ctx.home);
@@ -128,3 +164,16 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         _ => unreachable!("not a plugins command"),
     }
 }
+
+/// The options every node may have (the host handles them), for plugins info.
+const NODE_OPTIONS: [(&str, &str); 9] = [
+    ("size", "how much space MistARCs may take there, e.g. 500G (the space on the storage, overhead included)"),
+    ("jurisdiction", "legal jurisdiction of the provider (company seat), e.g. DE, US"),
+    ("data_location", "where the data lies, e.g. DE (informational)"),
+    ("site", "failure domain: storages on the same server or at the same provider"),
+    ("weight", "share of fragments in weighted placement (put --shards)"),
+    ("max_file_size", "largest object MistARCs stores there, e.g. 20MB (at least 128KB)"),
+    ("transform", "video: store the fragments as videos (experimental)"),
+    ("max_concurrency", "parallel requests at most"),
+    ("throttle_kbps", "bandwidth limit in KiB/s (tests, demos)"),
+];
