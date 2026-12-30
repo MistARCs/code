@@ -288,7 +288,8 @@ their own, so `account add` asks for it there; a value larger than the real
 space lets the storage run full. Other accounts may leave it empty.
 
 Storages that still do not tell their space (older plugins, servers without a
-quota) are marked "no quota" in `node list`. `settings space.unknown` decides
+quota) are marked "no quota" in `node list`; S3 and FTP accounts from before,
+which have no `size` yet, are marked "no size" and count as unknown too. `settings space.unknown` decides
 what an upload does with them: `last` (default) uses them only when the
 storages with known space are not enough, `normal` uses them like any other,
 `explicit` only when named with `--nodes`.
