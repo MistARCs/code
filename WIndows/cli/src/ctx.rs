@@ -955,13 +955,17 @@ impl Ctx {
             }
             let backend = self.connectors.build(&nc.kind, &opts, &self.proxy()).with_context(|| format!("node '{name}'"))?;
             let backend: Arc<dyn mistarcs_core::Backend> = if containers {
-                Arc::new(mistarcs_core::container::ContainerBackend::new(backend, mistarcs_core::container::DEFAULT_CAPACITY))
+                Arc::new(
+                    mistarcs_core::container::ContainerBackend::new(backend, mistarcs_core::container::DEFAULT_CAPACITY)
+                        .with_jitter(mistarcs_core::container::JITTER),
+                )
             } else {
                 backend
             };
             nodes.push((name.clone(), backend));
         }
-        let mut options = EngineOptions { keys_only_in_catalog: self.mode == Mode::Privacy, ..Default::default() };
+        let privacy = self.mode == Mode::Privacy;
+        let mut options = EngineOptions { keys_only_in_catalog: privacy, mix_order: privacy, ..Default::default() };
         if let Some(s) = self.config.defaults.segment_size {
             options.segment_size = s;
         }
