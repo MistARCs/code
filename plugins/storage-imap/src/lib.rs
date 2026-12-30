@@ -1,5 +1,9 @@
-//! IMAP storage plugin: every fragment is one mail with a base64 attachment in
-//! a dedicated folder; the subject carries the object key.
+//! IMAP storage plugin: every fragment is one mail in a dedicated folder; the
+//! subject carries the object key. The fragment is base64 text in the mail
+//! body (`format = text`, the default), not an attachment: some providers
+//! count attachments against a smaller storage (Outlook.com: the 5 GB
+//! Microsoft storage shared with OneDrive). `format = attachment` writes the
+//! older format; both are read.
 //!
 //! The connection (implicit TLS, port 993) is opened by the host, so it goes
 //! through the transport layer (direct or SOCKS/Tor, per-node isolation) with
@@ -374,6 +378,45 @@ fn build_message(key: &str, data: &[u8]) -> Vec<u8> {
     msg.into_bytes()
 }
 
+const BEGIN: &str = "-----BEGIN MISTARCS FRAGMENT-----";
+const END: &str = "-----END MISTARCS FRAGMENT-----";
+
+/// A plain-text mail carrying the fragment as base64 text in its body: for
+/// the provider it is mail text, not an attachment.
+fn build_text_message(key: &str, data: &[u8]) -> Vec<u8> {
+    let b64 = base64(data);
+    let mut msg = String::with_capacity(b64.len() + b64.len() / 76 * 2 + 512);
+    msg.push_str("From: MistARCs <mistarcs@localhost>\r\n");
+    msg.push_str("To: MistARCs <mistarcs@localhost>\r\n");
+    msg.push_str(&format!("Subject: {key}\r\n"));
+    msg.push_str(&format!("Message-ID: <{key}@mistarcs.local>\r\n"));
+    msg.push_str("MIME-Version: 1.0\r\n");
+    msg.push_str("Content-Type: text/plain; charset=us-ascii\r\n");
+    msg.push_str("Content-Transfer-Encoding: 7bit\r\n\r\n");
+    msg.push_str(BEGIN);
+    msg.push_str("\r\n");
+    for line in b64.as_bytes().chunks(76) {
+        msg.push_str(std::str::from_utf8(line).unwrap_or_default());
+        msg.push_str("\r\n");
+    }
+    msg.push_str(END);
+    msg.push_str("\r\n");
+    msg.into_bytes()
+}
+
+/// The fragment of a stored mail, in either format.
+fn extract_fragment(raw: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(raw).map_err(|_| Error::msg("stored mail is not ASCII"))?;
+    match text.find(BEGIN) {
+        Some(start) => {
+            let body = &text[start + BEGIN.len()..];
+            let end = body.find(END).ok_or_else(|| Error::msg("stored mail: end of the fragment not found"))?;
+            base64_decode(&body[..end]).ok_or_else(|| Error::msg("invalid base64 in the mail text"))
+        }
+        None => extract_attachment(raw),
+    }
+}
+
 /// Extracts the attachment; tolerates servers that change CRLF to LF.
 fn extract_attachment(raw: &[u8]) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(raw).map_err(|_| Error::msg("stored mail is not ASCII"))?;
@@ -437,7 +480,17 @@ struct Imap {
     cfg: Config,
     max_object_size: u64,
     streams: u32,
+    format: Format,
     pool: Mutex<Vec<Session>>,
+}
+
+/// How a fragment is put into a mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// base64 text in a plain-text mail body
+    Text,
+    /// a base64 attachment (the former built-in connector's format)
+    Attachment,
 }
 
 impl Imap {
@@ -565,11 +618,13 @@ impl StorageConnector for Imap {
             .option("provider", &["advanced"], "the preset the account assistant used (outlook)")
             .option("folder", &["identity", "advanced"], "folder for the fragments")
             .default_value("MistARCs")
+            .option("format", &["advanced"], "text: the fragment as text in the mail body (not an attachment); attachment: the older format")
+            .default_value("text")
             .option("max_object_size", &["advanced"], "largest fragment in bytes")
             .default_value("16777216")
             .option("streams", &["advanced"], "parallel connections")
             .default_value("1")
-            .describe("Fragments as mail attachments in an IMAP folder, over TLS (implicit or STARTTLS) or, on trusted networks, unencrypted; signs in with a password or with OAuth (XOAUTH2, e.g. Outlook.com); through the host's transport: goes through Tor like every other connector.")
+            .describe("Fragments as base64 text in mails in an IMAP folder, over TLS (implicit or STARTTLS) or, on trusted networks, unencrypted; signs in with a password or with OAuth (XOAUTH2, e.g. Outlook.com); through the host's transport: goes through Tor like every other connector.")
     }
 
     fn open(host: Host, options: &Options) -> Result<Self> {
@@ -594,7 +649,12 @@ impl StorageConnector for Imap {
         };
         let max_object_size = get("max_object_size").map(|v| v.parse().map_err(|_| Error::msg("invalid max_object_size"))).transpose()?.unwrap_or(16 << 20);
         let streams = get("streams").and_then(|s| s.parse().ok()).unwrap_or(1u32).max(1);
-        Ok(Self { host, cfg, max_object_size, streams, pool: Mutex::new(Vec::new()) })
+        let format = match get("format").as_deref() {
+            None | Some("text") => Format::Text,
+            Some("attachment") => Format::Attachment,
+            Some(other) => return Err(Error::msg(format!("format must be text or attachment, not '{other}'"))),
+        };
+        Ok(Self { host, cfg, max_object_size, streams, format, pool: Mutex::new(Vec::new()) })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -603,7 +663,10 @@ impl StorageConnector for Imap {
 
     fn put(&self, key: &str, data: &[u8]) -> Result<String> {
         check_name(key)?;
-        let msg = build_message(key, data);
+        let msg = match self.format {
+            Format::Text => build_text_message(key, data),
+            Format::Attachment => build_message(key, data),
+        };
         self.with(|s| s.append(&msg))?;
         Ok(key.to_string())
     }
@@ -615,7 +678,7 @@ impl StorageConnector for Imap {
             let r = s.expect(&format!("UID FETCH {uid} BODY.PEEK[]"), "fetch")?;
             r.untagged.into_iter().find_map(|u| u.literals.into_iter().next()).ok_or_else(|| Error::msg("message has no body"))
         })?;
-        extract_attachment(&raw)
+        extract_fragment(&raw)
     }
 
     fn exists(&self, locator: &str) -> Result<bool> {
@@ -710,6 +773,20 @@ mod tests {
         assert_eq!(subject_query(&names(&["a"])).unwrap(), r#"SUBJECT "a""#);
         assert_eq!(subject_query(&names(&["a", "b", "c"])).unwrap(), r#"OR SUBJECT "a" OR SUBJECT "b" SUBJECT "c""#);
         assert!(subject_query(&names(&["ok", "bad name"])).is_err());
+    }
+
+    #[test]
+    fn text_body_roundtrip_and_both_formats_read() {
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+        let key = "0b7c8f2e-1111-2222-3333-444455556666";
+        let text = build_text_message(key, &data);
+        let s = String::from_utf8(text.clone()).unwrap();
+        assert!(!s.contains("Content-Disposition") && !s.contains("multipart"), "no attachment, no parts");
+        assert!(s.lines().all(|l| l.len() <= 78), "lines within the mail limit");
+        assert_eq!(extract_fragment(&text).unwrap(), data);
+        assert_eq!(extract_fragment(s.replace("\r\n", "\n").as_bytes()).unwrap(), data, "LF only");
+        // fragments stored as attachments before are still read
+        assert_eq!(extract_fragment(&build_message(key, &data)).unwrap(), data);
     }
 
     #[test]

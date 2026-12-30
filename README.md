@@ -38,7 +38,7 @@ the program itself contains none. Install only the ones you use.
 | `onedrive` | consumer     | Microsoft Graph                             | OAuth refresh token required |
 | `gdrive`   | consumer     | Google Drive API v3                         | OAuth refresh token required |
 | `dropbox`  | consumer     | Dropbox API v2                              | OAuth refresh token required |
-| `imap`     | consumer     | fragment = mail with base64 attachment      | `tls = implicit` (993), `starttls` or `none` (143); password or OAuth (XOAUTH2, e.g. Outlook.com); default 1 connection, max 16 MiB per fragment |
+| `imap`     | consumer     | fragment = mail, base64 text in the body    | `tls = implicit` (993), `starttls` or `none` (143); password or OAuth (XOAUTH2, e.g. Outlook.com); default 1 connection, max 16 MiB per fragment |
 | `telegram` | experimental | fragment = bot document in a chat           | no listing, default max 20 MB per fragment |
 
 Options, data layout and node fingerprints are the same as in the versions
@@ -128,7 +128,9 @@ mistarcs get /work/report.pdf -o report.pdf
   space themselves (see [Uploading](#uploading)); some do not (S3, FTP, IMAP
   servers without QUOTA), and some share their space with other services
   (Outlook.com: mail attachments count against the 5 GB Microsoft storage that
-  OneDrive uses too).
+  OneDrive uses too, which is why the IMAP plugin stores fragments as mail
+  text, not as attachments). A mail storage holds about a third more than the
+  fragments (base64): leave room for that in its `size`.
 - **Privacy mode, hiding among real data:** whoever wants to hide the fragments
   among their own (or decoy) data uses accounts in daily use on purpose. Then
   keep `size` well below what is free there, so your own use never runs out of
