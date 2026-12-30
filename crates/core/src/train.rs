@@ -148,12 +148,24 @@ async fn measure(backend: Arc<dyn Backend>, streams: usize, data: Bytes, progres
         }
     }
 
-    // always clean up what was stored
+    // always clean up what was stored: in one go where the storage can, then
+    // whatever failed once more one by one (as every other deletion does)
     let targets: Vec<Target> = locators.into_iter().map(|l| Target::new(l, None)).collect();
     if !targets.is_empty() {
-        let failed = backend.delete_many(&targets).await;
-        if level.error.is_none() && !failed.is_empty() {
-            level.error = Some(format!("{} test objects could not be deleted", failed.len()));
+        let mut left = Vec::new();
+        for (locator, batch_reason) in backend.delete_many(&targets).await {
+            if let Err(e) = backend.delete(&locator).await {
+                left.push((locator, format!("{e:#}"), batch_reason));
+            }
+        }
+        if level.error.is_none()
+            && let Some((_, reason, batch_reason)) = left.first()
+        {
+            let reason = if reason.is_empty() { batch_reason } else { reason };
+            level.error = Some(format!(
+                "{} could not be deleted: {reason} (orphans --delete removes them)",
+                if left.len() == 1 { "1 test object".to_string() } else { format!("{} test objects", left.len()) }
+            ));
         }
     }
     level
@@ -267,6 +279,57 @@ mod tests {
         let r = train(b.clone(), 16, 1024, None).await.unwrap();
         assert_eq!((r.best_up, r.best_down), (2, 8), "{r:?}");
         assert!(b.data.lock().unwrap().is_empty(), "test objects are deleted");
+    }
+
+    /// Batch deletion fails (as it did with Outlook); single deletions work,
+    /// or fail with a reason of their own.
+    struct BatchFails {
+        inner: Arc<Limited>,
+        single_fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for BatchFails {
+        fn kind(&self) -> &'static str {
+            "batch-fails"
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { batch_delete: true, ..Capabilities::default() }
+        }
+        async fn put(&self, key: &str, data: Bytes) -> Result<String> {
+            self.inner.put(key, data).await
+        }
+        async fn get(&self, locator: &str) -> Result<Bytes> {
+            self.inner.get(locator).await
+        }
+        async fn exists(&self, locator: &str) -> Result<bool> {
+            self.inner.exists(locator).await
+        }
+        async fn delete(&self, locator: &str) -> Result<()> {
+            if self.single_fails {
+                bail!("IMAP delete: NO mailbox busy");
+            }
+            self.inner.delete(locator).await
+        }
+        async fn delete_many(&self, targets: &[Target]) -> Vec<(String, String)> {
+            targets.iter().map(|t| (t.locator.clone(), "IMAP search: BAD command".to_string())).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_objects_are_deleted_one_by_one_when_the_batch_fails() {
+        let inner = limited(4, None);
+        let b = Arc::new(BatchFails { inner: inner.clone(), single_fails: false });
+        let r = train(b, 4, 1024, None).await.unwrap();
+        assert!(r.levels.iter().all(|l| l.error.is_none()), "{r:?}");
+        assert!(inner.data.lock().unwrap().is_empty(), "deleted one by one");
+
+        // single deletions fail too: the reason is shown, training stops there
+        let inner = limited(4, None);
+        let b = Arc::new(BatchFails { inner: inner.clone(), single_fails: true });
+        // (already the first level fails, so training as a whole fails with it)
+        let e = format!("{:#}", train(b, 4, 1024, None).await.unwrap_err());
+        assert!(e.contains("could not be deleted") && e.contains("mailbox busy") && e.contains("orphans --delete"), "{e}");
     }
 
     #[tokio::test]
