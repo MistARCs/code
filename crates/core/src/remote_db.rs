@@ -160,6 +160,11 @@ pub struct RemoteDb {
     /// the virtual file system (format version 2)
     #[serde(default)]
     pub tree: Tree,
+    /// privacy mode: the nodes with their options and secrets (`kind` among
+    /// them), carried when the database is stored on the storages, so a lost
+    /// node file can be rebuilt from it
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nodes: BTreeMap<String, BTreeMap<String, String>>,
     /// what the conversion from version 1 had to change
     #[serde(skip)]
     pub notes: Vec<String>,
@@ -174,8 +179,19 @@ impl RemoteDb {
             master_key: hex(master_key),
             files: BTreeMap::new(),
             tree,
+            nodes: BTreeMap::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// The database as JSON (the stick file of privacy mode keeps it so).
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// A database read from JSON, brought to the current format.
+    pub fn from_json(text: &str) -> Result<Self> {
+        serde_json::from_str::<Self>(text).context("corrupt database")?.upgraded()
     }
 
     /// Brings a database just read to the current format.
@@ -278,6 +294,12 @@ pub async fn clear_lock(locator: &DbLocator, nodes: &[Arc<Node>]) {
 
 /// Searches the released nodes for the database.
 pub async fn locate(locator: &DbLocator, nodes: &[Arc<Node>]) -> Result<Option<Located>> {
+    Ok(search(locator, nodes).await?.0)
+}
+
+/// Like [`locate`], and also the nodes that could not be listed when
+/// nothing was found (so "none found" can be told from "not reachable").
+pub async fn search(locator: &DbLocator, nodes: &[Arc<Node>]) -> Result<(Option<Located>, Vec<String>)> {
     // 1. list all released nodes
     let listings = join_all(nodes.iter().map(|n| async move { (n.clone(), n.backend.list().await) })).await;
     let mut unreachable = Vec::new();
@@ -290,7 +312,9 @@ pub async fn locate(locator: &DbLocator, nodes: &[Arc<Node>]) -> Result<Option<L
     }
 
     // 2. compute all possible names and look them up (local work only)
-    let max_shards = nodes.len().min(255) as u16;
+    // at least 16 shard numbers: with only some of the nodes known (a node
+    // file rebuilt after a loss) a fragment may carry a number above their count
+    let max_shards = nodes.len().clamp(16, 255) as u16;
     let mut found: BTreeMap<u16, Vec<(Arc<Node>, u16, String)>> = BTreeMap::new();
     for slot in 0..SLOTS {
         for shard in 0..max_shards {
@@ -317,9 +341,10 @@ pub async fn locate(locator: &DbLocator, nodes: &[Arc<Node>]) -> Result<Option<L
     versions.sort_by_key(|(v, _)| std::cmp::Reverse(v.generation));
     let mut iter = versions.into_iter();
     let Some((current, Some(db))) = iter.next() else {
-        return Ok(None);
+        return Ok((None, unreachable));
     };
-    Ok(Some(Located { db, current, stale: iter.map(|(v, _)| v).collect(), unreachable }))
+    let stale = iter.map(|(v, _)| v).collect();
+    Ok((Some(Located { db, current, stale, unreachable: unreachable.clone() }), unreachable))
 }
 
 async fn read_version(locator: &DbLocator, slot: u16, objects: &[(Arc<Node>, u16, String)]) -> Result<RemoteDb> {

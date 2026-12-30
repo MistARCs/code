@@ -2,6 +2,7 @@
 
 mod vault;
 mod db;
+mod stick;
 mod files;
 mod health;
 mod accounts;
@@ -69,6 +70,14 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
             Ok(0)
         }
         cmd @ (Cmd::Init { .. } | Cmd::Unlock | Cmd::Vault(_)) => vault::run(cmd, ctx, home, config_path).await,
+        // privacy mode with a stick: the database lives on the stick
+        cmd @ Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Status | DbCmd::Copy { .. }) if ctx.stick() => stick::run(cmd, ctx).await,
+        Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Copy { .. }) => {
+            bail!("db new, store, fetch and copy are for privacy mode with a stick file (--nodes-file)")
+        }
+        Cmd::Db(DbCmd::Push { .. } | DbCmd::Pull { .. }) if ctx.stick() => {
+            bail!("privacy mode keeps the database on the stick: `db store` moves it to the storages, `db fetch` back")
+        }
         cmd @ Cmd::Db(_) => db::run(cmd, ctx, config_path).await,
         cmd @ (Cmd::Put { .. } | Cmd::Get { .. } | Cmd::Info { .. } | Cmd::Export { .. } | Cmd::Import { .. }) => files::run(cmd, ctx).await,
         cmd @ (Cmd::Ls { .. }

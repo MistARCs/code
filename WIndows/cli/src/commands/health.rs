@@ -194,7 +194,18 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             let mut keep = std::collections::HashSet::new();
             let mut skipped = Vec::new();
             let db_nodes = ctx.config.db.nodes.clone().unwrap_or_default();
-            if names.iter().any(|n| db_nodes.contains(n)) {
+            if ctx.stick() {
+                // the stick file opened, so the locator is right: every name a
+                // stored database (or a leftover of an interrupted move) could use
+                let locator = ctx.locator()?;
+                let shards = db_nodes.len().max(16) as u16;
+                for slot in 0..mistarcs_core::remote_db::SLOTS {
+                    for shard in 0..shards {
+                        keep.insert(locator.name(slot, shard));
+                    }
+                }
+                keep.insert(locator.lock_name());
+            } else if names.iter().any(|n| db_nodes.contains(n)) {
                 match ctx.remote_state().await {
                     Ok(state) if state.located.is_some() => {
                         let shards = db_nodes.len().max(16) as u16;

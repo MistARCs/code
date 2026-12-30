@@ -33,6 +33,13 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, home: PathBuf, config_path: PathBuf
         Cmd::Unlock => {
             // the password (and in remote mode the second factor), the keys,
             // the catalog: afterwards every command answers at once
+            if ctx.stick() && ctx.stick_db()?.is_none() {
+                // the stick file opened, so password and second factor are right
+                if !ctx.quiet && !ctx.json {
+                    eprintln!("node file unlocked; {NO_STICK_DB}");
+                }
+                return Ok(0);
+            }
             ctx.keys()?;
             let catalog = ctx.catalog()?;
             if !ctx.quiet && !ctx.json {

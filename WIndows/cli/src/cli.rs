@@ -408,8 +408,23 @@ pub(crate) enum DbCmd {
         #[arg(long)]
         new: bool,
     },
-    /// Find the database (password + codeword) and show where it is
+    /// Find the database (password + codeword) and show where it is; privacy
+    /// mode with a stick: whether it is on the stick or on the storages
     Status,
+    /// Privacy mode: create a new, empty database on the stick (--nodes-file)
+    New,
+    /// Privacy mode: move the database from the stick to the storages (written
+    /// once, read back, then removed from the stick)
+    Store,
+    /// Privacy mode: move the database from the storages to the stick (written
+    /// to the stick, read back, then deleted on the storages); restores the
+    /// nodes it carries
+    Fetch,
+    /// Privacy mode: copy the stick file to another place (a second stick)
+    Copy {
+        /// Where the copy goes
+        path: PathBuf,
+    },
     /// Restore vault.json and catalog from the remote database
     Pull {
         /// Overwrite existing local vault/catalog
