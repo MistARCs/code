@@ -55,7 +55,7 @@ impl StorageClass {
     }
 }
 
-/// Parses sizes like "512MB", "2GB", "1.5GiB" or plain bytes (KB/MB/GB = 1024-based).
+/// Parses sizes like "512MB", "2GB", "1.5GiB", "2T" or plain bytes (KB/MB/GB/TB = 1024-based).
 pub fn parse_size(s: &str) -> Result<u64> {
     let t = s.trim().to_ascii_lowercase();
     let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
@@ -66,6 +66,7 @@ pub fn parse_size(s: &str) -> Result<u64> {
         "k" | "kb" | "kib" => 1024.0,
         "m" | "mb" | "mib" => 1024.0 * 1024.0,
         "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         other => anyhow::bail!("unknown size unit '{other}' in '{s}'"),
     };
     Ok((num * mult) as u64)

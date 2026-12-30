@@ -28,7 +28,7 @@ fn dav_quota(xml: &str) -> Option<Quota> {
     if used.is_none() && free.is_none() {
         return None;
     }
-    Some(Quota { total: used.zip(free).map(|(u, f)| u.saturating_add(f)), used, free })
+    Some(Quota { total: used.zip(free).map(|(u, f)| u.saturating_add(f)), used, free, unlimited: false })
 }
 
 fn check_name(key: &str) -> Result<()> {
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn quota_properties() {
         let xml = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/mistarcs/</d:href><d:propstat><d:prop><d:quota-available-bytes>750</d:quota-available-bytes><d:quota-used-bytes>250</d:quota-used-bytes></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
-        assert_eq!(dav_quota(xml), Some(Quota { total: Some(1000), used: Some(250), free: Some(750) }));
+        assert_eq!(dav_quota(xml), Some(Quota { total: Some(1000), used: Some(250), free: Some(750), unlimited: false }));
         let unknown = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:quota-used-bytes/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
         assert_eq!(dav_quota(unknown), None);
     }

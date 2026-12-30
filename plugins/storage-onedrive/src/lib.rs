@@ -61,7 +61,7 @@ struct GraphQuota {
 }
 
 fn drive_quota(d: DriveQuota) -> Option<Quota> {
-    d.quota.map(|q| Quota { total: q.total, used: q.used, free: q.remaining })
+    d.quota.map(|q| Quota { total: q.total, used: q.used, free: q.remaining, unlimited: false })
 }
 
 #[derive(Deserialize)]
@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn quota_from_the_drive() {
         let d: DriveQuota = serde_json::from_str(r#"{"quota":{"deleted":0,"remaining":750,"state":"normal","total":1000,"used":250}}"#).unwrap();
-        assert_eq!(drive_quota(d), Some(Quota { total: Some(1000), used: Some(250), free: Some(750) }));
+        assert_eq!(drive_quota(d), Some(Quota { total: Some(1000), used: Some(250), free: Some(750), unlimited: false }));
         let none: DriveQuota = serde_json::from_str("{}").unwrap();
         assert_eq!(drive_quota(none), None);
     }

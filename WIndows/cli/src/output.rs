@@ -117,18 +117,24 @@ pub(crate) const NEARLY_FULL: f64 = 0.90;
 
 /// A storage's space for the node table: "1.2G free of 15G (92%)".
 pub(crate) fn space(q: &mistarcs_core::Quota) -> String {
+    if q.unlimited {
+        return match q.used {
+            Some(u) => format!("{} used, unlimited", human(u)),
+            None => "unlimited".into(),
+        };
+    }
     let pct = q.used_share().map(|s| format!(" ({:.0}%)", s * 100.0)).unwrap_or_default();
     match (q.free_bytes(), q.total) {
         (Some(f), Some(t)) => format!("{} free of {}{pct}", human(f), human(t)),
         (Some(f), None) => format!("{} free", human(f)),
         (None, _) => match q.used_bytes() {
-            Some(u) => format!("{} used", human(u)),
-            None => "-".into(),
+            Some(u) => format!("{} used, no quota", human(u)),
+            None => "no quota".into(),
         },
     }
 }
 
 /// The quota as JSON (bytes; null where the storage does not say).
 pub(crate) fn quota_json(q: &mistarcs_core::Quota) -> serde_json::Value {
-    serde_json::json!({ "total": q.total, "used": q.used_bytes(), "free": q.free_bytes(), "used_share": q.used_share() })
+    serde_json::json!({ "total": q.total, "used": q.used_bytes(), "free": q.free_bytes(), "used_share": q.used_share(), "unlimited": q.unlimited })
 }

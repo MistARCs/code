@@ -352,7 +352,7 @@ impl StorageConnector for Sftp {
 
 /// statvfs counts in fragments; `blocks_avail` is what an unprivileged user may use.
 fn statvfs_quota(fragment: u64, blocks: u64, avail: u64) -> Quota {
-    Quota { total: Some(blocks.saturating_mul(fragment)), used: None, free: Some(avail.saturating_mul(fragment)) }
+    Quota { total: Some(blocks.saturating_mul(fragment)), used: None, free: Some(avail.saturating_mul(fragment)), unlimited: false }
 }
 
 export_storage_plugin!(Sftp);
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn quota_from_statvfs() {
-        assert_eq!(statvfs_quota(4096, 1000, 250), Quota { total: Some(4_096_000), used: None, free: Some(1_024_000) });
+        assert_eq!(statvfs_quota(4096, 1000, 250), Quota { total: Some(4_096_000), used: None, free: Some(1_024_000), unlimited: false });
     }
 
     #[test]

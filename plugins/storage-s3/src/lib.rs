@@ -113,7 +113,13 @@ struct S3 {
     access_key: String,
     secret_key: String,
     streams: u32,
+    /// bytes under the prefix and when they were counted (ms)
+    used: std::sync::Mutex<Option<(u64, u64)>>,
 }
+
+/// How long a count of the stored bytes is reused (it costs a LIST request
+/// per 1000 objects).
+const USED_FOR_MS: u64 = 5 * 60 * 1000;
 
 fn check_name(key: &str) -> Result<()> {
     let ok = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !key.starts_with('.');
@@ -165,6 +171,7 @@ impl StorageConnector for S3 {
             .option("access_key_id", &["secret"], "access key")
             .option("secret_access_key", &["secret"], "secret key")
             .option("root", &["identity", "advanced"], "prefix for the fragments")
+            .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .default_value("/mistarcs/")
             .option("enable_virtual_host_style", &["advanced"], "true: bucket.host URLs instead of path-style")
             .default_value("false")
@@ -201,6 +208,7 @@ impl StorageConnector for S3 {
             access_key: get("access_key_id").unwrap_or_default(),
             secret_key: get("secret_access_key").unwrap_or_default(),
             streams: get("streams").and_then(|s| s.parse().ok()).unwrap_or(4u32).max(1),
+            used: std::sync::Mutex::new(None),
         })
     }
 
@@ -242,6 +250,38 @@ impl StorageConnector for S3 {
 
     fn list(&self) -> Result<Vec<String>> {
         let mut keys = Vec::new();
+        self.walk("list", |text| {
+            keys.extend(
+                xml_values(text, "Key")
+                    .into_iter()
+                    .filter_map(|k| k.strip_prefix(&self.prefix).map(String::from))
+                    .filter(|k| check_name(k).is_ok()),
+            )
+        })?;
+        Ok(keys)
+    }
+
+    /// S3 has no limit (pay per use); what is used is the sum of the objects
+    /// under the prefix, counted at most every few minutes.
+    fn quota(&self) -> Result<Option<Quota>> {
+        let now = self.host.now_ms();
+        let cached = *self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let used = match cached {
+            Some((bytes, at)) if now.saturating_sub(at) < USED_FOR_MS => bytes,
+            _ => {
+                let mut bytes = 0u64;
+                self.walk("quota", |text| bytes += page_bytes(text))?;
+                *self.used.lock().unwrap_or_else(|e| e.into_inner()) = Some((bytes, now));
+                bytes
+            }
+        };
+        Ok(Some(Quota { used: Some(used), unlimited: true, ..Quota::default() }))
+    }
+}
+
+impl S3 {
+    /// Every page of ListObjectsV2 under the prefix.
+    fn walk(&self, what: &str, mut page: impl FnMut(&str)) -> Result<()> {
         let mut token: Option<String> = None;
         loop {
             let mut q = vec![("list-type".to_string(), "2".to_string()), ("prefix".to_string(), self.prefix.clone())];
@@ -250,22 +290,22 @@ impl StorageConnector for S3 {
             }
             let r = self.request("GET", "", &q, &[])?;
             if !r.is_success() {
-                return Err(Self::fail("list", &r));
+                return Err(Self::fail(what, &r));
             }
             let text = r.text();
-            keys.extend(
-                xml_values(&text, "Key")
-                    .into_iter()
-                    .filter_map(|k| k.strip_prefix(&self.prefix).map(String::from))
-                    .filter(|k| check_name(k).is_ok()),
-            );
+            page(&text);
             let truncated = xml_values(&text, "IsTruncated").first().is_some_and(|v| v == "true");
             token = xml_values(&text, "NextContinuationToken").into_iter().next();
             if !truncated || token.is_none() {
-                return Ok(keys);
+                return Ok(());
             }
         }
     }
+}
+
+/// The sizes of the objects on one listing page.
+fn page_bytes(text: &str) -> u64 {
+    xml_values(text, "Size").iter().filter_map(|s| s.trim().parse::<u64>().ok()).sum()
 }
 
 export_storage_plugin!(S3);
@@ -273,6 +313,12 @@ export_storage_plugin!(S3);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_page_adds_up() {
+        let page = "<ListBucketResult><Contents><Key>m/a</Key><Size>1000</Size></Contents><Contents><Key>m/b</Key><Size>234</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>";
+        assert_eq!(page_bytes(page), 1234);
+    }
 
     #[test]
     fn dates() {

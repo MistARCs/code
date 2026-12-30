@@ -234,7 +234,7 @@ impl StorageConnector for Smb {
             let closed = c.close(&id);
             let (total, free) = size?;
             closed?;
-            Ok(Some(Quota { total: Some(total), used: None, free: Some(free) }))
+            Ok(Some(Quota { total: Some(total), used: None, free: Some(free), unlimited: false }))
         })
     }
 

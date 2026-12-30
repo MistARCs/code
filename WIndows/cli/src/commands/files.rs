@@ -95,8 +95,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     distinct.push(nm.clone());
                 }
             }
-            // storages without room for a fragment get none; a storage that does
-            // not say how much space it has is used as before
+            // storages without room for a fragment get none
             let size = std::fs::metadata(&file).with_context(|| format!("cannot read {}", file.display()))?.len();
             let k_guess = k.or(ctx.config.defaults.k).unwrap_or(2).max(1) as u64;
             let need = fragment_need(size, k_guess);
@@ -122,6 +121,37 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 }
                 distinct.retain(|n| !full_names.contains(n));
                 pool.retain(|n| !full_names.contains(n));
+            }
+            // storages that do not tell their space can run full while being
+            // written: settings space.unknown decides (explicit nodes are used)
+            if !explicit {
+                use mistarcs_core::vfs::UnknownSpace;
+                let unknown: Vec<String> = quotas
+                    .iter()
+                    .filter(|(n, q)| distinct.contains(n) && !matches!(q, Ok(Some(q)) if q.known()))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                let policy = engine.catalog.tree().settings.unknown_space;
+                let keep: Vec<String> = match policy {
+                    UnknownSpace::Normal => unknown.clone(),
+                    UnknownSpace::Explicit => Vec::new(),
+                    UnknownSpace::Last => {
+                        let wanted = ctx.config.defaults.n.unwrap_or(2).max(2);
+                        let known = distinct.len() - unknown.len();
+                        unknown.iter().take(wanted.saturating_sub(known)).cloned().collect()
+                    }
+                };
+                let out: Vec<String> = unknown.iter().filter(|n| !keep.contains(n)).cloned().collect();
+                if !out.is_empty() {
+                    if !ctx.json {
+                        eprintln!("note: left out because their space is unknown (settings space.unknown: {}): {}", policy.as_str(), out.join(", "));
+                    }
+                    distinct.retain(|n| !out.contains(n));
+                    pool.retain(|n| !out.contains(n));
+                }
+                if policy == UnknownSpace::Last && !keep.is_empty() {
+                    eprintln!("warning: used although their space is unknown (too few storages with known space): {}", keep.join(", "));
+                }
             }
             if distinct.len() < 2 {
                 bail!("at least 2 nodes are needed (available: {})", distinct.len());

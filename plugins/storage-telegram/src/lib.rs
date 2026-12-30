@@ -215,6 +215,11 @@ impl StorageConnector for Telegram {
         }
     }
 
+    /// A chat has no storage limit.
+    fn quota(&self) -> Result<Option<Quota>> {
+        Ok(Some(Quota { unlimited: true, ..Quota::default() }))
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         Err(Error::msg("Telegram cannot list stored fragments"))
     }

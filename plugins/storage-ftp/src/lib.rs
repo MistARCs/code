@@ -286,6 +286,7 @@ impl StorageConnector for Ftp {
             .option("user", &["identity"], "login name (empty: anonymous)")
             .option("password", &["secret"], "password")
             .option("root", &["identity", "advanced"], "directory for the fragments")
+            .option("size", &["required"], "how much MistARCs may store here, e.g. 500G (larger than the real space: the storage can run full)")
             .default_value("/mistarcs")
             .option("streams", &["advanced"], "parallel connections")
             .default_value("2")

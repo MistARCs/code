@@ -153,7 +153,7 @@ fn parse_quota(r: &Reply) -> Option<Quota> {
         let mut nums = upper[at + "STORAGE".len()..].split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|s| !s.is_empty());
         let used = nums.next()?.parse::<u64>().ok()? * 1024;
         let limit = nums.next()?.parse::<u64>().ok()? * 1024;
-        Some(Quota { total: Some(limit), used: Some(used), free: None })
+        Some(Quota { total: Some(limit), used: Some(used), free: None, unlimited: false })
     })
 }
 
@@ -762,7 +762,7 @@ mod tests {
     fn quota_answer() {
         let line = |t: &str| Untagged { text: t.into(), literals: Vec::new() };
         let r = Reply { ok: true, text: "OK".into(), untagged: vec![line("* QUOTAROOT MistARCs ROOT"), line("* QUOTA ROOT (STORAGE 1024 15728640 MESSAGE 3 1000)")] };
-        assert_eq!(parse_quota(&r), Some(Quota { total: Some(15_728_640 * 1024), used: Some(1024 * 1024), free: None }));
+        assert_eq!(parse_quota(&r), Some(Quota { total: Some(15_728_640 * 1024), used: Some(1024 * 1024), free: None, unlimited: false }));
         let none = Reply { ok: true, text: "OK".into(), untagged: vec![line("* QUOTA ROOT (MESSAGE 3 1000)")] };
         assert_eq!(parse_quota(&none), None);
     }
