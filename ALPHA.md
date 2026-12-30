@@ -109,7 +109,10 @@ Nothing in this project is legal advice.
 Open an issue on GitHub with the version (`mistarcs version`), the command,
 the output (with `--json` if possible) and the storage kinds involved. Never
 post passwords, tokens, codewords, `vault.json` or catalog files: replace them
-with placeholders.
+with placeholders. The issue form asks for all of this.
+
+**Security problems** do not belong in a public issue: report them privately,
+as described in [SECURITY.md](SECURITY.md).
 
 See [ROADMAP.md](ROADMAP.md) for what is planned and
 [the project page](https://mistarcs.github.io/#progress) for the build status.
