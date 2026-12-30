@@ -542,11 +542,26 @@ mistarcs db unlock off           # delete the TPM key and the sealed file
   (`sudo usermod -aG tss $USER`, then log in again). Not in the static Tails
   build (no native plugins there; a live system has no fixed TPM anyway).
 
-**Single-user mode allows one device at a time.** Right before every database
-write the client searches the database again; if another device wrote in the
-meantime, the command is refused and nothing is overwritten (no lock file,
-which would give the database away). A refused `put` removes the fragments it
-just uploaded; `rm` records the removal before deleting fragments.
+**Single-user mode allows one device at a time.** Two things keep a second
+client from writing at the same time:
+
+- **In-use marker:** a command that writes the database (remote and privacy
+  mode: `put`, `rm`, `mv`, `repair`, …; `db push` and `db factor` in every
+  mode) first marks it as in use and removes the marker at its end; while it
+  runs, the marker is renewed every 30 s. The marker is one more
+  random-looking object on the database's nodes, its name derived from the
+  password and the second factor like the database's own, its content
+  encrypted (a random session id and times). Reading (`ls`, `get`, `health`)
+  sets none. A second client that finds a fresh marker does not write: it
+  says since when the database is in use. A marker expires 2 minutes after
+  its last renewal, so a crash or a lost connection locks nobody out for
+  longer; on a terminal the client offers to take it over at once (only if
+  no other device writes), in scripts `--take-over` does that.
+- **Generation check:** right before every database write the client
+  searches the database again; if another device wrote in the meantime, the
+  command is refused and nothing is overwritten. A refused `put` removes the
+  fragments it just uploaded; `rm` records the removal before deleting
+  fragments.
 
 In remote mode every change moves the database. A local catalog remembers
 which database generation it is based on; `db push` refuses to overwrite a

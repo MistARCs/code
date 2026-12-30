@@ -10,7 +10,7 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 - Dynamic download scheduler: speed test, speed chart, hedging (k+1), RAM window, skip slow nodes
 - Encryption: per-file XChaCha20-Poly1305; Argon2id vault; key slots; encrypted catalog; encrypted fragment headers; **maintenance key vs. content key split**
 - Manifest files (catalog-free restore, vault or own password); `export --all` for every file at once (local or remote)
-- Wandering hidden database (password + codeword or YubiKey, moves each write), single-writer check; `db factor` switches the second factor
+- Wandering hidden database (password + codeword or YubiKey, moves each write), single-writer check; `db factor` switches the second factor; in-use marker while a command writes (`feat/db-lock`: valid 2 min after its last renewal every 30 s, a second client refuses to write or takes over after a crash with a question or `--take-over`)
 - Placement by jurisdiction + measured speed
 - Connectors: local, s3, ftp, sftp, webdav, onedrive, gdrive, dropbox, imap, telegram
 - Modes (privacy/single/team/enterprise) + system policy file; storage classes

@@ -60,6 +60,18 @@ pub(crate) struct Ctx {
     pub(crate) ram_nodes: std::sync::Mutex<Option<config::NodeSet>>,
     /// the database locator (password + second factor), derived once per run
     pub(crate) locator_cache: std::sync::OnceLock<DbLocator>,
+    /// the in-use marker this run holds (with its renewal task)
+    pub(crate) held_lock: std::sync::Mutex<Option<HeldLock>>,
+    /// the database generation this run wrote last (a second write in the
+    /// same run expects it, not the one found at the start)
+    pub(crate) written_generation: std::sync::Mutex<Option<u64>>,
+}
+
+/// An in-use marker held by this run: renewed in the background until released.
+pub(crate) struct HeldLock {
+    locator: DbLocator,
+    nodes: Vec<Arc<mistarcs_core::engine::Node>>,
+    renew: tokio::task::JoinHandle<()>,
 }
 
 /// What a command mostly does: picks the learned connections per node.
@@ -591,6 +603,55 @@ impl Ctx {
         self.remote_state.get().context("remote database not loaded")
     }
 
+    /// Marks the database as in use before a command writes (see
+    /// `remote_db::DbLock`): a fresh marker of another run means another
+    /// device writes, or a run was aborted; then ask (or `--take-over`).
+    pub(crate) async fn take_lock(&self, take_over: bool) -> Result<()> {
+        let state = self.remote_state().await?;
+        let locator = state.locator.clone();
+        let nodes = self.engine_nodes_only()?.node_handles(&self.db_nodes()?)?;
+        let now = mistarcs_core::vfs::now_unix();
+        if let Some(other) = remote_db::read_lock(&locator, &nodes).await
+            && other.is_fresh(now)
+            && !take_over
+        {
+            let ago = now.saturating_sub(other.renewed_unix);
+            let what = format!(
+                "the database is in use since {} (last sign of life {ago} s ago): on another device, or by a run that was aborted",
+                local_time(other.since_unix)
+            );
+            let expires = remote_db::LOCK_TTL_SECS.saturating_sub(ago);
+            if self.json || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                bail!("{what}; it expires in {expires} s, or take it over with --take-over");
+            }
+            eprintln!("{what}.");
+            if !crate::accounts::confirm(&format!("Take it over (only if no other device is writing; otherwise wait {expires} s)?"), false)? {
+                bail!("not taken over: nothing changed");
+            }
+        }
+        let mut lock = remote_db::DbLock::new(now);
+        remote_db::write_lock(&locator, &nodes, &lock).await?;
+        let (renew_locator, renew_nodes) = (locator.clone(), nodes.clone());
+        let renew = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(remote_db::LOCK_RENEW_SECS)).await;
+                lock.renewed_unix = mistarcs_core::vfs::now_unix();
+                let _ = remote_db::write_lock(&renew_locator, &renew_nodes, &lock).await;
+            }
+        });
+        *self.held_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeldLock { locator, nodes, renew });
+        Ok(())
+    }
+
+    /// Removes the marker this run holds (if it holds one).
+    pub(crate) async fn release_lock(&self) {
+        let held = self.held_lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = held {
+            h.renew.abort();
+            remote_db::clear_lock(&h.locator, &h.nodes).await;
+        }
+    }
+
     /// Loads the remote database before a command runs (remote mode).
     pub(crate) async fn prepare(&self) -> Result<()> {
         if self.remote {
@@ -609,7 +670,8 @@ impl Ctx {
         // single-user mode: search again right before writing; if another
         // device wrote meanwhile, refuse instead of overwriting its changes
         let fresh = remote_db::locate(&state.locator, &all).await?;
-        let expected = state.located.as_ref().map(|l| l.db.generation);
+        let written_before = *self.written_generation.lock().unwrap_or_else(|e| e.into_inner());
+        let expected = written_before.or(state.located.as_ref().map(|l| l.db.generation));
         let found = fresh.as_ref().map(|l| l.db.generation);
         if found != expected {
             return Err(DbConflict { expected, found }.into());
@@ -619,6 +681,7 @@ impl Ctx {
         let db = RemoteDb::new(keys.master(), tree.clone(), generation);
         let avoid: Vec<u16> = fresh.iter().flat_map(|l| std::iter::once(l.current.slot).chain(l.stale.iter().map(|v| v.slot))).collect();
         let written = remote_db::write(&state.locator, &db, &targets, k, &avoid).await?;
+        *self.written_generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
         // the new version is complete: remove all older ones
         let mut failed = 0;
         if let Some(l) = &fresh {
