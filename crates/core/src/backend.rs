@@ -139,6 +139,14 @@ pub trait Backend: Send + Sync {
         Capabilities::default()
     }
 
+    /// How many stores the engine may hand over at once, if more than
+    /// `max_concurrency`: a container packs the fragments that arrive
+    /// together, so it needs several of them in flight even when the
+    /// storage itself takes one upload at a time.
+    fn write_concurrency(&self) -> Option<usize> {
+        None
+    }
+
     /// Stores `data` under the suggested `key` (a GUID) and returns a locator
     /// that identifies the object for later calls. Most backends simply return
     /// the key; others (e.g. messengers) return their own message/file ids.

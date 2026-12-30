@@ -103,7 +103,7 @@ fn writes_database(cmd: &Cmd) -> bool {
         | Cmd::Health { .. }
         | Cmd::FinishBackground
         | Cmd::Trash(TrashCmd::List) => false,
-        Cmd::Db(d) => matches!(d, DbCmd::Push | DbCmd::Factor { .. }),
+        Cmd::Db(d) => matches!(d, DbCmd::Push { .. } | DbCmd::Factor { .. }),
         Cmd::Get { repair, .. } | Cmd::Scan { repair, .. } => *repair,
         Cmd::Settings { value, .. } => value.is_some(),
         Cmd::Orphans { delete, .. } => *delete,
@@ -260,7 +260,7 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
     // (remote and privacy mode, where the database is the catalog; db push
     // and db factor in every mode). Not with a stick: it sits in one device
     // at a time, and the database is on it.
-    let lock = !ctx.stick() && ((ctx.remote && writes_database(&cli.cmd)) || matches!(cli.cmd, Cmd::Db(DbCmd::Push | DbCmd::Factor { .. })));
+    let lock = !ctx.stick() && ((ctx.remote && writes_database(&cli.cmd)) || matches!(cli.cmd, Cmd::Db(DbCmd::Push { .. } | DbCmd::Factor { .. })));
     let take_over = cli.take_over;
     let result = match if lock { ctx.take_lock(take_over).await } else { Ok(()) } {
         Ok(()) => commands::exec(cli, &ctx, home.clone(), config_path).await,

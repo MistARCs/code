@@ -254,7 +254,7 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                     eprint!("Delete {total} orphaned objects? Fragments of another vault on these storages would be lost too. [y/N] ");
                     std::io::stderr().flush().ok();
                     let mut line = String::new();
-                    std::io::stdin().read_line(&mut line)?;
+                    crate::accounts::read_answer_line(&mut line)?;
                     matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "j" | "ja")
                 };
                 if go {

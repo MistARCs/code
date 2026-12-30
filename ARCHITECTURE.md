@@ -317,6 +317,128 @@ password and gets to the files — official plugins are simply there.
    pre-authenticated upload or download URLs, and never into messages.
 5. Signatures, policy rules, plugin packaging per platform.
 
+## Privacy mode: the database on the stick (design, not built yet)
+
+### Why
+
+Today privacy mode keeps no local files: the database (catalog, master key,
+settings) lives only on the storages and every command that changes it
+writes the whole database again, to a new random place, as `n` fragments
+padded to the container size. Measured on 2026-12-30 (local catalog, 7
+nodes, default settings): about **1.5 KB per file** plus **1.1 KB per 4 MiB
+segment**. Extrapolated:
+
+| content | database |
+|---|---|
+| 1,000 files, 10 GB | ~4 MB |
+| 10,000 files, 100 GB | ~40 MB |
+| 100,000 files, 1 TB | ~400 MB |
+
+Over Tor (a few hundred KiB/s per storage) a single `rm` then takes minutes,
+and it gets worse as the collection grows. Even an empty database costs
+`n x container size` per change (16 MiB with 4 storages). This blocks
+privacy mode for real use.
+
+### Decision
+
+In privacy mode the database lives **on a stick** while the user works, and
+**in exactly one place at any time**: on the stick or on the storages.
+
+- **Stick file:** one encrypted file holding the nodes (with their secrets),
+  the master key, the catalog and the settings. Key and format as the node
+  file today (derived from the master password and the second factor,
+  `PRIVATE_NODE_FILE_AAD`-style domain separation), so it opens before
+  anything else is known. It replaces the node file in privacy mode; a stick
+  that holds only nodes (database stored away, see below) is the same file
+  without the database part.
+- **Working:** the database is held in RAM. After every command that changes
+  it, it is written to the stick: write `<file>.new`, flush, keep the
+  previous file as `<file>.prev`, rename `.new` into place, read it back.
+  Once it reads back correctly, `.prev` is overwritten with random bytes
+  (same length, flushed) and deleted, so no older generation stays on the
+  stick between two commands. At start a missing or damaged file falls back
+  to the newest valid of `.new` / file / `.prev` (only an interrupted write
+  leaves those). A crash loses at most the command that was running (data
+  fragments are stored before the catalog points to them, as today).
+- **No database traffic while working:** uploads carry only data
+  containers. The in-use marker and the generation check are not needed per
+  command: a stick sits in one device at a time.
+
+### Moving the database: `db store`, `db fetch`, `db status`
+
+- `db store` (stick -> storages): writes the wandering database once, as
+  today (random slot, random nodes, padded fragments), however long it
+  takes; reads it back to check it; only then removes the database part from
+  the stick file. The stick keeps only the nodes.
+- `db fetch` (storages -> stick): finds the database with password and second
+  factor, writes it to the stick file, checks it, only then deletes its
+  fragments on the storages.
+- `db status`: where the database is now (stick, storages, both after an
+  interrupted move), its generation and size.
+- **Interrupted move:** both copies carry the same generation. At the next
+  start the tool takes the stick copy, says so, and offers to finish the
+  move. A copy with a lower generation is never used for writing.
+- At start with no database on the stick the tool looks on the storages and
+  offers `db fetch`; it does not work on a database that stays on the
+  storages (that would bring back the per-command writes).
+
+### The nodes travel inside the database
+
+The database carries the complete node list with secrets (it is encrypted as
+a whole). So a lost or broken stick that held only nodes is no loss: create
+the accounts that hold the database again (same names and the same
+identifying options: bucket, `root`, folder, endpoint; enough of them to read
+`k` fragments), then `db fetch` restores all other nodes and writes a new
+stick file. An account whose fingerprint does not match the catalog is named
+with what is expected ("account `aws` does not match: expected bucket X, root
+Y").
+
+### Dead man's switch (default)
+
+- By default there is **no other copy**: while the database is on the stick,
+  losing the stick (or the password, or the second factor) loses the data.
+  This is intended, as with a hardware wallet. Setup says so plainly and
+  asks for confirmation.
+- Optional copies, only when the user asks: a second stick (`stick copy
+  <path>`), or `db store` before putting the stick away.
+- While the database is stored on the storages, password and second factor
+  find it, as today; the switch only holds while it is on the stick.
+
+### Caveats to document
+
+- **Flash memory does not forget reliably.** Removing the database from the
+  stick (or overwriting it) may leave encrypted remains in blocks the stick
+  moved internally. They are encrypted like the file itself.
+- **Shredding by deletion:** a removed file is unreadable once no catalog
+  holds its key. The previous generation (`.prev`) would still hold it, so it
+  is overwritten with random bytes and deleted right after every successful
+  write (see "Working"); "removed" means "key gone" as today. Like every
+  overwrite on flash this is best effort: a stick may keep moved blocks, which
+  are encrypted.
+- **Stick pulled during a session:** writes fail; the tool keeps the database
+  in RAM, refuses further changes, and asks for the stick (or `db store`).
+- **Tails:** a separate stick, or Tails' encrypted Persistent Storage.
+
+### What stays
+
+- The wandering database code stays: it is the target of `db store` and the
+  database of remote mode, which does not change.
+- Containers, mixed order, jitter and decoy containers stay as they are.
+- A tree-shaped database (small copy-on-write objects per directory and per
+  file manifest, so a change costs only what changed) is no longer needed
+  for privacy mode; it stays an option to make `db store` cheaper and for
+  remote mode.
+
+### Open questions
+
+- File name and flag: reuse `--nodes-file` (the file grows a database part)
+  or a new `--stick <file>`?
+- Should `db store` remove the database from the stick by default, or ask?
+- Migration: a privacy database that exists only on the storages today is
+  moved with `db fetch` on first start.
+- Container size: 2 MiB instead of 4 MiB as the default (halves the cost of
+  small files and of `db store`; the engine already shrinks segments to fit).
+
 ## Open questions
 
 - A per-user plugin directory in addition to the one next to the binary?

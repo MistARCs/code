@@ -402,7 +402,12 @@ pub(crate) enum VaultCmd {
 #[derive(Subcommand)]
 pub(crate) enum DbCmd {
     /// Write vault + catalog to a new random location on the [db] nodes
-    Push,
+    Push {
+        /// Remote and privacy mode: create a new, empty database (new keys)
+        /// when none is found for this password and second factor
+        #[arg(long)]
+        new: bool,
+    },
     /// Find the database (password + codeword) and show where it is; privacy
     /// mode with a stick: whether it is on the stick or on the storages
     Status,

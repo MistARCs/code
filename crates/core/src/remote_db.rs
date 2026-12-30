@@ -392,10 +392,14 @@ pub fn padded_len(plain: usize, object: usize, k: usize) -> Option<usize> {
 /// Writes a new version of the database. `pad_to`: in privacy mode every
 /// fragment is filled up to the container size (with spaces inside the
 /// encrypted JSON), so it cannot be told apart from a container.
+/// A fragment whose target refuses it goes to one of `spares` (other nodes
+/// released for the database) instead: its name does not depend on the
+/// node, and the database is found by listing all released nodes.
 pub async fn write(
     locator: &DbLocator,
     db: &RemoteDb,
     targets: &[Arc<Node>],
+    spares: &[Arc<Node>],
     k: usize,
     avoid: &[u16],
     pad_to: Option<usize>,
@@ -412,7 +416,7 @@ pub async fn write(
     let mut plain = Zeroizing::new(serde_json::to_vec(db)?);
     if let Some(cap) = pad_to {
         // as large as a container on every target (a storage may allow less)
-        let object = targets.iter().filter_map(|t| t.backend.capabilities().max_object_size).fold(cap as u64, u64::min) as usize;
+        let object = targets.iter().chain(spares).filter_map(|t| t.backend.capabilities().max_object_size).fold(cap as u64, u64::min) as usize;
         if let Some(len) = padded_len(plain.len(), object, k) {
             plain.resize(len, b' '); // JSON allows trailing whitespace
         }
@@ -422,6 +426,8 @@ pub async fn write(
     let header_key = locator.header_key(slot);
     let file_id = locator.file_id(slot);
 
+    let pool = std::sync::Mutex::new(spares.iter().filter(|s| !targets.iter().any(|t| t.name == s.name)).cloned().collect::<Vec<_>>());
+    let pool = &pool;
     let uploads = shards.iter().enumerate().map(|(i, payload)| {
         let node = targets[i].clone();
         let name = locator.name(slot, i as u16);
@@ -442,12 +448,22 @@ pub async fn write(
         };
         let frag = build_fragment(&header_key, &header, payload);
         async move {
-            let frag = frag?;
-            let locator = node.put(&name, Bytes::from(frag)).await.with_context(|| format!("node '{}'", node.name))?;
-            // the database is found by its names, never by a hint
-            ensure!(locator.locator == name, "node '{}' cannot store objects by name (not usable for the database)", node.name);
-            ensure!(node.exists(&name, None).await? , "node '{}': database fragment not visible after upload", node.name);
-            Ok::<_, anyhow::Error>((node.name.clone(), name))
+            let frag = Bytes::from(frag?);
+            let mut node = node;
+            let mut refused = Vec::new();
+            loop {
+                match store_fragment(&node, &name, frag.clone()).await {
+                    Ok(()) => return Ok::<_, anyhow::Error>((node.name.clone(), name)),
+                    Err(e) => {
+                        refused.push(format!("{e:#}"));
+                        let spare = pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                        match spare {
+                            Some(s) => node = s,
+                            None => bail!("{}", refused.join("; ")),
+                        }
+                    }
+                }
+            }
         }
     });
     let results = join_all(uploads).await;
@@ -461,7 +477,7 @@ pub async fn write(
     }
     if !errors.is_empty() {
         // incomplete write: remove what was written, keep the old version
-        let by_name: HashMap<&str, &Arc<Node>> = targets.iter().map(|n| (n.name.as_str(), n)).collect();
+        let by_name: HashMap<&str, &Arc<Node>> = targets.iter().chain(spares).map(|n| (n.name.as_str(), n)).collect();
         for (node, name) in &written {
             if let Some(n) = by_name.get(node.as_str()) {
                 let _ = n.delete(name, None).await;
@@ -470,6 +486,18 @@ pub async fn write(
         bail!("database write failed, previous version kept: {}", errors.join("; "));
     }
     Ok(DbVersion { slot, generation: Some(db.generation), objects: written })
+}
+
+/// Stores one database fragment by its name and checks it is there.
+async fn store_fragment(node: &Arc<Node>, name: &str, frag: Bytes) -> Result<()> {
+    let stored = node.put(name, frag).await.with_context(|| format!("node '{}'", node.name))?;
+    // the database is found by its names, never by a hint
+    ensure!(stored.locator == name, "node '{}' cannot store objects by name (not usable for the database)", node.name);
+    if !node.exists(name, None).await.unwrap_or(false) {
+        let _ = node.delete(name, None).await;
+        bail!("node '{}': database fragment not visible after upload", node.name);
+    }
+    Ok(())
 }
 
 /// Deletes the objects of old versions (best effort). Returns failures.
@@ -550,12 +578,56 @@ mod tests {
         let mut tree = Tree::default();
         tree.mkdir("/docs", true).unwrap();
         let db = RemoteDb::new(&[7; KEY_LEN], tree, 3);
-        write(&locator, &db, &nodes, 2, &[], None).await.unwrap();
+        write(&locator, &db, &nodes, &[], 2, &[], None).await.unwrap();
         let found = locate(&locator, &nodes).await.unwrap().expect("the database is found");
         assert_eq!(found.db.generation, 3);
         assert!(found.db.tree.is_dir("/docs"));
         // another codeword finds nothing
         assert!(locate(&DbLocator::derive(b"pw", "beta").unwrap(), &nodes).await.unwrap().is_none());
+    }
+
+    /// Refuses every write.
+    struct Refusing;
+
+    #[async_trait::async_trait]
+    impl crate::backend::Backend for Refusing {
+        fn kind(&self) -> &'static str {
+            "refusing"
+        }
+        fn capabilities(&self) -> crate::backend::Capabilities {
+            crate::backend::Capabilities { can_list: true, ..Default::default() }
+        }
+        async fn put(&self, _key: &str, _data: Bytes) -> Result<String> {
+            bail!("403 AccessDenied")
+        }
+        async fn get(&self, _locator: &str) -> Result<Bytes> {
+            bail!("missing")
+        }
+        async fn exists(&self, _locator: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn delete(&self, _locator: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn list(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusing_node_hands_its_database_fragment_to_a_spare() {
+        let mut all: Vec<Arc<Node>> = (0..3).map(|i| Arc::new(Node::new(format!("n{i}"), Arc::new(Listed::default())))).collect();
+        all.insert(1, Arc::new(Node::new("bad", Arc::new(Refusing))));
+        let targets: Vec<Arc<Node>> = all[..3].to_vec(); // n0, bad, n1
+        let locator = DbLocator::derive(b"pw", "alpha").unwrap();
+        let db = RemoteDb::new(&[7; KEY_LEN], Tree::default(), 4);
+        let written = write(&locator, &db, &targets, &all, 2, &[], None).await.unwrap();
+        let on: Vec<&str> = written.objects.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(on.contains(&"n2") && !on.contains(&"bad"), "the spare took the refused fragment: {on:?}");
+        assert_eq!(locate(&locator, &all).await.unwrap().expect("found").db.generation, 4);
+        // without a spare the write fails and leaves nothing behind
+        let e = write(&locator, &db, &targets, &[], 2, &[], None).await.unwrap_err();
+        assert!(format!("{e:#}").contains("previous version kept"), "{e:#}");
     }
 
     #[tokio::test]
@@ -567,7 +639,7 @@ mod tests {
         tree.mkdir("/docs", true).unwrap();
         let db = RemoteDb::new(&[7; KEY_LEN], tree, 5);
         let capacity = 256 * 1024;
-        write(&locator, &db, &nodes, 2, &[], Some(capacity)).await.unwrap();
+        write(&locator, &db, &nodes, &[], 2, &[], Some(capacity)).await.unwrap();
         for s in &stores {
             let objects = s.0.lock().unwrap();
             assert_eq!(objects.len(), 1);

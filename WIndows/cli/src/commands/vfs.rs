@@ -223,7 +223,7 @@ fn confirm(ctx: &Ctx, question: &str) -> Result<bool> {
     eprint!("{question} [y/N] ");
     std::io::stderr().flush().ok();
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
+    crate::accounts::read_answer_line(&mut line)?;
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "j" | "ja"))
 }
 

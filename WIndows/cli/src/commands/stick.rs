@@ -112,9 +112,10 @@ async fn store(ctx: &Ctx) -> Result<u8> {
         eprintln!("storing the database (generation {}, {} files) on the storages...", db.generation, db.tree.file_count());
     }
     let engine = ctx.engine_nodes_only()?;
-    let (targets, _, k) = ctx.db_targets(&engine)?;
+    let (targets, released, k) = ctx.db_targets(&engine)?;
     let avoid: Vec<u16> = found.iter().flat_map(|l| std::iter::once(l.current.slot).chain(l.stale.iter().map(|v| v.slot))).collect();
-    let written = remote_db::write(ctx.locator()?, &db, &targets, k, &avoid, ctx.db_padding()).await?;
+    // a refusing node hands its fragment to another released one
+    let written = remote_db::write(ctx.locator()?, &db, &targets, &released, k, &avoid, ctx.db_padding()).await?;
     // read back before the stick lets go of it
     let check = remote_db::locate(ctx.locator()?, &all).await?;
     if !check.as_ref().is_some_and(|l| l.current.slot == written.slot && l.db.generation == db.generation) {

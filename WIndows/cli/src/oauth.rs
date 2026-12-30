@@ -424,7 +424,7 @@ pub async fn code_flow(
     }
     eprint!("Code: ");
     let mut code = String::new();
-    std::io::stdin().read_line(&mut code).context("cannot read the code")?;
+    crate::accounts::read_answer_line(&mut code).context("cannot read the code")?;
     let code = code.trim();
     if code.is_empty() {
         bail!("no code entered");

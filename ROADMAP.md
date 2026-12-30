@@ -20,6 +20,20 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 
 ## Not built yet
 
+### Privacy mode: database on the stick (decided 2026-12-30)
+- **Database on the stick, in one place at a time** — done (`feat/privacy-stick-db`; `db new`, `db store`, `db fetch`, `db status`, `db copy`; tested over Tor in Tails: `db fetch` of an older wandering database, uploads without any database traffic, `db store`), design in ARCHITECTURE.md ("Privacy mode: the database on the stick"): while working the database is in RAM and written to an encrypted stick file after every change; `db store` moves it to the storages once, `db fetch` back; the nodes travel inside the database, so a lost node file is rebuilt from the database; losing the stick while it holds the database is the intended dead man's switch. Reason: today every change rewrites the whole wandering database (measured ~1.5 KB per file + ~1.1 KB per 4 MiB segment, tens to hundreds of MB), unusable over Tor
+- **Container size 2 MiB** — planned (open question in the design): halves small files and database writes; segments already shrink to fit
+- **Tree-shaped database** (copy-on-write objects per directory and per file manifest) — idea, only to make `db store` and remote mode cheaper
+
+### Live-test findings (2026-12-30, Tails over Tor)
+- **First database in privacy mode** — fixed (`fix/privacy-db-create`): `db push --new` creates an empty database; before, privacy mode could not create one at all. With a stick: `db new`
+- **Empty S3 keys accepted** — fixed (`fix/s3-keys-required`)
+- **Database write and one failing storage** — fixed (`fix/db-write-spare-node`): a refused fragment goes to another released storage
+- **Half-empty containers on storages with one connection** — fixed (`fix/container-fill-single-stream`)
+- **defrag silent and one storage after the other** — fixed (`fix/defrag-parallel-progress`)
+- **Shell start without a database** — fixed with the stick (`feat/privacy-stick-db`): when the stick holds no database the shell starts unlocked and says `db fetch` / `db new`; without a stick (remote mode) still to do
+- **IMAP over an onion service is the bottleneck** — to do: one connection (~85 KiB/s); more connections or weighting by measured speed
+
 ### Network / Tor
 - **OpenDAL connectors over our SOCKS proxy** — done, and since superseded (all connectors are plugins now, OpenDAL left the program) — for s3, webdav, onedrive, gdrive, dropbox: OpenDAL gets our own reqwest client with the SOCKS5 proxy (remote DNS, per-node stream isolation), no direct fallback when the proxy is down. Verified with a logging SOCKS server (one isolation tag per node) and with real Tor.
 - **FTP over SOCKS** — done with the FTP plugin (`plugins/storage-ftp`, FTP + explicit FTPS over the host's TCP/TLS): goes through the proxy with per-node isolation, refused when the proxy is down. The built-in OpenDAL `ftp` (still direct, warned about) goes away once the plugin ships as an official package.

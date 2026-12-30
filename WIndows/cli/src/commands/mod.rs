@@ -75,7 +75,7 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Copy { .. }) => {
             bail!("db new, store, fetch and copy are for privacy mode with a stick file (--nodes-file)")
         }
-        Cmd::Db(DbCmd::Push | DbCmd::Pull { .. }) if ctx.stick() => {
+        Cmd::Db(DbCmd::Push { .. } | DbCmd::Pull { .. }) if ctx.stick() => {
             bail!("privacy mode keeps the database on the stick: `db store` moves it to the storages, `db fetch` back")
         }
         cmd @ Cmd::Db(_) => db::run(cmd, ctx, config_path).await,
