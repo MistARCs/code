@@ -378,6 +378,9 @@ fn build_message(key: &str, data: &[u8]) -> Vec<u8> {
     msg.into_bytes()
 }
 
+/// What a fragment of `n` bytes takes as a mail: about n * 1.37 + 1 KiB.
+const MAIL_OVERHEAD: Overhead = Overhead { ratio: 4.0 / 3.0 * 78.0 / 76.0, per_object: 1024 };
+
 const BEGIN: &str = "-----BEGIN MISTARCS FRAGMENT-----";
 const END: &str = "-----END MISTARCS FRAGMENT-----";
 
@@ -725,6 +728,12 @@ impl StorageConnector for Imap {
         }
     }
 
+    /// A fragment takes more space as a mail: base64 (4/3) in lines of 76
+    /// characters plus CRLF (78/76), and the headers and markers.
+    fn overhead(&self) -> Result<Option<Overhead>> {
+        Ok(Some(MAIL_OVERHEAD))
+    }
+
     /// The mailbox quota, if the server offers the QUOTA extension.
     fn quota(&self) -> Result<Option<Quota>> {
         self.with(|s| {
@@ -773,6 +782,20 @@ mod tests {
         assert_eq!(subject_query(&names(&["a"])).unwrap(), r#"SUBJECT "a""#);
         assert_eq!(subject_query(&names(&["a", "b", "c"])).unwrap(), r#"OR SUBJECT "a" OR SUBJECT "b" SUBJECT "c""#);
         assert!(subject_query(&names(&["ok", "bad name"])).is_err());
+    }
+
+    #[test]
+    fn the_overhead_covers_what_a_mail_takes() {
+        let key = "0b7c8f2e-1111-2222-3333-444455556666";
+        for n in [0usize, 1, 1000, 70_000, 4 << 20] {
+            let data = vec![7u8; n];
+            let estimate = (n as f64 * MAIL_OVERHEAD.ratio).ceil() as u64 + MAIL_OVERHEAD.per_object;
+            for msg in [build_text_message(key, &data), build_message(key, &data)] {
+                let len = msg.len() as u64;
+                assert!(estimate >= len, "{n} bytes: estimate {estimate} < mail {len}");
+                assert!(estimate - len < 2048, "{n} bytes: estimate {estimate} far above mail {len}");
+            }
+        }
     }
 
     #[test]

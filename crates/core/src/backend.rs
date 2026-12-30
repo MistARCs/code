@@ -77,6 +77,27 @@ impl Quota {
     }
 }
 
+/// The space an object of `n` bytes takes on a storage: about
+/// `n * ratio + per_object` (base64 in a mail: ratio 1.37).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Overhead {
+    pub ratio: f64,
+    pub per_object: u64,
+}
+
+impl Default for Overhead {
+    fn default() -> Self {
+        Self { ratio: 1.0, per_object: 0 }
+    }
+}
+
+impl Overhead {
+    /// The space `objects` objects of together `bytes` bytes take.
+    pub fn stored(&self, bytes: u64, objects: u64) -> u64 {
+        (bytes as f64 * self.ratio.max(1.0)).ceil() as u64 + objects.saturating_mul(self.per_object)
+    }
+}
+
 /// A storage has no room left (quota exceeded, disk full): the object was not
 /// stored, and another storage may take it. Found anywhere in an error's
 /// chain with [`is_full`].
@@ -171,6 +192,11 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// How much more space an object takes there than its bytes.
+    async fn overhead(&self) -> Overhead {
+        Overhead::default()
+    }
+
     /// The container layer, if this backend is one (privacy mode).
     fn as_container(&self) -> Option<&crate::container::ContainerBackend> {
         None
@@ -198,4 +224,16 @@ pub fn parse_delete_failures(out: &[u8]) -> Vec<(String, String)> {
             None => (l.to_string(), "not deleted".to_string()),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod overhead_tests {
+    use super::*;
+
+    #[test]
+    fn overhead_counts_what_objects_take() {
+        assert_eq!(Overhead::default().stored(1000, 3), 1000);
+        let mail = Overhead { ratio: 1.5, per_object: 100 };
+        assert_eq!(mail.stored(1000, 3), 1800);
+    }
 }

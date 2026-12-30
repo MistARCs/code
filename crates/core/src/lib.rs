@@ -20,7 +20,7 @@ pub mod speed;
 pub mod train;
 pub mod vfs;
 
-pub use backend::{Backend, Capabilities, Quota, Stored, Target};
+pub use backend::{Backend, Capabilities, Overhead, Quota, Stored, Target};
 pub use bundle::{BundleKey, ManifestBundle, NodeRef};
 pub use catalog::Catalog;
 pub use crypto::{Keys, VaultFile};

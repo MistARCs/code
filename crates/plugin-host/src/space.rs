@@ -95,6 +95,10 @@ impl Backend for Space {
     async fn list(&self) -> Result<Vec<String>> {
         self.inner.list().await
     }
+    async fn overhead(&self) -> mistarcs_core::Overhead {
+        self.inner.overhead().await
+    }
+
     async fn quota(&self) -> Result<Option<Quota>> {
         let mut q = self.inner.quota().await?;
         if q.is_none()

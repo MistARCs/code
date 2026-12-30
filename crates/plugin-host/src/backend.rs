@@ -273,6 +273,23 @@ impl Backend for PluginBackend {
         check(self.inner.plugin.kind, code, &out)
     }
 
+    async fn overhead(&self) -> mistarcs_core::Overhead {
+        if !self.inner.plugin.has_call() {
+            return mistarcs_core::Overhead::default();
+        }
+        let r = self
+            .call(move |i| {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let op = mistarcs_plugin_sdk::OVERHEAD;
+                // SAFETY: `node` is open while `inner` lives
+                let code = unsafe { (i.plugin.vt().call)(i.node, Slice::of(op.as_bytes()), Slice::of(b""), Sink::bytes(&mut out), Sink::bytes(&mut err)) };
+                if code == abi::OK { Ok(out) } else { Err(anyhow!("{}", String::from_utf8_lossy(&err))) }
+            })
+            .await;
+        // nothing, an error or an older plugin: the object takes its own size
+        r.ok().filter(|o| !o.is_empty()).and_then(|o| serde_json::from_slice(&o).ok()).unwrap_or_default()
+    }
+
     async fn quota(&self) -> Result<Option<mistarcs_core::Quota>> {
         if !self.inner.plugin.has_call() {
             return Ok(None);

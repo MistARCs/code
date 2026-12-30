@@ -468,6 +468,13 @@ pub trait StorageConnector: Sized + Send + Sync + 'static {
         Ok(None)
     }
 
+    /// How much more space an object takes on the storage than its bytes
+    /// (e.g. base64 in a mail). Asked through the `overhead` operation; None
+    /// (and older plugins): the object takes its own size.
+    fn overhead(&self) -> Result<Option<Overhead>> {
+        Ok(None)
+    }
+
     /// A named operation beyond storage (used by security providers).
     fn call(&self, op: &str, _input: &[u8]) -> Result<Vec<u8>> {
         Err(Error::msg(format!("this plugin has no operation '{op}'")))
@@ -483,6 +490,14 @@ pub struct Quota {
     /// No limit to run into (pay per use, or a messenger without one).
     #[serde(default)]
     pub unlimited: bool,
+}
+
+/// The space an object of `n` bytes takes on a storage: about
+/// `n * ratio + per_object`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Overhead {
+    pub ratio: f64,
+    pub per_object: u64,
 }
 
 /// A stored object to delete: its locator and the hint from storing it.
@@ -505,6 +520,8 @@ pub const EXISTS_HINTED: &str = "exists_hinted";
 pub const DELETE_HINTED: &str = "delete_hinted";
 /// `quota`: no input; output the [`Quota`] as JSON, or nothing if unknown.
 pub const QUOTA: &str = "quota";
+/// `overhead`: no input; output the [`Overhead`] as JSON, or nothing.
+pub const OVERHEAD: &str = "overhead";
 
 /// `locator[<TAB>hint]` as the host sends it.
 fn split_target(input: &[u8]) -> Result<(String, Option<String>)> {
@@ -553,6 +570,10 @@ fn dispatch_call<T: StorageConnector>(t: &T, op: &str, input: &[u8]) -> Result<V
         }
         QUOTA => match t.quota()? {
             Some(q) => serde_json::to_vec(&q).map_err(|e| Error::msg(format!("quota: {e}"))),
+            None => Ok(Vec::new()),
+        },
+        OVERHEAD => match t.overhead()? {
+            Some(o) => serde_json::to_vec(&o).map_err(|e| Error::msg(format!("overhead: {e}"))),
             None => Ok(Vec::new()),
         },
         _ => t.call(op, input),
