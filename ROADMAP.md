@@ -195,7 +195,7 @@ encryption + erasure + distribution centrally.
 - **Android** (Kotlin, Storage Access Framework) — planned (grant scope)
 - **iOS** (Swift, File Provider Extension) — planned (grant scope)
 - **macOS** (Finder / File Provider integration) — planned (external Apple expertise)
-- **Fully static Linux build** — done: `x86_64-unknown-linux-musl` links statically (TLS on rustls+ring, no OpenSSL/glibc), verified in WSL; CI workflow builds and uploads it. **Tails packaging** itself still planned.
+- **Fully static Linux build** — done: `x86_64-unknown-linux-musl` links statically (TLS on rustls+ring, no OpenSSL/glibc), verified in WSL; CI workflow builds and uploads it. **Debian package** — built (`feat/deb-package`): `packaging/deb/build-deb.sh` (program + WASM plugins under `/usr/lib/mistarcs/plugins`), `packaging/deb/publish.sh` (index, signed locally), repository `MistARCs/apt` on GitHub Pages; checked in Tails 7.19.1: `apt-get update` verifies the signed source next to Tails' own over Tor, `apt-get install mistarcs` works, the plugins are found. Open: the first package signed with the real key; Tails persistence (source list and key that survive a restart, Additional Software)
 - **Reproducible builds + signed releases**; Debian packaging — planned (strip is on; LTO / pinned toolchain not yet)
 
 ### Publishing / censorship-resistance (new use case)
