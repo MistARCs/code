@@ -1917,6 +1917,7 @@ dependencies = [
  "clap",
  "dirs",
  "getrandom 0.4.4",
+ "libc",
  "mistarcs-backends",
  "mistarcs-core",
  "mistarcs-plugin-host",
