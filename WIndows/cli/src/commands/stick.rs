@@ -79,7 +79,9 @@ async fn new(ctx: &Ctx) -> Result<u8> {
             bail!("nothing created");
         }
     }
-    let _ = ctx.keys.set(Arc::new(mistarcs_core::crypto::Keys::from_master(mistarcs_core::crypto::random_key())));
+    let keys = Arc::new(mistarcs_core::crypto::Keys::from_master(mistarcs_core::crypto::random_key()));
+    crate::memguard::lock(&*keys);
+    let _ = ctx.keys.set(keys);
     let generation = ctx.write_stick_db(&mistarcs_core::Tree::default())?;
     let path = stick_path(ctx)?;
     ctx.out(json!({ "created": true, "generation": generation, "stick": path }), || format!("new database created on the stick ({}): empty", path.display()));

@@ -40,8 +40,9 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 
 ### Security & plausible deniability
 - **Decoy vault** (second password → convincing fake DB) — planned
-- **Chaff / filler fragments** so unreferenced fragments are the norm — planned
+- **Chaff / filler fragments** so unreferenced fragments are the norm — done for privacy mode (`feat/chaff`, decoy containers, `settings containers.chaff`)
 - **Padding / fixed fragment sizes / size tiers** (hide file sizes) — privacy mode: done with containers (uniform 4 MiB objects) and database fragments padded to the same size; standard mode keeps fragments per file
+- **Keys locked in RAM** — done (`feat/memory-protection`): keys, master password and locator locked with `mlock` / `VirtualLock` in every mode; privacy mode turns core dumps off and (Linux) inspection by same-user processes (`PR_SET_DUMPABLE`). Not covered: decrypted data in transit (the catalog's wrapped keys are useless without the locked content key)
 - **Upload-timing obfuscation** (spread uploads over time) — idea
 - **Hardware key for the wandering database** — done: YubiKey OATH entry (HMAC-SHA256, touch) over CCID on Windows and macOS, OTP slot without touch as alternative, backup secret shown once; as the security provider plugin `factor_yubikey` (WASM or native, host API 1.4 smart cards); tested end to end with a YubiKey 5. Linux/Tails device access done (see below). Open: OATH password support
 - **TPM unlock aid** — done: `db unlock tpm|off|status`, plugin `factor_tpm`, Windows (Platform Crypto Provider, tested on an Intel PTT TPM) and Linux (TPM 2.0 on `/dev/tpmrm0`, tested against swtpm), resealed on `db factor`, falls back to asking. Open: a test on Linux with a real or virtual (Hyper-V Gen2) TPM device
@@ -196,7 +197,7 @@ encryption + erasure + distribution centrally.
 - **iOS** (Swift, File Provider Extension) — planned (grant scope)
 - **macOS** (Finder / File Provider integration) — planned (external Apple expertise)
 - **Fully static Linux build** — done: `x86_64-unknown-linux-musl` links statically (TLS on rustls+ring, no OpenSSL/glibc), verified in WSL; CI workflow builds and uploads it. **Debian package** — built (`feat/deb-package`): `packaging/deb/build-deb.sh` (program + WASM plugins under `/usr/lib/mistarcs/plugins`), `packaging/deb/publish.sh` (index, signed locally), repository `MistARCs/apt` on GitHub Pages; checked in Tails 7.19.1: `apt-get update` verifies the signed source next to Tails' own over Tor, `apt-get install mistarcs` works, the plugins are found. Open: the first package signed with the real key; Tails persistence (source list and key that survive a restart, Additional Software)
-- **Reproducible builds + signed releases**; Debian packaging — planned (strip is on; LTO / pinned toolchain not yet)
+- **Reproducible builds + signed releases**; Debian packaging done (`packaging/deb`, signed repository MistARCs/apt); reproducible builds — planned (strip is on; LTO / pinned toolchain not yet)
 
 ### Publishing / censorship-resistance (new use case)
 - **Published mode:** instead of keeping a file private, spread it across many public hosts (e.g. video platforms) and publish the **manifest + data key** (our manifest files already do catalog-free restore). Anyone with them reassembles and views it; to censor it, a party must take it down on **n − k + 1** hosts at once. Goal is **availability, not secrecy** (the key is public).

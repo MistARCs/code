@@ -16,6 +16,7 @@ mod connectors;
 mod ctx;
 mod factor;
 mod live;
+mod memguard;
 mod output;
 mod shell;
 mod tails;
@@ -240,8 +241,13 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         stick_db_cache: Default::default(),
         effective: Default::default(),
     };
+    // privacy mode: no core dump, no inspection by other processes
+    if ctx.mode == Mode::Privacy {
+        memguard::harden_process();
+    }
     // what a shell session kept
     if let Some(pw) = session.password.clone() {
+        memguard::lock_bytes(pw.as_ptr(), pw.capacity());
         let _ = ctx.password.set(pw);
     }
     if !ctx.remote

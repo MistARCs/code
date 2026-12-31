@@ -348,7 +348,9 @@ impl Ctx {
             Some(l) => l.clone(),
             None => self.factor_answer(self.db_factor()?)?.locator(self.password()?.as_bytes())?,
         };
-        Ok(self.locator_cache.get_or_init(|| l))
+        let l = self.locator_cache.get_or_init(|| l);
+        crate::memguard::lock(l);
+        Ok(l)
     }
 
     /// The settings in effect: config.toml, and with a stick the settings the
@@ -480,6 +482,7 @@ impl Ctx {
     pub(crate) fn password(&self) -> Result<&Zeroizing<String>> {
         if self.password.get().is_none() {
             let pw = read_password("Master password: ")?;
+            crate::memguard::lock_bytes(pw.as_ptr(), pw.capacity());
             let _ = self.password.set(pw);
         }
         Ok(self.password.get().expect("set above"))
@@ -507,6 +510,8 @@ impl Ctx {
             let vault = VaultFile::load(&self.vault_path())?;
             Arc::new(vault.unlock(self.password()?.as_bytes())?)
         };
+        // kept out of swap
+        crate::memguard::lock(&*keys);
         let _ = self.keys.set(keys.clone());
         Ok(keys)
     }

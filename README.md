@@ -60,6 +60,15 @@ still maps to team):
 guarantees by design (plaintext cache, OS traces, no real memory locking); the
 client prints a clear warning and does not treat it as production-safe.
 
+**Keys stay in RAM.** In every mode the keys, the master password and the
+database locator are locked into memory (`mlock`, on Windows `VirtualLock`),
+so they are not written to swap or the page file. In privacy mode the
+process also leaves no core dump and, on Linux, cannot be inspected by other
+processes of the same user (`PR_SET_DUMPABLE`). If the system refuses a lock
+(its limit for locked memory), MistARCs says so once and carries on. This
+covers the keys, not every decrypted byte in transit; in Tails there is no
+swap on disk (only compressed RAM), so nothing reaches a disk either way.
+
 Team/enterprise allow only professional storage. The development override
 `[dev] allow_any_storage_class = true` (or `MISTARCS_DEV_ALLOW_ANY_STORAGE=1`)
 lifts that for tests and prints a warning on every run. `node list` and
