@@ -11,6 +11,8 @@
 # Afterwards: review, commit and push the checkout (`git -C <checkout> status`).
 # Needs: apt-ftparchive (apt-utils), gpg with the private key imported.
 set -euo pipefail
+# gpg asks for the passphrase in this terminal (without it: "Inappropriate ioctl for device")
+export GPG_TTY=${GPG_TTY:-$(tty 2>/dev/null || true)}
 
 KEY=B453B253C1DDE00F3DBF6CEBC6F437CAC35FD599
 KEEP=3
