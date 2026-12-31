@@ -398,7 +398,12 @@ impl Ctx {
         {
             eprintln!("note: {n}");
         }
-        Ok(self.stick_cache.get_or_init(|| file))
+        let file = self.stick_cache.get_or_init(|| file);
+        // the decrypted database (catalog, account secrets) stays out of swap
+        if let Some(db) = &file.database {
+            crate::memguard::lock_bytes(db.as_ptr(), db.capacity());
+        }
+        Ok(file)
     }
 
     /// The database on the stick, if it is there (privacy mode).

@@ -60,14 +60,32 @@ still maps to team):
 guarantees by design (plaintext cache, OS traces, no real memory locking); the
 client prints a clear warning and does not treat it as production-safe.
 
-**Keys stay in RAM.** In every mode the keys, the master password and the
-database locator are locked into memory (`mlock`, on Windows `VirtualLock`),
-so they are not written to swap or the page file. In privacy mode the
-process also leaves no core dump and, on Linux, cannot be inspected by other
-processes of the same user (`PR_SET_DUMPABLE`). If the system refuses a lock
-(its limit for locked memory), MistARCs says so once and carries on. This
-covers the keys, not every decrypted byte in transit; in Tails there is no
-swap on disk (only compressed RAM), so nothing reaches a disk either way.
+**What stays in RAM.** MistARCs keeps secrets out of swap and the page file
+by locking them into memory:
+
+- **Privacy mode locks the whole process** (`mlockall`) when the system allows
+  enough locked memory for it: about the transfer buffers (`max_ram`) plus
+  512 MiB. Then nothing of MistARCs ever reaches swap: not the keys, not the
+  database, not the file data passing through.
+- **Otherwise the secrets are locked one by one:** the keys, the master
+  password, the database locator and the decrypted database (catalog and
+  account credentials as they come from the stick file). Copies in parsed
+  structures and file data passing through are not covered then. This is
+  also what the other modes do.
+- **How much may be locked** is the system's limit, `ulimit -l`. A normal
+  user usually gets 8 MB, enough for the secrets, not for the whole process.
+  It can be raised in `/etc/security/limits.conf`, e.g.
+  `youruser - memlock unlimited` (log in again), which needs root once.
+- **When it matters:** only on a system that swaps to a disk. If privacy mode
+  finds disk swap and a limit too small for full locking, it says so once
+  and names the ways out: raise the limit, use encrypted swap, or none.
+- **Tails** swaps only into compressed RAM (zram), never to a disk, and
+  forgets everything at shutdown; the 8 MB limit there does not leave
+  anything on a disk. Raising the limit would need root, and root cannot use
+  Tor in Tails, so the secrets are locked one by one there.
+- In privacy mode the process also leaves no core dump and, on Linux, cannot
+  be inspected by other processes of the same user (`PR_SET_DUMPABLE`). A
+  lock the system refuses is reported once; MistARCs carries on.
 
 Team/enterprise allow only professional storage. The development override
 `[dev] allow_any_storage_class = true` (or `MISTARCS_DEV_ALLOW_ANY_STORAGE=1`)

@@ -241,9 +241,26 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         stick_db_cache: Default::default(),
         effective: Default::default(),
     };
-    // privacy mode: no core dump, no inspection by other processes
+    // privacy mode: no core dump, no inspection by other processes, and the
+    // whole process in locked memory where the system allows it
     if ctx.mode == Mode::Privacy {
         memguard::harden_process();
+        static LOCKED: std::sync::Once = std::sync::Once::new();
+        LOCKED.call_once(|| {
+            let budget = config::ram_budget(ctx.policy.policy.max_ram.as_deref().or(ctx.config.defaults.max_ram.as_deref())).unwrap_or(0);
+            if let memguard::Locked::SecretsOnly { limit } = memguard::lock_everything_if_allowed(budget)
+                && memguard::swaps_to_disk()
+                && !ctx.quiet
+                && !ctx.json
+            {
+                eprintln!(
+                    "note: this system swaps to disk and allows only {} of locked memory: the keys, the password and the database \
+                     are locked, file data in transit may reach swap. Raise the limit (`ulimit -l`, /etc/security/limits.conf) \
+                     or use encrypted swap or none",
+                    human(limit)
+                );
+            }
+        });
     }
     // what a shell session kept
     if let Some(pw) = session.password.clone() {
