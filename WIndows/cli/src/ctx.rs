@@ -418,16 +418,54 @@ impl Ctx {
         let key = self.locator()?.node_file_key();
         let (mut file, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
         let on_stick = match &file.database {
-            Some(json) => Some(RemoteDb::from_json(json)?.generation),
+            Some(json) => {
+                let db = RemoteDb::from_json(json)?;
+                Some((db.generation, db.decoy))
+            }
             None => None,
         };
         let written = *self.written_generation.lock().unwrap_or_else(|e| e.into_inner());
-        let generation = written.max(on_stick).map_or(1, |g| g + 1);
-        let db = RemoteDb::new(keys.master(), tree.clone(), generation);
+        let generation = written.max(on_stick.as_ref().map(|(g, _)| *g)).map_or(1, |g| g + 1);
+        let mut db = RemoteDb::new(keys.master(), tree.clone(), generation);
+        db.decoy = on_stick.and_then(|(_, d)| d);
         file.database = Some(Zeroizing::new(db.to_json()?));
-        config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+        match &db.decoy {
+            None => config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?,
+            Some(hex) => {
+                let (decoy_key, decoy) = self.decoy_in_step(path, hex, &file, tree, &[])?;
+                config::save_stick_pair(path, config::PRIVATE_NODE_FILE_AAD, (&key, &file), (&decoy_key, &decoy))?;
+            }
+        }
         *self.written_generation.lock().unwrap_or_else(|e| e.into_inner()) = Some(generation);
         Ok(generation)
+    }
+
+    /// The decoy's slot brought in step with the real database: the same
+    /// accounts and settings, and every object the real database keeps on
+    /// the storages (plus `extra`, e.g. a stored database's fragments)
+    /// recorded as the decoy's reserve, which it never removes on its own.
+    pub(crate) fn decoy_in_step(
+        &self,
+        path: &Path,
+        decoy_key_hex: &str,
+        real: &config::StickFile,
+        real_tree: &mistarcs_core::Tree,
+        extra: &[(String, String)],
+    ) -> Result<(mistarcs_core::crypto::SecretKey, config::StickFile)> {
+        let decoy_key = mistarcs_core::crypto::unhex_key(decoy_key_hex)?;
+        let (mut decoy, _) = config::load_stick(path, &decoy_key, config::PRIVATE_NODE_FILE_AAD).context("the decoy's slot of the stick file does not open")?;
+        decoy.nodes = real.nodes.clone();
+        decoy.settings = real.settings.clone();
+        if let Some(json) = &decoy.database {
+            let mut db = RemoteDb::from_json(json)?;
+            let mut reserve = real_tree.objects();
+            for (node, object) in extra {
+                reserve.entry(node.clone()).or_default().insert(object.clone(), None);
+            }
+            db.tree.set_reserve(reserve);
+            decoy.database = Some(Zeroizing::new(db.to_json()?));
+        }
+        Ok((decoy_key, decoy))
     }
 
     /// Where `save_node` keeps the nodes (for messages).

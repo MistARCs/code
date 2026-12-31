@@ -439,6 +439,55 @@ Y").
 - Container size: 2 MiB instead of 4 MiB as the default (halves the cost of
   small files and of `db store`; the engine already shrinks segments to fit).
 
+## Privacy mode: the decoy vault
+
+### Why
+
+Someone forced to give up the password should be able to give a second one
+that opens a convincing, harmless database. That only works if nothing in
+the decoy betrays the real data: the stick file, the storages and every
+command must look the same as without a decoy.
+
+### Design
+
+- **Two slots in every stick file**, also without a decoy. The file is two
+  halves of equal size; each half is an encrypted blob (padded to a power of
+  two of at least 64 KiB) followed by random bytes. Without a decoy the second
+  half is random. Opening tries both halves with the key from password and
+  second factor; a stick file of before (one blob) is still read and gets two
+  slots on its next write. Nothing in the file says how many databases it
+  holds or which half is which.
+- **Created with the database:** `db new` asks whether to create a decoy too,
+  with its own password and codeword. The decoy is a complete database of
+  its own (same accounts and settings, its own master key and files).
+- **The real database looks after the decoy**, never the other way round: it
+  keeps the decoy's stick key, and after every change it writes the decoy's
+  slot again with
+  - the same accounts and settings,
+  - every container the real database uses (data, decoy containers, the
+    deletion queue, a stored database's fragments) recorded as the decoy's
+    **reserve**.
+- **Reserve containers** are a kind of decoy container that MistARCs never
+  removes on its own: not when trimming decoy containers after an upload,
+  not in `defrag` (it packs only partly used containers; reserve containers
+  count as full), not in `orphans` (they are known), not in `repair` (decoy
+  containers are not checked). New files of the decoy come on top of the
+  reserve; they replace nothing. The reserve counts in the space a storage
+  uses, so the decoy's accounting matches what lies on the storages.
+- **One code path:** every command behaves in the decoy exactly as anywhere
+  else and says truthfully what it does (`defrag` with nothing to pack says
+  "nothing to pack"). There is no simulated work that a comparison of the
+  storages before and after could expose.
+
+### What it cannot hide
+
+- Somebody who makes you delete under the decoy password deletes real data
+  (as with any account they control).
+- Somebody who holds several copies of the stick file over time sees that a
+  decoy session changes only one half.
+- The decoy should hold plausible content in a plausible amount; the tool
+  says so when the decoy is created.
+
 ## Open questions
 
 - A per-user plugin directory in addition to the one next to the binary?

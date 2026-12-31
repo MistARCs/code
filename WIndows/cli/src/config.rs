@@ -336,6 +336,17 @@ pub struct StickFile {
     /// the database as JSON (`RemoteDb`); `None` while it is stored on the
     /// storages, or before one exists
     pub database: Option<Zeroizing<String>>,
+    /// where this file's slot lies, and the other slot as it is (another
+    /// database's, or random): kept when only this slot is written
+    pub place: Option<Place>,
+}
+
+/// The two halves of a stick file: which one this key opened, and the other
+/// one's bytes.
+#[derive(Clone)]
+pub struct Place {
+    own: usize,
+    other: Vec<u8>,
 }
 
 impl StickFile {
@@ -369,7 +380,7 @@ impl StickFile {
         if let Some(t) = &raw.settings {
             StickSettings::parse(t)?;
         }
-        Ok(Self { nodes, settings: raw.settings, database: raw.database.map(Zeroizing::new) })
+        Ok(Self { nodes, settings: raw.settings, database: raw.database.map(Zeroizing::new), place: None })
     }
 }
 
@@ -505,18 +516,76 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// A stick file is two halves of equal size, one slot each: an encrypted
+/// blob padded to a power of two (at least `SLOT_MIN`), then random bytes.
+/// A half that holds no database is random throughout. Nothing tells how
+/// many databases a file holds or which half is which.
+const SLOT_MIN: usize = 64 * 1024;
+
+fn slot_sizes(half: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(SLOT_MIN), |s| s.checked_mul(2)).take_while(move |s| *s <= half)
+}
+
+/// The text sealed into a blob of a power-of-two size: length, text, zeros.
+fn seal_slot(key: &mistarcs_core::crypto::SecretKey, aad: &[u8], text: &[u8]) -> Result<Vec<u8>> {
+    let overhead = mistarcs_core::crypto::NONCE_LEN + mistarcs_core::crypto::TAG_LEN + 8;
+    let size = std::iter::successors(Some(SLOT_MIN), |s| s.checked_mul(2)).find(|s| *s >= text.len() + overhead).context("the stick file is too large")?;
+    let mut plain = Zeroizing::new(Vec::with_capacity(size - overhead + 8));
+    plain.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    plain.extend_from_slice(text);
+    plain.resize(size - mistarcs_core::crypto::NONCE_LEN - mistarcs_core::crypto::TAG_LEN, 0);
+    mistarcs_core::crypto::seal_blob(key, aad, &plain)
+}
+
+/// The text of the slot in `half` this key opens, if any.
+fn open_slot(key: &mistarcs_core::crypto::SecretKey, aad: &[u8], half: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    for size in slot_sizes(half.len()) {
+        if let Ok(plain) = mistarcs_core::crypto::open_blob(key, aad, &half[..size]) {
+            let len = u64::from_le_bytes(plain.get(..8)?.try_into().ok()?) as usize;
+            return Some(Zeroizing::new(plain.get(8..8 + len)?.to_vec()));
+        }
+    }
+    None
+}
+
+fn padded(mut bytes: Vec<u8>, to: usize) -> Vec<u8> {
+    if bytes.len() < to {
+        bytes.extend_from_slice(&mistarcs_core::crypto::random_bytes_vec(to - bytes.len()));
+    }
+    bytes
+}
+
+/// Opens a stick file's bytes with a key: its text and where it lies. A
+/// stick file of before (one blob, no slots) is read too.
+fn open_stick_bytes(bytes: &[u8], key: &mistarcs_core::crypto::SecretKey, aad: &[u8]) -> Option<(Zeroizing<Vec<u8>>, Option<Place>)> {
+    if let Ok(plain) = mistarcs_core::crypto::open_blob(key, aad, bytes) {
+        return Some((Zeroizing::new(plain), None));
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let half = bytes.len() / 2;
+    for own in 0..2 {
+        if let Some(text) = open_slot(key, aad, &bytes[own * half..(own + 1) * half]) {
+            let other = bytes[(1 - own) * half..(2 - own) * half].to_vec();
+            return Some((text, Some(Place { own, other })));
+        }
+    }
+    None
+}
+
 fn open_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8]) -> Result<Option<StickFile>> {
-    let blob = match std::fs::read(path) {
+    let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let plain = Zeroizing::new(
-        mistarcs_core::crypto::open_blob(key, aad, &blob).with_context(|| format!("cannot decrypt {name} (wrong password or second factor, or another vault?)"))?,
-    );
+    let (plain, place) = open_stick_bytes(&bytes, key, aad).with_context(|| format!("cannot decrypt {name} (wrong password or second factor, or another vault?)"))?;
     let text = std::str::from_utf8(&plain).with_context(|| format!("{name} is damaged"))?;
-    StickFile::from_text(text).map(Some).with_context(|| format!("{name} is damaged"))
+    let mut file = StickFile::from_text(text).with_context(|| format!("{name} is damaged"))?;
+    file.place = place;
+    Ok(Some(file))
 }
 
 /// Reads the stick file. A write that was interrupted leaves `<file>.new`
@@ -547,9 +616,43 @@ pub fn load_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8
 /// version (with keys of files removed meanwhile) stays behind. On flash
 /// memory overwriting is best effort; what may remain is encrypted.
 pub fn save_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8], file: &StickFile) -> Result<()> {
+    let text = file.to_text()?;
+    let own = seal_slot(key, aad, text.as_bytes())?;
+    // the other half stays as it is (another database's, or random)
+    let (index, other) = match &file.place {
+        Some(p) => (p.own, p.other.clone()),
+        None => (usize::from(mistarcs_core::crypto::random_bytes::<1>()[0] & 1), Vec::new()),
+    };
+    let half = own.len().max(other.len());
+    let mut halves = [padded(own, half), padded(other, half)];
+    if index == 1 {
+        halves.swap(0, 1);
+    }
+    write_stick(path, &halves.concat(), &[(key, text.as_bytes())], aad)
+}
+
+/// Writes both slots afresh: this database's and another one's (the real
+/// database keeps its decoy's slot up to date), in a random order.
+pub fn save_stick_pair(path: &Path, aad: &[u8], a: (&mistarcs_core::crypto::SecretKey, &StickFile), b: (&mistarcs_core::crypto::SecretKey, &StickFile)) -> Result<()> {
+    let (ta, tb) = (a.1.to_text()?, b.1.to_text()?);
+    let (sa, sb) = (seal_slot(a.0, aad, ta.as_bytes())?, seal_slot(b.0, aad, tb.as_bytes())?);
+    let half = sa.len().max(sb.len());
+    let mut halves = [padded(sa, half), padded(sb, half)];
+    if mistarcs_core::crypto::random_bytes::<1>()[0] & 1 == 1 {
+        halves.swap(0, 1);
+    }
+    write_stick(path, &halves.concat(), &[(a.0, ta.as_bytes()), (b.0, tb.as_bytes())], aad)
+}
+
+/// Writes the stick file so that an interruption never destroys it: the new
+/// version goes to `<file>.new` and is flushed, the old one becomes
+/// `<file>.prev`, the new one takes its place and is read back (every slot
+/// in `check` must open to its text); only then is `<file>.prev` overwritten
+/// with random bytes and deleted, so no older version (with keys of files
+/// removed meanwhile) stays behind. On flash memory overwriting is best
+/// effort; what may remain is encrypted.
+fn write_stick(path: &Path, bytes: &[u8], check: &[(&mistarcs_core::crypto::SecretKey, &[u8])], aad: &[u8]) -> Result<()> {
     use std::io::Write;
-    let plain = file.to_text()?;
-    let blob = mistarcs_core::crypto::seal_blob(key, aad, plain.as_bytes())?;
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
@@ -558,7 +661,7 @@ pub fn save_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8
     let (new, prev) = (sibling(path, ".new"), sibling(path, ".prev"));
     {
         let mut f = std::fs::File::create(&new).with_context(|| format!("cannot write {}", new.display()))?;
-        f.write_all(&blob).with_context(|| format!("cannot write {}", new.display()))?;
+        f.write_all(bytes).with_context(|| format!("cannot write {}", new.display()))?;
         f.sync_all().with_context(|| format!("cannot write {}", new.display()))?;
     }
     #[cfg(unix)]
@@ -575,8 +678,10 @@ pub fn save_stick(path: &Path, key: &mistarcs_core::crypto::SecretKey, aad: &[u8
     std::fs::rename(&new, path).with_context(|| format!("cannot write {}", path.display()))?;
     // read back before the previous version goes
     let back = std::fs::read(path).with_context(|| format!("cannot read {} back", path.display()))?;
-    let check = Zeroizing::new(mistarcs_core::crypto::open_blob(key, aad, &back).with_context(|| format!("{} does not read back correctly; the previous version is kept as {}", path.display(), prev.display()))?);
-    ensure!(check.as_slice() == plain.as_bytes(), "{} does not read back correctly; the previous version is kept as {}", path.display(), prev.display());
+    for (key, text) in check {
+        let ok = open_stick_bytes(&back, key, aad).is_some_and(|(t, _)| t.as_slice() == *text);
+        ensure!(ok, "{} does not read back correctly; the previous version is kept as {}", path.display(), prev.display());
+    }
     if prev.exists() {
         wipe(&prev)?;
     }
@@ -958,9 +1063,9 @@ mod tests {
         let (empty, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();
         assert!(empty.nodes.nodes.is_empty() && empty.database.is_none() && note.is_none(), "no file: empty");
 
-        let file = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("{\"db\":\"one \\\"quoted\\\"\"}".into())) };
+        let file = StickFile { nodes: sample_nodes(), settings: None, place: None, database: Some(Zeroizing::new("{\"db\":\"one \\\"quoted\\\"\"}".into())) };
         save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &file).unwrap();
-        let second = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("{\"db\":2}".into())) };
+        let second = StickFile { nodes: sample_nodes(), settings: None, place: None, database: Some(Zeroizing::new("{\"db\":2}".into())) };
         save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &second).unwrap();
         assert!(!sibling(&path, ".prev").exists(), "the previous version is wiped after the write");
         assert!(!sibling(&path, ".new").exists());
@@ -969,8 +1074,14 @@ mod tests {
         assert!(note.is_none());
         assert_eq!(back.database.as_deref().map(|s| s.as_str()), Some("{\"db\":2}"));
         assert!(back.nodes.contains("a"));
-        // a node file of before (nodes only) still opens, as the node part
-        assert!(load_node_file_with(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap().contains("a"));
+        // two halves of equal size; the other half (no decoy here) is random
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(len >= 2 * SLOT_MIN && len.is_multiple_of(2), "{len}");
+        // a node file of before (one blob, nodes only) still opens
+        let legacy = dir.join("legacy.mistarcs");
+        save_node_file_with(&legacy, &key, PRIVATE_NODE_FILE_AAD, &sample_nodes()).unwrap();
+        let (old, _) = load_stick(&legacy, &key, PRIVATE_NODE_FILE_AAD).unwrap();
+        assert!(old.nodes.contains("a") && old.place.is_none());
         // another key does not open it
         assert!(load_stick(&path, &mistarcs_core::crypto::random_key(), PRIVATE_NODE_FILE_AAD).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1001,7 +1112,7 @@ mod tests {
         let dir = stick_dir("settings");
         let path = dir.join("nodes.mistarcs");
         let key = mistarcs_core::crypto::random_key();
-        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &StickFile { nodes: sample_nodes(), settings: Some(t.clone()), database: None }).unwrap();
+        save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &StickFile { nodes: sample_nodes(), settings: Some(t.clone()), place: None, database: None }).unwrap();
         assert_eq!(load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap().0.settings, Some(t));
 
         // what config.toml holds that the stick file can keep
@@ -1012,14 +1123,49 @@ mod tests {
     }
 
     #[test]
+    fn two_databases_share_a_stick_file_and_neither_shows_the_other() {
+        let dir = stick_dir("pair");
+        let path = dir.join("nodes.mistarcs");
+        let (real, decoy) = (mistarcs_core::crypto::random_key(), mistarcs_core::crypto::random_key());
+        let mut big = String::new();
+        for i in 0..20_000 {
+            big.push_str(&format!("entry {i} "));
+        }
+        let r = StickFile { nodes: sample_nodes(), settings: None, place: None, database: Some(Zeroizing::new(big.clone())) };
+        let d = StickFile { nodes: sample_nodes(), settings: None, place: None, database: Some(Zeroizing::new("small".into())) };
+        save_stick_pair(&path, PRIVATE_NODE_FILE_AAD, (&real, &r), (&decoy, &d)).unwrap();
+        let (rf, _) = load_stick(&path, &real, PRIVATE_NODE_FILE_AAD).unwrap();
+        let (mut df, _) = load_stick(&path, &decoy, PRIVATE_NODE_FILE_AAD).unwrap();
+        assert_eq!(rf.database.as_deref().map(|s| s.as_str()), Some(big.as_str()));
+        assert_eq!(df.database.as_deref().map(|s| s.as_str()), Some("small"));
+        let len = std::fs::metadata(&path).unwrap().len();
+
+        // the decoy writes only its own half; the real one stays readable
+        df.database = Some(Zeroizing::new("small, changed".into()));
+        save_stick(&path, &decoy, PRIVATE_NODE_FILE_AAD, &df).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len, "the file keeps its size");
+        assert_eq!(load_stick(&path, &real, PRIVATE_NODE_FILE_AAD).unwrap().0.database.as_deref().map(|s| s.as_str()), Some(big.as_str()));
+
+        // a decoy that grows beyond the slot: the real half is padded, still readable
+        let mut grown = df.clone();
+        grown.database = Some(Zeroizing::new(big.repeat(3)));
+        save_stick(&path, &decoy, PRIVATE_NODE_FILE_AAD, &grown).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > len);
+        assert_eq!(load_stick(&path, &real, PRIVATE_NODE_FILE_AAD).unwrap().0.database.as_deref().map(|s| s.as_str()), Some(big.as_str()));
+        // a third key opens nothing
+        assert!(load_stick(&path, &mistarcs_core::crypto::random_key(), PRIVATE_NODE_FILE_AAD).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_interrupted_stick_write_is_recovered() {
         let dir = stick_dir("recover");
         let path = dir.join("nodes.mistarcs");
         let key = mistarcs_core::crypto::random_key();
-        let old = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("old".into())) };
+        let old = StickFile { nodes: sample_nodes(), settings: None, place: None, database: Some(Zeroizing::new("old".into())) };
         save_stick(&path, &key, PRIVATE_NODE_FILE_AAD, &old).unwrap();
         // crashed after the old file became .prev, before .new took its place
-        let new = StickFile { nodes: sample_nodes(), settings: None, database: Some(Zeroizing::new("new".into())) };
+        let new = StickFile { nodes: sample_nodes(), settings: None, place: None, database: Some(Zeroizing::new("new".into())) };
         save_stick(&sibling(&path, ".new"), &key, PRIVATE_NODE_FILE_AAD, &new).unwrap();
         std::fs::rename(&path, sibling(&path, ".prev")).unwrap();
         let (back, note) = load_stick(&path, &key, PRIVATE_NODE_FILE_AAD).unwrap();

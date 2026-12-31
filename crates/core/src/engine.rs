@@ -691,10 +691,12 @@ impl Engine {
         let usage = self.node_usage();
         join_all(names.iter().map(|name| {
             let (mut bytes, mut objects) = usage.get(name).map(|u| (u.bytes, u.fragments as u64)).unwrap_or((0, 0));
-            // decoy containers take space too
-            if let (Some(decoys), Some(c)) = (self.catalog.tree().chaff().get(name), self.nodes.get(name).and_then(|n| n.backend.as_container())) {
-                bytes += (decoys.len() * c.capacity()) as u64;
-                objects += decoys.len() as u64;
+            // decoy and reserve containers take space too
+            if let Some(c) = self.nodes.get(name).and_then(|n| n.backend.as_container()) {
+                let tree = self.catalog.tree();
+                let extra = tree.chaff().get(name).map_or(0, |d| d.len()) + tree.reserve().get(name).map_or(0, |d| d.len());
+                bytes += (extra * c.capacity()) as u64;
+                objects += extra as u64;
             }
             async move {
                 let r = match self.node(name) {
@@ -1492,9 +1494,11 @@ impl Engine {
                 }
             }
         }
-        // decoy containers belong to the vault too
-        for (node, decoys) in self.catalog.tree().chaff() {
-            known.entry(node.as_str()).or_default().extend(decoys.keys().map(String::as_str));
+        // decoy and reserve containers belong to the vault too
+        for map in [self.catalog.tree().chaff(), self.catalog.tree().reserve()] {
+            for (node, decoys) in map {
+                known.entry(node.as_str()).or_default().extend(decoys.keys().map(String::as_str));
+            }
         }
         let ticker = Ticker::new(self.progress.clone(), "orphans: storage", names.len());
         join_all(names.iter().map(|name| {
@@ -2768,6 +2772,45 @@ mod tests {
             e.get_file(path, &out).await.unwrap();
             assert_eq!(&std::fs::read(&out).unwrap(), data);
         }
+    }
+
+    #[tokio::test]
+    async fn reserve_containers_are_never_removed_and_belong_to_the_vault() {
+        use crate::container::ContainerBackend;
+        let stores: Vec<Arc<Store>> = (0..2).map(|_| Store::new(0, 4)).collect();
+        let capacity = 256 * 1024;
+        let nodes: Vec<(String, Arc<dyn Backend>)> = stores
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (format!("n{i}"), Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, capacity)) as Arc<dyn Backend>))
+            .collect();
+        let options = EngineOptions { segment_size: 64 * 1024, probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        // what a real database keeps there: objects this (decoy) catalog does not know
+        let mut reserve = BTreeMap::new();
+        for (i, s) in stores.iter().enumerate() {
+            let name = format!("real-container-{i}");
+            s.data.lock().unwrap().insert(name.clone(), Bytes::from(vec![0u8; capacity]));
+            reserve.insert(format!("n{i}"), BTreeMap::from([(name, None)]));
+        }
+        e.catalog.tree_mut().set_reserve(reserve);
+        let names: Vec<String> = vec!["n0".into(), "n1".into()];
+
+        // an upload with decoy containers off trims decoy containers, never the reserve
+        let (pa, da) = temp_file("reserve-a", 3 * 64 * 1024);
+        e.put_file(&pa, "/a", &names, 1, false).await.unwrap();
+        e.purge(&HashSet::new(), None).await;
+        assert!(e.orphans(&names, &HashSet::new()).await.iter().all(|o| o.orphans.is_empty()), "reserve containers are known, not orphans");
+        assert!(e.defrag(None).await.unwrap().is_empty(), "nothing to pack: reserve containers count as full");
+        e.delete_file("/a").await.unwrap();
+        e.purge(&HashSet::new(), None).await;
+        for (i, s) in stores.iter().enumerate() {
+            assert!(s.data.lock().unwrap().contains_key(&format!("real-container-{i}")), "the reserve is still on n{i}");
+        }
+        // and it counts as space the vault uses
+        assert_eq!(e.catalog.tree().objects()["n0"].len(), 1);
+        drop(da);
     }
 
     #[tokio::test]

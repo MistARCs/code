@@ -39,7 +39,7 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 - **FTP over SOCKS** — done with the FTP plugin (`plugins/storage-ftp`, FTP + explicit FTPS over the host's TCP/TLS): goes through the proxy with per-node isolation, refused when the proxy is down. The built-in OpenDAL `ftp` (still direct, warned about) goes away once the plugin ships as an official package.
 
 ### Security & plausible deniability
-- **Decoy vault** (second password → convincing fake DB) — planned
+- **Decoy vault** (second password → convincing fake DB) — built (`feat/decoy-vault`, design in ARCHITECTURE.md): offered at `db new`; two equal slots in every stick file; the real database keeps the decoy in step and records its own containers as the decoy's reserve (never removed on its own), so `orphans`, space and `defrag` in the decoy show nothing foreign; one code path, no simulated work
 - **Chaff / filler fragments** so unreferenced fragments are the norm — planned
 - **Padding / fixed fragment sizes / size tiers** (hide file sizes) — privacy mode: done with containers (uniform 4 MiB objects) and database fragments padded to the same size; standard mode keeps fragments per file
 - **Upload-timing obfuscation** (spread uploads over time) — idea
