@@ -488,6 +488,86 @@ command must look the same as without a decoy.
 - The decoy should hold plausible content in a plausible amount; the tool
   says so when the decoy is created.
 
+## Plaintext only in locked worker arenas (design, not built yet)
+
+### Why
+
+Keys, password, locator and the decrypted database are locked in RAM, and
+privacy mode locks the whole process where the limit for locked memory
+allows it. On an ordinary computer with disk swap and the usual limit of
+8 MB per process, file data passing through `put` and `get` can still reach
+swap. The limit counts per process, so several processes can each lock their
+own 8 MB.
+
+### Process model
+
+- **Main process (coordinator):** catalog, keys, placement, network and
+  plugins, erasure coding, everything as today, but it never holds plaintext
+  of files.
+- **Workers:** the same program started again in a hidden mode
+  (`mistarcs worker`), connected by pipes. Each locks a fixed **arena** (about
+  6 MiB, within the usual 8 MB), turns core dumps and inspection off, loads no
+  plugins and opens no network connection. Secrets reach a worker only
+  through its pipe, never through the command line or the environment; it
+  overwrites its arena after every job.
+- **How many:** available cores (`available_parallelism`) minus one, at least
+  2 in privacy mode, at most 4 by default (`settings workers N`). With 4 to 8
+  cores that is 3 or 4 workers and 18 to 28 MiB of locked plaintext space.
+  Designed for real computers, not for small VMs.
+
+### Jobs
+
+| job | in the worker | back to the main process |
+|---|---|---|
+| plan | read a piece of the file into the arena, hash it | the hash |
+| encrypt | read the piece, check its hash, encrypt it in the arena, erasure code the ciphertext | the fragments (ciphertext only) |
+| decrypt | take the fragments, decode, decrypt in the arena, write the plaintext to the output file at its offset | done, or the error |
+
+- Pieces are written at their offset (positional writes), so downloads no
+  longer keep finished segments in memory to write them in order.
+- **Piece size in privacy mode about 1 MiB** (today 4 MiB), so a piece, its
+  ciphertext and the fragments fit into one arena; over Tor the network sets
+  the pace, not the pieces.
+- Ciphertext and fragments may live anywhere (swap included): they are worth
+  nothing without the keys.
+
+### Protocol
+
+Length-prefixed binary messages over the worker's stdin/stdout, a version
+handshake first (worker and main process are the same binary, but a stale
+worker must be refused). One job at a time per worker; the main process
+keeps a queue per worker and as many jobs in flight as there are workers.
+
+### Failures
+
+- A worker that dies or answers wrongly is restarted and its job repeated;
+  repeated failure ends the transfer like a storage error today.
+- Without workers (none could be started, or the arena cannot be locked)
+  privacy mode says so once; whether it then refuses or works in the main
+  process as today is an open question.
+
+### Outside privacy mode
+
+Off by default (`settings workers N` switches it on): there it costs some
+speed on fast connections, and the keys and the database are locked anyway.
+
+### Tests
+
+- protocol: every message round trips; a worker of another version is refused
+- `put` / `get` byte-identical with 1, 2 and 4 workers, with a worker killed in
+  the middle of a transfer, and with workers unavailable
+- the main process reads no file data: the read and write paths of files go
+  only through the worker interface
+- speed with and without workers on a 4 to 8 core computer, over a fast local
+  storage and over Tor
+
+### Open questions
+
+- Without workers in privacy mode: refuse, or fall back with a note?
+- Should the database text, too, be kept in a worker (it is locked already)?
+- Windows: `VirtualLock` is bound to the working set; raise it with
+  `SetProcessWorkingSetSize` in each worker.
+
 ## Open questions
 
 - A per-user plugin directory in addition to the one next to the binary?
