@@ -105,6 +105,10 @@ pub struct Defaults {
     pub slow_factor: Option<f64>,
     /// nodes per file when `put` gets no --nodes (default: all nodes)
     pub n: Option<usize>,
+    /// worker processes for the work on file plaintext, each with a locked
+    /// arena: 0 = none; default: in privacy mode cores - 1 (2 to 4),
+    /// otherwise none
+    pub workers: Option<usize>,
     /// Operating mode: "privacy", "single" (default), "team" or "enterprise".
     pub mode: Option<String>,
     /// Deprecated alias for mode: "team" maps to the team mode.
@@ -409,6 +413,7 @@ pub const STICK_KEYS: &[(&str, &str)] = &[
     ("defaults.max_ram", "text"),
     ("defaults.probe_min_segments", "number"),
     ("defaults.slow_factor", "decimal"),
+    ("defaults.workers", "number"),
     ("proxy.tor", "bool"),
     ("proxy.socks5", "text"),
     ("proxy.stream_isolation", "bool"),
@@ -441,6 +446,7 @@ impl Config {
             c.defaults.n => s.defaults.n, c.defaults.k => s.defaults.k, c.defaults.nodes => s.defaults.nodes,
             c.defaults.segment_size => s.defaults.segment_size, c.defaults.max_ram => s.defaults.max_ram,
             c.defaults.probe_min_segments => s.defaults.probe_min_segments, c.defaults.slow_factor => s.defaults.slow_factor,
+            c.defaults.workers => s.defaults.workers,
             c.proxy.tor => s.proxy.tor, c.proxy.socks5 => s.proxy.socks5, c.proxy.stream_isolation => s.proxy.stream_isolation,
         );
         Ok(c)
@@ -469,6 +475,7 @@ impl Config {
         put("defaults.max_ram", self.defaults.max_ram.clone().map(toml::Value::String));
         put("defaults.probe_min_segments", self.defaults.probe_min_segments.map(|v| toml::Value::Integer(v as i64)));
         put("defaults.slow_factor", self.defaults.slow_factor.map(toml::Value::Float));
+        put("defaults.workers", self.defaults.workers.map(|v| toml::Value::Integer(v as i64)));
         put("proxy.tor", self.proxy.tor.map(toml::Value::Boolean));
         put("proxy.socks5", self.proxy.socks5.clone().map(toml::Value::String));
         put("proxy.stream_isolation", self.proxy.stream_isolation.map(toml::Value::Boolean));
@@ -933,6 +940,9 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 # max_ram = "auto" # RAM for uploads and downloads: "auto" = half of the free memory, or e.g. "2GB"
 # probe_min_segments = 10   # files with at least this many segments start with a speed test
 # slow_factor = 3.0         # skip nodes this many times slower than needed
+# workers = 3               # processes with locked memory for file plaintext
+#                           #   (privacy mode: cores - 1, 2 to 4; 0 = none;
+#                           #   other modes: none unless set)
 
 # n = 4                     # nodes per file when put gets no --nodes (default: all)
 

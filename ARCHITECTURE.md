@@ -488,7 +488,7 @@ command must look the same as without a decoy.
 - The decoy should hold plausible content in a plausible amount; the tool
   says so when the decoy is created.
 
-## Plaintext only in locked worker arenas (design, not built yet)
+## Plaintext only in locked worker arenas
 
 ### Why
 
@@ -511,7 +511,8 @@ own 8 MB.
   through its pipe, never through the command line or the environment; it
   overwrites its arena after every job.
 - **How many:** available cores (`available_parallelism`) minus one, at least
-  2 in privacy mode, at most 4 by default (`settings workers N`). With 4 to 8
+  2 in privacy mode, at most 4 by default (`defaults.workers`, also in the
+  stick settings; `0` = none). With 4 to 8
   cores that is 3 or 4 workers and 18 to 28 MiB of locked plaintext space.
   Designed for real computers, not for small VMs.
 
@@ -525,9 +526,10 @@ own 8 MB.
 
 - Pieces are written at their offset (positional writes), so downloads no
   longer keep finished segments in memory to write them in order.
-- **Piece size in privacy mode about 1 MiB** (today 4 MiB), so a piece, its
-  ciphertext and the fragments fit into one arena; over Tor the network sets
-  the pace, not the pieces.
+- **Piece size:** a segment must fit into one arena, so segments are capped
+  at the arena size (6 MiB); the default of 4 MiB fits as it is. Only the
+  plaintext lies in the arena: it is encrypted where it lies, and ciphertext
+  and fragments go to ordinary memory.
 - Ciphertext and fragments may live anywhere (swap included): they are worth
   nothing without the keys.
 
@@ -535,8 +537,14 @@ own 8 MB.
 
 Length-prefixed binary messages over the worker's stdin/stdout, a version
 handshake first (worker and main process are the same binary, but a stale
-worker must be refused). One job at a time per worker; the main process
-keeps a queue per worker and as many jobs in flight as there are workers.
+worker must be refused). One job at a time per worker; a job waits for a
+free worker, so as many jobs are in flight as there are workers. Besides
+plan, encrypt and decrypt there is a hash job: with workers, the checksum of
+a restored file is computed over the written file in a worker. Workers start
+with an empty environment, so passwords given to scripts through variables
+do not reach them. Code: `crates/core/src/plain.rs` (the interface and the
+work on a given buffer), `WIndows/cli/src/worker.rs` (protocol, worker,
+pool).
 
 ### Failures
 
@@ -548,7 +556,7 @@ keeps a queue per worker and as many jobs in flight as there are workers.
 
 ### Outside privacy mode
 
-Off by default (`settings workers N` switches it on): there it costs some
+Off by default (`defaults.workers = N` switches it on): there it costs some
 speed on fast connections, and the keys and the database are locked anyway.
 
 ### Tests
@@ -561,11 +569,20 @@ speed on fast connections, and the keys and the database are locked anyway.
 - speed with and without workers on a 4 to 8 core computer, over a fast local
   storage and over Tor
 
+### Measured
+
+On a 28-core machine against storage in RAM (256 MiB, k=3 of 5, release
+build): in the main process 635 MB/s up and 357 MB/s down; with 3 or 4
+workers about 420 MB/s up and 240 MB/s down (pipes and the extra checksum
+pass over the restored file). Far above Tor and most connections, where the
+network sets the pace. Still to measure: a 4 to 8 core computer, and Tor.
+
 ### Open questions
 
 - Should the database text, too, be kept in a worker (it is locked already)?
-- Windows: `VirtualLock` is bound to the working set; raise it with
-  `SetProcessWorkingSetSize` in each worker.
+- `get -o -` (to standard output) still decrypts in the main process.
+- Windows: `VirtualLock` is bound to the working set; each worker raises its
+  minimum working set by the arena first (`SetProcessWorkingSetSize`).
 
 ## Open questions
 

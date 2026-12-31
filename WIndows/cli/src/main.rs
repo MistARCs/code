@@ -20,6 +20,7 @@ mod memguard;
 mod output;
 mod shell;
 mod tails;
+mod worker;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,15 @@ const MAIN_STACK: usize = 16 << 20;
 const WORKER_STACK: usize = 8 << 20;
 
 fn main() -> ExitCode {
+    // a worker process (started by MistARCs itself): no runtime, no config
+    if std::env::args_os().nth(1).is_some_and(|a| a == "worker") && std::env::args_os().len() == 2 {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            eprintln!("error: `worker` is started by MistARCs itself, not by hand");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::from(worker::serve());
+    }
     let main = std::thread::Builder::new().name("main".into()).stack_size(MAIN_STACK).spawn(|| {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();
         match rt {
@@ -240,6 +250,7 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         stick_cache: Default::default(),
         stick_db_cache: Default::default(),
         effective: Default::default(),
+        worker_pool: Default::default(),
     };
     // privacy mode: no core dump, no inspection by other processes, and the
     // whole process in locked memory where the system allows it
@@ -248,14 +259,18 @@ async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
         static LOCKED: std::sync::Once = std::sync::Once::new();
         LOCKED.call_once(|| {
             let budget = config::ram_budget(ctx.policy.policy.max_ram.as_deref().or(ctx.config.defaults.max_ram.as_deref())).unwrap_or(0);
+            // file data goes through worker processes with locked memory,
+            // unless they are switched off (a worker that fails says so)
+            let no_workers = ctx.config.defaults.workers == Some(0);
             if let memguard::Locked::SecretsOnly { limit } = memguard::lock_everything_if_allowed(budget)
+                && no_workers
                 && memguard::swaps_to_disk()
                 && !ctx.quiet
                 && !ctx.json
             {
                 eprintln!(
                     "note: this system swaps to disk and allows only {} of locked memory: the keys, the password and the database \
-                     are locked, file data in transit may reach swap. Raise the limit (`ulimit -l`, /etc/security/limits.conf) \
+                     are locked, file data in transit may reach swap (workers are off). Raise the limit (`ulimit -l`, /etc/security/limits.conf) \
                      or use encrypted swap or none",
                     human(limit)
                 );

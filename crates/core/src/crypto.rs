@@ -174,6 +174,40 @@ pub fn decrypt_segment(dek: &[u8; KEY_LEN], file_id: Uuid, index: u32, count: u3
         .with_context(|| format!("segment {index} cannot be decrypted"))
 }
 
+/// Like [`encrypt_segment`], but the plaintext in `buf` is encrypted where it
+/// lies (e.g. locked memory) instead of being copied first: only ciphertext
+/// ever reaches other memory. `buf` holds ciphertext afterwards; the result
+/// is ciphertext and tag.
+pub fn encrypt_segment_in_place(dek: &[u8; KEY_LEN], file_id: Uuid, index: u32, count: u32, file_size: u64, buf: &mut [u8]) -> Result<Vec<u8>> {
+    use chacha20poly1305::aead::AeadInOut;
+    let aad = segment_aad(file_id, index, count, file_size);
+    let tag = cipher(dek)
+        .encrypt_inout_detached(&XNonce::from(segment_nonce(index)), &aad, (&mut *buf).into())
+        .map_err(|_| anyhow!("encryption failed"))?;
+    let mut ct = Vec::with_capacity(buf.len() + TAG_LEN);
+    ct.extend_from_slice(buf);
+    ct.extend_from_slice(&tag);
+    Ok(ct)
+}
+
+/// Like [`decrypt_segment`], but into `out` (e.g. locked memory): the
+/// plaintext never lies anywhere else. Returns its length.
+pub fn decrypt_segment_into(dek: &[u8; KEY_LEN], file_id: Uuid, index: u32, count: u32, file_size: u64, ct: &[u8], out: &mut [u8]) -> Result<usize> {
+    use chacha20poly1305::aead::AeadInOut;
+    ensure!(ct.len() >= TAG_LEN, "segment {index} is too short");
+    let len = ct.len() - TAG_LEN;
+    ensure!(out.len() >= len, "segment {index} does not fit into {} bytes", out.len());
+    out[..len].copy_from_slice(&ct[..len]);
+    let tag = chacha20poly1305::Tag::try_from(&ct[len..]).map_err(|_| anyhow!("segment {index}: bad tag length"))?;
+    let aad = segment_aad(file_id, index, count, file_size);
+    if cipher(dek).decrypt_inout_detached(&XNonce::from(segment_nonce(index)), &aad, (&mut out[..len]).into(), &tag).is_err() {
+        // nothing half decrypted stays behind
+        out[..len].fill(0);
+        bail!("segment {index} cannot be decrypted");
+    }
+    Ok(len)
+}
+
 // ---------------------------------------------------------------------------
 // vault file
 
@@ -342,6 +376,26 @@ pub fn unhex_key(s: &str) -> Result<SecretKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_decrypts_into_a_given_buffer() {
+        let dek = random_key();
+        let id = Uuid::new_v4();
+        let plain = b"plaintext that must only appear in the arena".to_vec();
+        let ct = encrypt_segment(&dek, id, 3, 9, 1000, &plain).unwrap();
+        let mut arena = vec![0u8; 64];
+        let n = decrypt_segment_into(&dek, id, 3, 9, 1000, &ct, &mut arena).unwrap();
+        assert_eq!(&arena[..n], &plain[..]);
+        // another position or file: refused, nothing left in the buffer
+        let mut arena = vec![0u8; 64];
+        assert!(decrypt_segment_into(&dek, id, 4, 9, 1000, &ct, &mut arena).is_err());
+        assert!(arena.iter().all(|b| *b == 0));
+        assert!(decrypt_segment_into(&dek, id, 3, 9, 1000, &ct, &mut [0u8; 8]).is_err(), "too small");
+        // encrypting in place gives the same ciphertext as the copying way
+        let mut buf = plain.clone();
+        assert_eq!(encrypt_segment_in_place(&dek, id, 3, 9, 1000, &mut buf).unwrap(), ct);
+        assert_ne!(buf, plain, "the buffer holds ciphertext afterwards");
+    }
 
     #[test]
     fn vault_roundtrip_and_password_change() {
