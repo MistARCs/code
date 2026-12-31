@@ -15,6 +15,7 @@ pub mod engine;
 pub mod format;
 pub mod manifest;
 pub mod placement;
+pub mod plain;
 pub mod remote_db;
 pub mod speed;
 pub mod train;

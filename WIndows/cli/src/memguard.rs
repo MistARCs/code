@@ -87,6 +87,35 @@ fn swaps_to_disk_in(swaps: &str) -> bool {
     swaps.lines().skip(1).filter_map(|l| l.split_whitespace().next()).any(|dev| !dev.starts_with("/dev/zram"))
 }
 
+/// A worker's arena: locks `len` bytes without the note about keys (the
+/// main process reports an arena that is not locked). On Windows the
+/// process's minimum working set is raised first: Windows locks only that
+/// many pages.
+pub(crate) fn lock_arena(ptr: *const u8, len: usize) -> bool {
+    #[cfg(windows)]
+    // SAFETY: only this process's working set limits change.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize};
+        let (mut min, mut max) = (0usize, 0usize);
+        if GetProcessWorkingSetSize(GetCurrentProcess(), &mut min, &mut max) != 0 {
+            let want = min + len + 1024 * 1024;
+            SetProcessWorkingSetSize(GetCurrentProcess(), want, max.max(want + 1024 * 1024));
+        }
+    }
+    if len == 0 {
+        return true;
+    }
+    #[cfg(unix)]
+    // SAFETY: mlock only pins pages that belong to this process.
+    let ok = unsafe { libc::mlock(ptr.cast(), len) == 0 };
+    #[cfg(windows)]
+    // SAFETY: VirtualLock only pins pages that belong to this process.
+    let ok = unsafe { windows_sys::Win32::System::Memory::VirtualLock(ptr as _, len) != 0 };
+    #[cfg(not(any(unix, windows)))]
+    let ok = false;
+    ok
+}
+
 /// Privacy mode: no core dump with secrets in it, and (Linux) no inspection
 /// by other processes of the same user (ptrace, /proc/<pid>/mem).
 pub(crate) fn harden_process() {
@@ -103,6 +132,14 @@ pub(crate) fn harden_process() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_arena_is_locked_into_ram() {
+        let arena = vec![0u8; 6 * 1024 * 1024];
+        // within the usual limits: 8 MB locked memory (Linux), the raised
+        // working set (Windows)
+        assert!(lock_arena(arena.as_ptr(), arena.len()));
+    }
 
     #[test]
     fn a_key_is_locked_into_ram() {

@@ -70,15 +70,25 @@ by locking them into memory:
 - **Otherwise the secrets are locked one by one:** the keys, the master
   password, the database locator and the decrypted database (catalog and
   account credentials as they come from the stick file). Copies in parsed
-  structures and file data passing through are not covered then. This is
-  also what the other modes do.
+  structures are not covered then. This is also what the other modes do.
+- **File data goes through worker processes** in privacy mode: MistARCs
+  starts itself again as 2 to 4 workers (cores minus one), each with its own
+  locked 6 MiB arena, within the usual 8 MB limit per process. They read,
+  hash, encrypt and erasure code what `put` sends, and decrypt and write what
+  `get` brings back; the main process only ever sees ciphertext. Workers get
+  their secrets through a pipe, load no plugins and open no connection.
+  `defaults.workers` sets their number (`0` = none, also in `db config`); in
+  the other modes they are off unless set. If no worker starts, privacy mode
+  says so and carries on in the main process. `get -o -` (to standard output)
+  decrypts in the main process.
 - **How much may be locked** is the system's limit, `ulimit -l`. A normal
   user usually gets 8 MB, enough for the secrets, not for the whole process.
   It can be raised in `/etc/security/limits.conf`, e.g.
   `youruser - memlock unlimited` (log in again), which needs root once.
 - **When it matters:** only on a system that swaps to a disk. If privacy mode
-  finds disk swap and a limit too small for full locking, it says so once
-  and names the ways out: raise the limit, use encrypted swap, or none.
+  finds disk swap, a limit too small for full locking and the workers
+  switched off, it says so once and names the ways out: raise the limit, use
+  encrypted swap, or none.
 - **Tails** swaps only into compressed RAM (zram), never to a disk, and
   forgets everything at shutdown; the 8 MB limit there does not leave
   anything on a disk. Raising the limit would need root, and root cannot use

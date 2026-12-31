@@ -118,6 +118,8 @@ struct Scheduler<'a> {
     head: usize,
     ready: BTreeMap<usize, Vec<u8>>,
     report: DownloadReport,
+    /// workers decrypt and write each segment at its place in this file
+    plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, std::path::PathBuf)>,
 }
 
 pub(crate) async fn run<W: AsyncWrite + Unpin>(
@@ -127,9 +129,11 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
     w: &mut W,
     progress: Option<ProgressFn>,
     down: &std::collections::HashSet<String>,
+    plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, std::path::PathBuf)>,
 ) -> Result<DownloadReport> {
     let started = Instant::now();
     let mut s = Scheduler::new(nodes, m, opt, down)?;
+    s.plain = plain;
     let mut hasher = blake3::Hasher::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -137,8 +141,11 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
     loop {
         // write finished segments in order
         while let Some(data) = s.ready.remove(&s.head) {
-            hasher.update(&data);
-            w.write_all(&data).await?;
+            // with workers the segment is in the file already
+            if s.plain.is_none() {
+                hasher.update(&data);
+                w.write_all(&data).await?;
+            }
             s.head += 1;
         }
         if let Some(p) = &progress {
@@ -165,7 +172,14 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
 
     s.js.abort_all();
     w.flush().await?;
-    ensure!(hasher.finalize().to_hex().as_str() == m.hash, "restored file checksum does not match");
+    let hash = match &s.plain {
+        Some((p, path)) => {
+            let (p, path) = (p.clone(), path.clone());
+            tokio::task::spawn_blocking(move || p.hash_file(&path)).await.context("checksum task failed")??
+        }
+        None => hasher.finalize().to_hex().to_string(),
+    };
+    ensure!(hash == m.hash, "restored file checksum does not match");
 
     for (name, nd) in s.report.nodes.iter_mut() {
         nd.bps = s.nodes.get(name).and_then(|n| n.down_bps());
@@ -264,6 +278,7 @@ impl<'a> Scheduler<'a> {
             next_task: 0,
             head: 0,
             ready: BTreeMap::new(),
+            plain: None,
             report,
         })
     }
@@ -474,12 +489,32 @@ impl<'a> Scheduler<'a> {
         let (k, n, ct_len) = (self.k, self.n, self.m.segments[seg].len as usize + TAG_LEN);
         let (dek, file_id, count, size) = (self.dek.clone(), self.m.file_id, self.total as u32, self.m.size);
         let index = seg as u32;
-        let data = tokio::task::spawn_blocking(move || {
-            let ct = decode_segment(&slots, k, n, ct_len)?;
-            decrypt_segment(&dek, file_id, index, count, size, &ct)
-        })
-        .await
-        .context("decoder task failed")??;
+        let data = match &self.plain {
+            // decoded and decrypted in a worker, written at its place there
+            Some((p, out)) => {
+                let job = crate::plain::DecodeJob {
+                    out: out.clone(),
+                    offset: self.m.segments[..seg].iter().map(|s| s.len as u64).sum(),
+                    ct_len,
+                    k,
+                    n,
+                    dek,
+                    file_id,
+                    index,
+                    count,
+                    size,
+                };
+                let p = p.clone();
+                tokio::task::spawn_blocking(move || p.decode_to(&job, slots)).await.context("decoder task failed")??;
+                Vec::new()
+            }
+            None => tokio::task::spawn_blocking(move || {
+                let ct = decode_segment(&slots, k, n, ct_len)?;
+                decrypt_segment(&dek, file_id, index, count, size, &ct)
+            })
+            .await
+            .context("decoder task failed")??,
+        };
         self.ready.insert(seg, data);
         Ok(())
     }

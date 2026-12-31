@@ -460,6 +460,9 @@ pub struct Engine {
     /// storages that may take fragments when one runs full during an upload,
     /// in the order to try; None = every other storage
     spares: Option<Vec<String>>,
+    /// who does the work on file plaintext (worker processes with locked
+    /// memory); None = this process
+    plain: Option<Arc<dyn crate::plain::PlainWork>>,
 }
 
 /// After this many requests that could not reach a node (each already
@@ -529,7 +532,7 @@ pub struct NodeStates {
 impl Engine {
     pub fn new(nodes: Vec<(String, Arc<dyn Backend>)>, catalog: Catalog, options: EngineOptions) -> Self {
         let map = nodes.into_iter().map(|(name, b)| (name.clone(), Arc::new(Node::new(name, b)))).collect();
-        Self { nodes: Arc::new(map), catalog, options, progress: None, keys: None, unreachable: Arc::default(), spares: None }
+        Self { nodes: Arc::new(map), catalog, options, progress: None, keys: None, unreachable: Arc::default(), spares: None, plain: None }
     }
 
     /// How many decoy containers an upload mixes in per storage (privacy
@@ -579,6 +582,13 @@ impl Engine {
     /// (in the order to try). Without it every other storage may.
     pub fn set_spares(&mut self, names: Vec<String>) {
         self.spares = Some(names);
+    }
+
+    /// Hands the work on file plaintext (reading, hashing, encrypting,
+    /// decrypting, writing) to `p`, e.g. worker processes with locked memory:
+    /// this process then never holds file plaintext.
+    pub fn set_plain_work(&mut self, p: Arc<dyn crate::plain::PlainWork>) {
+        self.plain = Some(p);
     }
 
     pub fn set_progress(&mut self, f: ProgressFn) {
@@ -872,7 +882,11 @@ impl Engine {
         }
         let nodes: Vec<Arc<Node>> = node_names.iter().map(|x| self.node(x)).collect::<Result<_>>()?;
 
-        let segment_size = self.effective_segment_size(&nodes, k);
+        let mut segment_size = self.effective_segment_size(&nodes, k);
+        if let Some(p) = &self.plain {
+            // a segment must fit into a worker's arena
+            segment_size = segment_size.min(p.max_segment()).max(MIN_SEGMENT_SIZE.min(p.max_segment()));
+        }
         // kept open for the whole upload; on Windows nobody may write to it meanwhile
         let file = Arc::new(open_for_upload(local)?);
         let size = file.metadata()?.len();
@@ -894,15 +908,24 @@ impl Engine {
 
         // the work plan: one pass over the file for a checksum per segment
         // (and of the whole file); every queue checks what it reads against it
-        let plan = {
-            let file = file.clone();
-            tokio::task::spawn_blocking(move || UploadPlan::make(&file, size, segment_size, segment_count)).await??
+        let plan = match &self.plain {
+            Some(p) => {
+                let (p, path) = (p.clone(), local.to_path_buf());
+                let plan = tokio::task::spawn_blocking(move || p.plan(&path, segment_size)).await??;
+                ensure!(plan.size == size && plan.segment_hashes.len() == segment_count as usize, "the file changed while it was read");
+                UploadPlan { segment_hashes: plan.segment_hashes.into_iter().map(blake3::Hash::from).collect(), file_hash: plan.file_hash }
+            }
+            None => {
+                let file = file.clone();
+                tokio::task::spawn_blocking(move || UploadPlan::make(&file, size, segment_size, segment_count)).await??
+            }
         };
         let file_hash = plan.file_hash.clone();
         // containers (privacy mode): a small file fills a partly used container
         self.seed_containers(&nodes, size, segment_size, segment_count, k);
         let live = Arc::new(UploadLive::new(self.progress.clone(), &nodes, segment_count, segment_size as u64, size));
-        let source = Arc::new(UploadSource::new(file, ctx.clone(), plan, segment_size, self.options.ram_budget));
+        let worker = self.plain.clone().map(|p| (p, local.to_path_buf()));
+        let source = Arc::new(UploadSource::new(file, ctx.clone(), plan, segment_size, self.options.ram_budget, worker));
 
         // one queue per storage, in segment order: no storage waits for another;
         // the encoded segments are shared in RAM as long as the budget allows
@@ -1064,8 +1087,18 @@ impl Engine {
         let mut f = tokio::fs::File::create(&part)
             .await
             .with_context(|| format!("cannot create {}", part.display()))?;
-        let result = self.restore(m, &mut f).await;
-        drop(f);
+        let result = match &self.plain {
+            // workers decrypt and write every segment at its place
+            Some(p) => {
+                drop(f);
+                self.restore_with(m, &mut tokio::io::sink(), Some((p.clone(), part.clone()))).await
+            }
+            None => {
+                let r = self.restore(m, &mut f).await;
+                drop(f);
+                r
+            }
+        };
         match result {
             Ok(r) => {
                 tokio::fs::rename(&part, out).await.context("cannot move restored file into place")?;
@@ -1082,9 +1115,13 @@ impl Engine {
     /// dynamic download scheduler. Needs no vault: the manifest carries the
     /// data key. The complete-file checksum is verified at the end.
     pub async fn restore<W: AsyncWrite + Unpin>(&self, m: &FileManifest, w: &mut W) -> Result<DownloadReport> {
+        self.restore_with(m, w, None).await
+    }
+
+    async fn restore_with<W: AsyncWrite + Unpin>(&self, m: &FileManifest, w: &mut W, plain: Option<(Arc<dyn crate::plain::PlainWork>, PathBuf)>) -> Result<DownloadReport> {
         // nodes known to be down are left out from the start
         let down: HashSet<String> = self.nodes.keys().filter(|n| self.unreachable.down(n).is_some()).cloned().collect();
-        let r = download::run(self.nodes.clone(), m, &self.options, w, self.progress.clone(), &down).await;
+        let r = download::run(self.nodes.clone(), m, &self.options, w, self.progress.clone(), &down, plain).await;
         if let Ok(report) = &r {
             for (name, nd) in &report.nodes {
                 if nd.fragments > 0 {
@@ -1785,6 +1822,8 @@ struct UploadSource {
     plan: UploadPlan,
     segment_size: usize,
     budget: usize,
+    /// the worker pool and the file's path, if workers do the plaintext work
+    plain: Option<(Arc<dyn crate::plain::PlainWork>, PathBuf)>,
     cache: std::sync::Mutex<SourceCache>,
 }
 
@@ -1801,9 +1840,9 @@ struct CacheSlot {
 }
 
 impl UploadSource {
-    fn new(file: Arc<std::fs::File>, ctx: Arc<FileCtx>, plan: UploadPlan, segment_size: usize, budget: usize) -> Self {
+    fn new(file: Arc<std::fs::File>, ctx: Arc<FileCtx>, plan: UploadPlan, segment_size: usize, budget: usize, plain: Option<(Arc<dyn crate::plain::PlainWork>, PathBuf)>) -> Self {
         let left = vec![ctx.n; ctx.segment_count as usize];
-        Self { file, ctx, plan, segment_size, budget, cache: std::sync::Mutex::new(SourceCache { slots: BTreeMap::new(), bytes: 0, left }) }
+        Self { file, ctx, plan, segment_size, budget, plain, cache: std::sync::Mutex::new(SourceCache { slots: BTreeMap::new(), bytes: 0, left }) }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, SourceCache> {
@@ -1852,9 +1891,27 @@ impl UploadSource {
         true
     }
 
-    /// Reads a segment, checks it against the plan, encrypts and encodes it.
+    /// Reads a segment, checks it against the plan, encrypts and encodes it
+    /// (in a worker, if there are workers: only ciphertext comes back).
     fn encode(&self, index: u32) -> Result<Encoded> {
         let (offset, len) = segment_span(index, self.segment_size, self.ctx.file_size);
+        if let Some((p, path)) = &self.plain {
+            let c = &self.ctx;
+            let job = crate::plain::EncodeJob {
+                path: path.clone(),
+                offset,
+                len,
+                hash: *self.plan.segment_hashes[index as usize].as_bytes(),
+                dek: c.dek.clone(),
+                file_id: c.file_id,
+                index,
+                count: c.segment_count,
+                size: c.file_size,
+                k: c.k,
+                n: c.n,
+            };
+            return Ok(Encoded { segment_len: len, shards: p.encode(&job)? });
+        }
         let mut data = vec![0u8; len];
         read_at(&self.file, offset, &mut data).context("read error")?;
         ensure!(blake3::hash(&data) == self.plan.segment_hashes[index as usize], "the file changed during the upload (segment {index})");
@@ -2775,6 +2832,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plaintext_work_handed_out_gives_the_same_file_back() {
+        let stores: Vec<Arc<Store>> = (0..3).map(|_| Store::new(0, 4)).collect();
+        let nodes: Vec<(String, Arc<dyn Backend>)> = stores.iter().enumerate().map(|(i, s)| (format!("n{i}"), s.clone() as Arc<dyn Backend>)).collect();
+        // segments larger than the buffer are cut down to it
+        let options = EngineOptions { segment_size: 256 * 1024, probe_min_segments: 1000, ..Default::default() };
+        let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+        e.set_keys(Arc::new(Keys::from_master(random_key())));
+        e.set_plain_work(Arc::new(crate::plain::InProcess { buffer: 64 * 1024 }));
+        let names: Vec<String> = vec!["n0".into(), "n1".into(), "n2".into()];
+        for size in [0usize, 1, 64 * 1024, 300 * 1024 + 17] {
+            let (path, data) = temp_file(&format!("plain{size}"), size);
+            let (m, _) = e.put_file(&path, &format!("/p{size}"), &names, 2, false).await.unwrap();
+            assert!(m.segments.iter().all(|s| s.len as usize <= 64 * 1024), "segments fit the buffer");
+            let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+            e.get_file(&format!("/p{size}"), &out).await.unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), data, "{size} bytes back byte-identical");
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[tokio::test]
     async fn reserve_containers_are_never_removed_and_belong_to_the_vault() {
         use crate::container::ContainerBackend;
         let stores: Vec<Arc<Store>> = (0..2).map(|_| Store::new(0, 4)).collect();
@@ -3126,7 +3204,7 @@ mod tests {
             wrapped_dek: [0; WRAPPED_KEY_LEN],
             header_key: random_key(),
         });
-        let source = UploadSource::new(Arc::new(std::fs::File::open(&path).unwrap()), ctx, plan, 1000, 1 << 20);
+        let source = UploadSource::new(Arc::new(std::fs::File::open(&path).unwrap()), ctx, plan, 1000, 1 << 20, None);
         assert!(source.encode(0).is_ok());
         assert!(format!("{:#}", source.encode(1).err().unwrap()).contains("changed during the upload"));
         drop(source);

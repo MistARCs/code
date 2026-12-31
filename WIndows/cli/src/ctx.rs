@@ -75,6 +75,8 @@ pub(crate) struct Ctx {
     pub(crate) stick_db_cache: std::sync::OnceLock<Option<RemoteDb>>,
     /// config.toml with the stick file's settings over it (see `cfg`)
     pub(crate) effective: std::sync::OnceLock<Config>,
+    /// worker processes for file plaintext, started once (see `workers`)
+    pub(crate) worker_pool: std::sync::OnceLock<Option<Arc<dyn mistarcs_core::plain::PlainWork>>>,
 }
 
 /// Privacy mode with a stick file, but no database on it.
@@ -1150,6 +1152,9 @@ impl Ctx {
             options.slow_factor = f.max(1.0);
         }
         let mut engine = Engine::new(nodes, catalog, options);
+        if let Some(pool) = self.workers() {
+            engine.set_plain_work(pool);
+        }
         // nodes found down a short while ago are not asked; older ones are tried again
         let now = mistarcs_core::vfs::now_unix();
         let down: Vec<(String, String)> = engine
@@ -1168,6 +1173,39 @@ impl Ctx {
             engine.set_progress(crate::live::printer());
         }
         Ok(engine)
+    }
+
+    /// The worker processes for file plaintext (privacy mode by default,
+    /// `defaults.workers` elsewhere), started once per run. None when there
+    /// are to be none, or when none starts: privacy mode then carries on in
+    /// this process, with a note.
+    pub(crate) fn workers(&self) -> Option<Arc<dyn mistarcs_core::plain::PlainWork>> {
+        let count = match self.cfg().defaults.workers {
+            Some(n) => n,
+            None if self.mode == Mode::Privacy => crate::worker::default_count(),
+            None => 0,
+        };
+        if count == 0 {
+            return None;
+        }
+        let pool = self.worker_pool.get_or_init(|| {
+            let started = crate::worker::WorkerPool::new(count).and_then(|p| p.check().map(|locked| (p, locked)));
+            match started {
+                Ok((pool, locked)) => {
+                    if !locked && !self.quiet && !self.json {
+                        eprintln!("note: the workers' memory could not be locked (the system's limit for locked memory): file data may reach swap");
+                    }
+                    Some(Arc::new(pool) as Arc<dyn mistarcs_core::plain::PlainWork>)
+                }
+                Err(e) => {
+                    if !self.quiet && !self.json {
+                        eprintln!("note: no worker process could be started ({e:#}): file data is handled in this process and may reach swap");
+                    }
+                    None
+                }
+            }
+        });
+        pool.clone()
     }
 
     /// Nodes left out because they are down.
