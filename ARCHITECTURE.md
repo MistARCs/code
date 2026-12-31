@@ -572,8 +572,8 @@ speed on fast connections, and the keys and the database are locked anyway.
 ### Measured
 
 On a 28-core machine against storage in RAM (256 MiB, k=3 of 5, release
-build): in the main process 635 MB/s up and 357 MB/s down; with 3 or 4
-workers about 420 MB/s up and 240 MB/s down (pipes and the extra checksum
+build): in the main process 635 MiB/s up and 357 MiB/s down; with 3 or 4
+workers about 420 MiB/s up and 240 MiB/s down (pipes and the extra checksum
 pass over the restored file). Far above Tor and most connections, where the
 network sets the pace. Still to measure: a 4 to 8 core computer, and Tor.
 

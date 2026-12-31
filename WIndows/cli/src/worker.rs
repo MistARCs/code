@@ -597,7 +597,7 @@ mod tests {
             let down = t.elapsed();
             let _ = std::fs::remove_file(&out);
             let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
-            println!("{cores} cores, {workers} workers: up {:.0} MB/s, down {:.0} MB/s", mbs(up), mbs(down));
+            println!("{cores} cores, {workers} workers: up {:.0} MiB/s, down {:.0} MiB/s", mbs(up), mbs(down));
         }
         let _ = std::fs::remove_file(&path);
     }
