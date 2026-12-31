@@ -543,8 +543,8 @@ keeps a queue per worker and as many jobs in flight as there are workers.
 - A worker that dies or answers wrongly is restarted and its job repeated;
   repeated failure ends the transfer like a storage error today.
 - Without workers (none could be started, or the arena cannot be locked)
-  privacy mode says so once; whether it then refuses or works in the main
-  process as today is an open question.
+  privacy mode says so once and works in the main process as today (decided:
+  carry on with a note rather than refuse).
 
 ### Outside privacy mode
 
@@ -563,7 +563,6 @@ speed on fast connections, and the keys and the database are locked anyway.
 
 ### Open questions
 
-- Without workers in privacy mode: refuse, or fall back with a note?
 - Should the database text, too, be kept in a worker (it is locked already)?
 - Windows: `VirtualLock` is bound to the working set; raise it with
   `SetProcessWorkingSetSize` in each worker.
