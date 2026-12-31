@@ -348,7 +348,9 @@ impl Ctx {
             Some(l) => l.clone(),
             None => self.factor_answer(self.db_factor()?)?.locator(self.password()?.as_bytes())?,
         };
-        Ok(self.locator_cache.get_or_init(|| l))
+        let l = self.locator_cache.get_or_init(|| l);
+        crate::memguard::lock(l);
+        Ok(l)
     }
 
     /// The settings in effect: config.toml, and with a stick the settings the
@@ -396,7 +398,12 @@ impl Ctx {
         {
             eprintln!("note: {n}");
         }
-        Ok(self.stick_cache.get_or_init(|| file))
+        let file = self.stick_cache.get_or_init(|| file);
+        // the decrypted database (catalog, account secrets) stays out of swap
+        if let Some(db) = &file.database {
+            crate::memguard::lock_bytes(db.as_ptr(), db.capacity());
+        }
+        Ok(file)
     }
 
     /// The database on the stick, if it is there (privacy mode).
@@ -453,6 +460,7 @@ impl Ctx {
         extra: &[(String, String)],
     ) -> Result<(mistarcs_core::crypto::SecretKey, config::StickFile)> {
         let decoy_key = mistarcs_core::crypto::unhex_key(decoy_key_hex)?;
+        crate::memguard::lock(&decoy_key);
         let (mut decoy, _) = config::load_stick(path, &decoy_key, config::PRIVATE_NODE_FILE_AAD).context("the decoy's slot of the stick file does not open")?;
         decoy.nodes = real.nodes.clone();
         decoy.settings = real.settings.clone();
@@ -518,6 +526,7 @@ impl Ctx {
     pub(crate) fn password(&self) -> Result<&Zeroizing<String>> {
         if self.password.get().is_none() {
             let pw = read_password("Master password: ")?;
+            crate::memguard::lock_bytes(pw.as_ptr(), pw.capacity());
             let _ = self.password.set(pw);
         }
         Ok(self.password.get().expect("set above"))
@@ -545,6 +554,8 @@ impl Ctx {
             let vault = VaultFile::load(&self.vault_path())?;
             Arc::new(vault.unlock(self.password()?.as_bytes())?)
         };
+        // kept out of swap
+        crate::memguard::lock(&*keys);
         let _ = self.keys.set(keys.clone());
         Ok(keys)
     }

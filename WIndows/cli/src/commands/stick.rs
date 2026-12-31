@@ -85,6 +85,7 @@ async fn new(ctx: &Ctx) -> Result<u8> {
     }
     let decoy = ask_decoy(ctx)?;
     let keys = Arc::new(mistarcs_core::crypto::Keys::from_master(mistarcs_core::crypto::random_key()));
+    crate::memguard::lock(&*keys);
     let _ = ctx.keys.set(keys.clone());
     let path = stick_path(ctx)?;
     let Some(decoy_key) = decoy else {
@@ -128,6 +129,7 @@ fn ask_decoy(ctx: &Ctx) -> Result<Option<mistarcs_core::crypto::SecretKey>> {
     let password = read_new_secret("decoy password", DECOY_PASSWORD_ENV)?;
     let codeword = read_new_secret("decoy codeword", DECOY_CODEWORD_ENV)?;
     let key = mistarcs_core::remote_db::DbLocator::derive(password.as_bytes(), &codeword)?.node_file_key();
+    crate::memguard::lock(&key);
     ensure!(key.as_ref() != ctx.locator()?.node_file_key().as_ref(), "the decoy needs a password or codeword different from your own");
     Ok(Some(key))
 }
