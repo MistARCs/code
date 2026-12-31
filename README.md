@@ -99,6 +99,26 @@ cargo test --workspace
 
 The binary is `target\release\mistarcs.exe`.
 
+## Debian package and APT repository (alpha test channel)
+
+`packaging/deb/build-deb.sh` builds `mistarcs_<version>_amd64.deb`: the
+static program (`/usr/bin/mistarcs`, runs on Debian, Ubuntu and Tails) and
+the official plugins as WASM (`/usr/lib/mistarcs/plugins/`, an official
+plugin folder the program already searches). Needs Rust with the targets
+`x86_64-unknown-linux-musl`, `wasm32-unknown-unknown` and `wasm32-wasip1`,
+`musl-tools`, `clang` (for the SFTP plugin) and `dpkg-deb`.
+
+`packaging/deb/publish.sh <checkout of MistARCs/apt> <package.deb>` puts the
+package into the repository, writes the index and signs it (`InRelease`,
+`Release.gpg`) with the repository's key on this machine; the private key
+never goes to GitHub. Then commit and push the checkout: GitHub Pages serves
+it at `https://mistarcs.github.io/apt`. How to add the source:
+[MistARCs/apt](https://github.com/MistARCs/apt).
+
+In Tails the source must be a real entry under `/etc/apt/sources.list.d`:
+Tails' Additional Software checks every installation against the system's
+package lists, so a source given only on the command line fails there.
+
 ## Quick start
 
 ```powershell
