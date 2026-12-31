@@ -581,6 +581,22 @@ mistarcs db copy <path>      # a copy of the stick file, e.g. on a second stick
 mistarcs db config           # the settings the stick file keeps (see below)
 ```
 
+**Decoy vault.** `db new` offers a decoy database: a password and codeword
+of its own open a complete, harmless database on the same stick, for the
+case that somebody forces you to give up a password. Put believable files
+into it (start with the decoy password and codeword). Every stick file has
+two slots of equal size, also without a decoy, so the file does not show
+whether a second database exists. Your own database keeps the decoy in step:
+the same accounts and settings, and every container of your data recorded
+in the decoy as its **reserve**: decoy containers that MistARCs never
+removes on its own. Under the decoy password every command behaves as
+usual and says what it does: `orphans` finds nothing foreign, `defrag` packs
+only the decoy's own containers, uploads add to the reserve instead of
+replacing it. What it cannot hide: somebody who makes you delete under the
+decoy password deletes your data with it, and somebody with several copies
+of the stick file over time can see that a decoy session changes only one
+half. For scripts: `MISTARCS_DECOY_PASSWORD`, `MISTARCS_DECOY_CODEWORD`.
+
 **Settings in the stick file.** The settings privacy mode needs lie in the
 encrypted stick file, not in `config.toml` where they would be plain text and
 name your accounts: `[db] nodes / n / k`, `[defaults]` (n, k, nodes,

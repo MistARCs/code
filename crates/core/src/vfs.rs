@@ -393,6 +393,11 @@ pub struct Tree {
     /// decoy containers (privacy mode), per node: container -> hint
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chaff: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// reserve containers (a decoy vault), per node: decoy containers that
+    /// MistARCs never removes on its own; the real database records its own
+    /// containers here in the decoy
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reserve: BTreeMap<String, BTreeMap<String, Option<String>>>,
     /// entries per content, rebuilt on load
     #[serde(skip)]
     refs: HashMap<Uuid, u32>,
@@ -554,6 +559,42 @@ impl Tree {
     /// The decoy containers per node (container -> hint).
     pub fn chaff(&self) -> &BTreeMap<String, BTreeMap<String, Option<String>>> {
         &self.chaff
+    }
+
+    /// The reserve containers per node (container -> hint): decoy containers
+    /// that are never trimmed, packed, checked or deleted on their own.
+    pub fn reserve(&self) -> &BTreeMap<String, BTreeMap<String, Option<String>>> {
+        &self.reserve
+    }
+
+    /// Replaces the reserve (the real database keeps a decoy's reserve equal
+    /// to what it uses itself).
+    pub fn set_reserve(&mut self, reserve: BTreeMap<String, BTreeMap<String, Option<String>>>) {
+        self.reserve = reserve.into_iter().filter(|(_, c)| !c.is_empty()).collect();
+    }
+
+    /// Every object this catalog keeps on the storages, per node (container
+    /// or plain locator -> hint): data, decoy and reserve containers, and
+    /// what waits in the deletion queue.
+    pub fn objects(&self) -> BTreeMap<String, BTreeMap<String, Option<String>>> {
+        let mut all: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+        for content in self.contents.values() {
+            for seg in &content.segments {
+                for sh in &seg.shards {
+                    let object = crate::container::container_of(&sh.locator).unwrap_or(&sh.locator);
+                    all.entry(sh.node.clone()).or_default().entry(object.to_string()).or_insert_with(|| sh.hint.clone());
+                }
+            }
+        }
+        for map in [&self.chaff, &self.reserve] {
+            for (node, objects) in map {
+                all.entry(node.clone()).or_default().extend(objects.iter().map(|(o, h)| (o.clone(), h.clone())));
+            }
+        }
+        for (node, queued) in &self.pending {
+            all.entry(node.clone()).or_default().extend(queued.iter().map(|(o, p)| (o.clone(), p.hint.clone())));
+        }
+        all
     }
 
     /// Records a decoy container.

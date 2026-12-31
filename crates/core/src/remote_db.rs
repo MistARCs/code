@@ -168,6 +168,10 @@ pub struct RemoteDb {
     /// privacy mode: the stick file's settings (TOML), carried with the nodes
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
+    /// privacy mode: the stick key (hex) of this database's decoy, so the
+    /// real database can keep the decoy in step; a decoy knows nothing of it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy: Option<String>,
     /// what the conversion from version 1 had to change
     #[serde(skip)]
     pub notes: Vec<String>,
@@ -184,6 +188,7 @@ impl RemoteDb {
             tree,
             nodes: BTreeMap::new(),
             settings: None,
+            decoy: None,
             notes: Vec::new(),
         }
     }

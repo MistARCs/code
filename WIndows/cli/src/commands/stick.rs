@@ -4,6 +4,10 @@
 
 use crate::*;
 
+/// The decoy's password and codeword at `db new`, for scripts.
+const DECOY_PASSWORD_ENV: &str = "MISTARCS_DECOY_PASSWORD";
+const DECOY_CODEWORD_ENV: &str = "MISTARCS_DECOY_CODEWORD";
+
 /// Said when a database is created on the stick: there is no other copy.
 const DEAD_MAN: &str = "The database is kept only on this stick. Without the stick, the master password and the \
      second factor nobody can restore your files, not even you. For a way back keep a copy on a second stick \
@@ -79,13 +83,55 @@ async fn new(ctx: &Ctx) -> Result<u8> {
             bail!("nothing created");
         }
     }
+    let decoy = ask_decoy(ctx)?;
     let keys = Arc::new(mistarcs_core::crypto::Keys::from_master(mistarcs_core::crypto::random_key()));
     crate::memguard::lock(&*keys);
-    let _ = ctx.keys.set(keys);
-    let generation = ctx.write_stick_db(&mistarcs_core::Tree::default())?;
+    let _ = ctx.keys.set(keys.clone());
     let path = stick_path(ctx)?;
-    ctx.out(json!({ "created": true, "generation": generation, "stick": path }), || format!("new database created on the stick ({}): empty", path.display()));
+    let Some(decoy_key) = decoy else {
+        let generation = ctx.write_stick_db(&mistarcs_core::Tree::default())?;
+        ctx.out(json!({ "created": true, "generation": generation, "stick": path, "decoy": false }), || format!("new database created on the stick ({}): empty", path.display()));
+        return Ok(0);
+    };
+    // both at once: the real database knows the decoy's key, the decoy knows nothing
+    let key = ctx.locator()?.node_file_key();
+    let (mut real, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
+    let mut real_db = RemoteDb::new(keys.master(), mistarcs_core::Tree::default(), 1);
+    real_db.decoy = Some(mistarcs_core::crypto::hex(decoy_key.as_ref()));
+    real.database = Some(Zeroizing::new(real_db.to_json()?));
+    let decoy_db = RemoteDb::new(&mistarcs_core::crypto::random_key(), mistarcs_core::Tree::default(), 1);
+    let decoy_file = config::StickFile { nodes: real.nodes.clone(), settings: real.settings.clone(), database: Some(Zeroizing::new(decoy_db.to_json()?)), place: None };
+    config::save_stick_pair(path, config::PRIVATE_NODE_FILE_AAD, (&key, &real), (&decoy_key, &decoy_file))?;
+    ctx.out(json!({ "created": true, "generation": 1, "stick": path, "decoy": true }), || {
+        format!(
+            "new database created on the stick ({}): empty, with a decoy\n\
+             put believable files into the decoy: start with the decoy password and codeword, then put them there; \
+             your own database keeps the decoy in step (accounts, settings, and your data counted as its reserve)",
+            path.display()
+        )
+    });
     Ok(0)
+}
+
+/// Asked at `db new`: a decoy database too? Its stick key, if so.
+fn ask_decoy(ctx: &Ctx) -> Result<Option<mistarcs_core::crypto::SecretKey>> {
+    let scripted = mistarcs_backends::secrets::var(DECOY_PASSWORD_ENV).is_some();
+    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !ctx.json;
+    if !scripted
+        && !(terminal
+            && crate::accounts::confirm(
+                "Create a decoy database as well? It opens with a password and codeword of its own and shows only what you put there",
+                false,
+            )?)
+    {
+        return Ok(None);
+    }
+    let password = read_new_secret("decoy password", DECOY_PASSWORD_ENV)?;
+    let codeword = read_new_secret("decoy codeword", DECOY_CODEWORD_ENV)?;
+    let key = mistarcs_core::remote_db::DbLocator::derive(password.as_bytes(), &codeword)?.node_file_key();
+    crate::memguard::lock(&key);
+    ensure!(key.as_ref() != ctx.locator()?.node_file_key().as_ref(), "the decoy needs a password or codeword different from your own");
+    Ok(Some(key))
 }
 
 async fn store(ctx: &Ctx) -> Result<u8> {
@@ -135,7 +181,14 @@ async fn store(ctx: &Ctx) -> Result<u8> {
     let key = ctx.locator()?.node_file_key();
     let (mut file, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
     file.database = None;
-    config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+    match &db.decoy {
+        // the decoy counts the stored database's fragments as its reserve too
+        Some(hex) => {
+            let (decoy_key, decoy) = ctx.decoy_in_step(path, hex, &file, &db.tree, &written.objects)?;
+            config::save_stick_pair(path, config::PRIVATE_NODE_FILE_AAD, (&key, &file), (&decoy_key, &decoy))?;
+        }
+        None => config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?,
+    }
     let nodes: Vec<&str> = written.objects.iter().map(|(n, _)| n.as_str()).collect();
     ctx.out(json!({ "stored": true, "generation": db.generation, "nodes": nodes, "old_fragments_not_deleted": failed }), || {
         let mut s = format!(
@@ -216,7 +269,13 @@ async fn fetch(ctx: &Ctx) -> Result<u8> {
         }
     }
     file.database = Some(Zeroizing::new(db.to_json()?));
-    config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+    match &db.decoy {
+        Some(hex) => {
+            let (decoy_key, decoy) = ctx.decoy_in_step(path, hex, &file, &db.tree, &[])?;
+            config::save_stick_pair(path, config::PRIVATE_NODE_FILE_AAD, (&key, &file), (&decoy_key, &decoy))?;
+        }
+        None => config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?,
+    }
     // on the stick and read back: now the storages let go of it
     let failed = delete_found(&l, &all).await;
     if !ctx.json {
