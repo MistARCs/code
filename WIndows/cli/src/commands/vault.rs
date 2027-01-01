@@ -67,6 +67,14 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, home: PathBuf, config_path: PathBuf
                 }
                 return Ok(0);
             }
+            // remote mode: the node file opened, so password and second factor
+            // are right, even though no database exists yet
+            if ctx.remote && !ctx.stick() && ctx.nodes_file.is_some() && ctx.remote_state().await?.located.is_none() {
+                if !ctx.quiet && !ctx.json {
+                    eprintln!("node file unlocked; {}", crate::commands::nodes::no_database_note(ctx));
+                }
+                return Ok(0);
+            }
             ctx.keys()?;
             let catalog = ctx.catalog()?;
             if !ctx.quiet && !ctx.json {
