@@ -910,8 +910,7 @@ impl Engine {
         // (and of the whole file); every queue checks what it reads against it
         let plan = match &self.plain {
             Some(p) => {
-                let (p, path) = (p.clone(), local.to_path_buf());
-                let plan = tokio::task::spawn_blocking(move || p.plan(&path, segment_size)).await??;
+                let plan = plan_with(p.clone(), local.to_path_buf(), segment_size, segment_count).await?;
                 ensure!(plan.size == size && plan.segment_hashes.len() == segment_count as usize, "the file changed while it was read");
                 UploadPlan { segment_hashes: plan.segment_hashes.into_iter().map(blake3::Hash::from).collect(), file_hash: plan.file_hash }
             }
@@ -1849,8 +1848,45 @@ impl UploadSource {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The encoded segment: from RAM, or read, checked and encoded now.
+    /// The encoded segment: from RAM, or read, checked and encoded now. With
+    /// workers the next segments are started too, one per free worker, so
+    /// they work side by side instead of one after the other.
     async fn segment(self: &Arc<Self>, index: u32) -> Result<Arc<Encoded>> {
+        self.read_ahead(index);
+        self.fill(index).await
+    }
+
+    /// Starts encoding the segments after `index` in the background, as many
+    /// as there are workers and the RAM budget allows.
+    fn read_ahead(self: &Arc<Self>, index: u32) {
+        let Some((p, _)) = &self.plain else { return };
+        let lanes = p.lanes() as u32;
+        if lanes <= 1 {
+            return;
+        }
+        let per_segment = self.segment_size * self.ctx.n / self.ctx.k.max(1);
+        let ahead: Vec<u32> = {
+            let c = self.cache();
+            let mut planned = c.bytes;
+            let end = index.saturating_add(lanes).min(self.ctx.segment_count);
+            ((index + 1)..end)
+                .filter(|j| !c.slots.contains_key(j) && c.left[*j as usize] > 0)
+                .take_while(|_| {
+                    planned += per_segment;
+                    planned <= self.budget
+                })
+                .collect()
+        };
+        for j in ahead {
+            let me = self.clone();
+            // an error shows when a storage asks for the segment itself
+            tokio::spawn(async move {
+                let _ = me.fill(j).await;
+            });
+        }
+    }
+
+    async fn fill(self: &Arc<Self>, index: u32) -> Result<Arc<Encoded>> {
         let cell = self.cache().slots.entry(index).or_insert_with(|| CacheSlot { cell: Arc::new(tokio::sync::OnceCell::new()), bytes: 0 }).cell.clone();
         let mut made = false;
         let encoded = cell
@@ -1920,6 +1956,31 @@ impl UploadSource {
         let ct = encrypt_segment(&c.dek, c.file_id, index, c.segment_count, c.file_size, &data)?;
         Ok(Encoded { segment_len: len, shards: encode_segment(&ct, c.k, c.n)? })
     }
+}
+
+/// The work plan through the plaintext workers: the file read in parts side
+/// by side, one part per worker, when the file hash can be put together from
+/// segment pieces; otherwise one worker reads it all.
+async fn plan_with(p: Arc<dyn crate::plain::PlainWork>, path: PathBuf, segment_size: usize, segment_count: u32) -> Result<crate::plain::Plan> {
+    let lanes = p.lanes().max(1) as u32;
+    if lanes == 1 || segment_count < 2 * lanes || !crate::plain::pieces_fit(segment_size as u64) {
+        return tokio::task::spawn_blocking(move || p.plan(&path, segment_size)).await?;
+    }
+    let per = segment_count.div_ceil(lanes);
+    let mut parts = tokio::task::JoinSet::new();
+    for (n, first) in (0..segment_count).step_by(per as usize).enumerate() {
+        let (p, path) = (p.clone(), path.clone());
+        parts.spawn_blocking(move || p.plan_part(&path, segment_size, first, per.min(segment_count - first)).map(|r| (n, r)));
+    }
+    let mut got = Vec::new();
+    while let Some(part) = parts.join_next().await {
+        got.push(part??);
+    }
+    got.sort_by_key(|(n, _)| *n);
+    let sizes: HashSet<u64> = got.iter().map(|(_, (size, _))| *size).collect();
+    ensure!(sizes.len() == 1, "the file changed while it was read");
+    let size = got[0].1.0;
+    Ok(crate::plain::plan_from_parts(size, got.into_iter().map(|(_, (_, part))| part).collect()))
 }
 
 /// A fragment stored on its node.

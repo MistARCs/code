@@ -100,6 +100,9 @@ struct NodeLive {
 }
 
 type TaskResult = (u64, usize, usize, String, Result<Bytes>);
+/// A decoded segment: its plaintext (empty when a worker wrote it into the
+/// file) and, from a worker, its piece of the file hash.
+type Decoded = (usize, Result<(Vec<u8>, Option<[u8; 32]>)>);
 
 struct Scheduler<'a> {
     nodes: NodeMap,
@@ -120,6 +123,10 @@ struct Scheduler<'a> {
     report: DownloadReport,
     /// workers decrypt and write each segment at its place in this file
     plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, std::path::PathBuf)>,
+    /// with workers: each segment's piece of the file hash
+    pieces: BTreeMap<usize, [u8; 32]>,
+    /// segments being decoded, several at once (one per worker)
+    decoding: JoinSet<Decoded>,
 }
 
 pub(crate) async fn run<W: AsyncWrite + Unpin>(
@@ -156,7 +163,7 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
         }
 
         s.assign(false, None);
-        if s.js.is_empty() && s.assign(true, None) == 0 {
+        if s.js.is_empty() && s.decoding.is_empty() && s.assign(true, None) == 0 {
             bail!(s.stuck_error());
         }
 
@@ -166,13 +173,27 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
                 Err(e) if e.is_cancelled() => {}
                 Err(e) => bail!("download task failed: {e}"),
             },
+            Some(joined) = s.decoding.join_next() => {
+                let (seg, decoded) = joined.context("decoder task failed")?;
+                let (data, piece) = decoded?;
+                if let Some(piece) = piece {
+                    s.pieces.insert(seg, piece);
+                }
+                s.ready.insert(seg, data);
+            }
             _ = tick.tick() => s.on_tick(),
         }
     }
 
     s.js.abort_all();
+    s.decoding.abort_all();
     w.flush().await?;
     let hash = match &s.plain {
+        // put together from the segments' pieces: nobody reads the file again
+        Some(_) if s.pieces_complete() => {
+            let pieces: Vec<[u8; 32]> = s.pieces.values().copied().collect();
+            crate::plain::file_hash_from(&pieces)
+        }
         Some((p, path)) => {
             let (p, path) = (p.clone(), path.clone());
             tokio::task::spawn_blocking(move || p.hash_file(&path)).await.context("checksum task failed")??
@@ -279,6 +300,8 @@ impl<'a> Scheduler<'a> {
             head: 0,
             ready: BTreeMap::new(),
             plain: None,
+            pieces: BTreeMap::new(),
+            decoding: JoinSet::new(),
             report,
         })
     }
@@ -489,7 +512,7 @@ impl<'a> Scheduler<'a> {
         let (k, n, ct_len) = (self.k, self.n, self.m.segments[seg].len as usize + TAG_LEN);
         let (dek, file_id, count, size) = (self.dek.clone(), self.m.file_id, self.total as u32, self.m.size);
         let index = seg as u32;
-        let data = match &self.plain {
+        let decoded = match &self.plain {
             // decoded and decrypted in a worker, written at its place there
             Some((p, out)) => {
                 let job = crate::plain::DecodeJob {
@@ -505,18 +528,27 @@ impl<'a> Scheduler<'a> {
                     size,
                 };
                 let p = p.clone();
-                tokio::task::spawn_blocking(move || p.decode_to(&job, slots)).await.context("decoder task failed")??;
-                Vec::new()
+                tokio::task::spawn_blocking(move || p.decode_to(&job, slots).map(|piece| (Vec::new(), Some(piece))))
             }
             None => tokio::task::spawn_blocking(move || {
                 let ct = decode_segment(&slots, k, n, ct_len)?;
-                decrypt_segment(&dek, file_id, index, count, size, &ct)
-            })
-            .await
-            .context("decoder task failed")??,
+                decrypt_segment(&dek, file_id, index, count, size, &ct).map(|data| (data, None))
+            }),
         };
-        self.ready.insert(seg, data);
+        // decoded while the next fragments arrive: the loop collects it
+        self.decoding.spawn(async move { (seg, decoded.await.unwrap_or_else(|e| Err(anyhow::anyhow!("decoder task failed: {e}")))) });
         Ok(())
+    }
+
+    /// Whether the file hash can be put together from the segments' pieces:
+    /// one from every segment, and every segment but the last of one size
+    /// that fits (a power of two of at least 1 KiB).
+    fn pieces_complete(&self) -> bool {
+        let segs = &self.m.segments;
+        let Some(first) = segs.first() else { return false };
+        self.pieces.len() == segs.len()
+            && (segs.len() == 1 || crate::plain::pieces_fit(first.len as u64))
+            && segs[..segs.len() - 1].iter().all(|s| s.len == first.len)
     }
 
     /// Periodic check: hedge slow requests near the write position and help

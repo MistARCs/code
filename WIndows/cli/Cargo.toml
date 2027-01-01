@@ -37,7 +37,7 @@ rustyline = { version = "19.0.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # cursor control for the live transfer table in the Windows console; keys
 # kept out of the page file (VirtualLock)
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Memory", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Memory", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
 # keys kept out of swap (mlock), no core dumps (setrlimit, prctl)

@@ -560,9 +560,17 @@ own 8 MB.
 
 | job | in the worker | back to the main process |
 |---|---|---|
-| plan | read a piece of the file into the arena, hash it | the hash |
+| plan | read a part of the file (a run of segments) into the arena, hash every segment | per segment its hash and its piece of the file hash |
 | encrypt | read the piece, check its hash, encrypt it in the arena, erasure code the ciphertext | the fragments (ciphertext only) |
-| decrypt | take the fragments, decode, decrypt in the arena, write the plaintext to the output file at its offset | done, or the error |
+| decrypt | take the fragments, decode, decrypt in the arena, write the plaintext to the output file at its offset, hash it | the segment's piece of the file hash |
+
+- **The file hash from pieces:** BLAKE3 is a tree hash. When every segment
+  but the last has the same size, a power of two of at least 1 KiB (the
+  default 4 MiB is), each segment's subtree hash ("chaining value") can be
+  computed alone and the pieces merged into the hash of the whole file
+  (`blake3::hazmat`). So the plan is read in parts by all workers side by
+  side, and a download needs no second pass over the restored file; other
+  segment sizes fall back to one worker reading it all.
 
 - Pieces are written at their offset (positional writes), so downloads no
   longer keep finished segments in memory to write them in order.
@@ -578,9 +586,20 @@ own 8 MB.
 Length-prefixed binary messages over the worker's stdin/stdout, a version
 handshake first (worker and main process are the same binary, but a stale
 worker must be refused). One job at a time per worker; a job waits for a
-free worker, so as many jobs are in flight as there are workers. Besides
-plan, encrypt and decrypt there is a hash job: with workers, the checksum of
-a restored file is computed over the written file in a worker. Workers start
+free worker, so as many jobs are in flight as there are workers.
+
+- **Shared memory for fragments:** the main process gives every worker a
+  shared memory region (32 MiB, a random name; on Unix the name is removed
+  once the worker has it). The fragments of a segment, ciphertext only, go
+  through it instead of the pipe; the pipe carries the job and its lengths
+  and says when a side may read. A job that does not fit, or a worker that
+  cannot map the region, uses the pipe as before.
+- **Side by side:** a download decodes several segments at once (it used to
+  wait for each decode before it took the next fragments), and an upload
+  starts the next segments in the workers while the storages take the
+  current one.
+- A hash job over a whole file remains for segment sizes whose pieces cannot
+  be merged. Workers start
 with an empty environment, so passwords given to scripts through variables
 do not reach them. Code: `crates/core/src/plain.rs` (the interface and the
 work on a given buffer), `WIndows/cli/src/worker.rs` (protocol, worker,
@@ -597,9 +616,8 @@ pool).
 ### Every mode
 
 On by default in every mode (decided 2027-01-01; first only in privacy mode).
-The speed it costs (see "Measured") stays far above what internet connections
-carry, about 2 Gbit/s down; only a fast local network may notice it, and
-`defaults.workers = 0` switches the workers off. A server edition (Team,
+Since `perf/worker-transfer` the workers cost next to no speed (see
+"Measured"); `defaults.workers = 0` switches them off. A server edition (Team,
 Enterprise) may want more than 4 workers on many cores, or its own default:
 decided when those editions are built.
 
@@ -633,11 +651,29 @@ More than 4 workers bring nothing (measured 2027-01-01, same machine):
 | 12 | 429 / 237 MiB/s | |
 
 (CLI times include the start: unlocking and loading the plugins.) The limit
-is the main process (passing segments through the pipes, erasure coding, the
-plugin calls, the checksum pass), not the workers and not the disk. So the cap
-of 4 stays; a server edition that needs more throughput has to speed up the
-main process, not add workers. `MISTARCS_SPEED_WORKERS="0,4,8"` picks the
-counts for the measurement test.
+was the main process, not the workers and not the disk.
+
+**After `perf/worker-transfer`** (2027-01-01, same machine, release build; the
+measurement test now runs every count twice with the same workers and counts
+the second run, and uses the default segment size of 4 MiB). Four causes were
+found and removed: a download decoded one segment at a time, the plan was read
+by one worker alone, the fragments were copied through the pipes several
+times, and a restored file was read again for its checksum.
+
+| workers | RAM storage, 256 MiB: up / down | RAM storage, 1 GiB on a PCIe 4 NVMe: up / down | CLI, 2 GiB on NVMe, 5 storages, k=3: up / down | Linux (WSL), 256 MiB: up / down |
+|---|---|---|---|---|
+| 0 | 643 / 804 MiB/s | 627 / 696 MiB/s | 447 / 656 MiB/s | 792 / 976 MiB/s |
+| 2 | 633 / 480 MiB/s | | | |
+| 4 | 789 / 746 MiB/s | 793 / 702 MiB/s | 517 / 500 MiB/s | 1034 / 1109 MiB/s |
+| 8 | 779 / 801 MiB/s | 718 / 789 MiB/s | 492 / 558 MiB/s | |
+
+- Uploads with workers are now faster than without (the plan is read in
+  parallel); downloads are about as fast. The download without workers gained
+  most (357 to about 700-800 MiB/s) from decoding side by side.
+- Storages spread over three SSDs gave the same figures: the disks are not
+  the limit. 8 workers bring little over 4, so the cap of 4 stays.
+- `MISTARCS_SPEED_WORKERS="0,4,8"`, `MISTARCS_SPEED_MB`, `MISTARCS_SPEED_DIR`
+  set the counts, the file size and its folder for the measurement test.
 
 ### Open questions
 

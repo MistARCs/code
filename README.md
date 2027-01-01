@@ -78,9 +78,10 @@ by locking them into memory:
   `get` brings back; the main process only ever sees ciphertext. Workers get
   their secrets through a pipe, load no plugins and open no connection.
   `defaults.workers` sets their number (`0` = none, also in `db config`).
-  They cost some speed (measured: about 420 MiB/s up and 240 MiB/s down
-  instead of 635 / 357), far above what internet connections carry; only a
-  fast local network may want `0`. If no worker starts, MistARCs says so and
+  They cost no speed worth mentioning: measured about 790 MiB/s up and
+  750 MiB/s down with 4 workers, 640 / 800 without (details in
+  ARCHITECTURE.md), far above what internet connections carry. The fragments
+  (ciphertext only) reach the main process through shared memory. If no worker starts, MistARCs says so and
   carries on in the main process. `get -o -` (to standard output)
   decrypts in the main process.
 - **How much may be locked** is the system's limit, `ulimit -l`. A normal

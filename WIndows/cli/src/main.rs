@@ -21,6 +21,7 @@ mod mirror;
 mod output;
 mod shell;
 mod tails;
+mod shm;
 mod worker;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
