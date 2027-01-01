@@ -551,7 +551,7 @@ own 8 MB.
   through its pipe, never through the command line or the environment; it
   overwrites its arena after every job.
 - **How many:** available cores (`available_parallelism`) minus one, at least
-  2 in privacy mode, at most 4 by default (`defaults.workers`, also in the
+  2, at most 4 by default, in every mode (`defaults.workers`, also in the
   stick settings; `0` = none). With 4 to 8
   cores that is 3 or 4 workers and 18 to 28 MiB of locked plaintext space.
   Designed for real computers, not for small VMs.
@@ -591,13 +591,17 @@ pool).
 - A worker that dies or answers wrongly is restarted and its job repeated;
   repeated failure ends the transfer like a storage error today.
 - Without workers (none could be started, or the arena cannot be locked)
-  privacy mode says so once and works in the main process as today (decided:
+  MistARCs says so once and works in the main process as today (decided:
   carry on with a note rather than refuse).
 
-### Outside privacy mode
+### Every mode
 
-Off by default (`defaults.workers = N` switches it on): there it costs some
-speed on fast connections, and the keys and the database are locked anyway.
+On by default in every mode (decided 2027-01-01; first only in privacy mode).
+The speed it costs (see "Measured") stays far above what internet connections
+carry, about 2 Gbit/s down; only a fast local network may notice it, and
+`defaults.workers = 0` switches the workers off. A server edition (Team,
+Enterprise) may want more than 4 workers on many cores, or its own default:
+decided when those editions are built.
 
 ### Tests
 

@@ -1322,11 +1322,9 @@ impl Ctx {
     /// are to be none, or when none starts: privacy mode then carries on in
     /// this process, with a note.
     pub(crate) fn workers(&self) -> Option<Arc<dyn mistarcs_core::plain::PlainWork>> {
-        let count = match self.cfg().defaults.workers {
-            Some(n) => n,
-            None if self.mode == Mode::Privacy => crate::worker::default_count(),
-            None => 0,
-        };
+        // every mode: file plaintext only in locked worker memory; the speed
+        // it costs stays far above what internet connections carry
+        let count = self.cfg().defaults.workers.unwrap_or_else(crate::worker::default_count);
         if count == 0 {
             return None;
         }
