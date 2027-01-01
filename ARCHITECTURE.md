@@ -621,6 +621,24 @@ workers about 420 MiB/s up and 240 MiB/s down (pipes and the extra checksum
 pass over the restored file). Far above Tor and most connections, where the
 network sets the pace. Still to measure: a 4 to 8 core computer, and Tor.
 
+More than 4 workers bring nothing (measured 2027-01-01, same machine):
+
+| workers | RAM storage, 256 MiB: up / down | CLI, 2 GiB on NVMe, 5 storages, k=3: up / down |
+|---|---|---|
+| 0 | 638 / 347 MiB/s | 459 / 325 MiB/s |
+| 2 | 259 / 244 MiB/s | |
+| 4 | 433 / 243 MiB/s | 317 / 218 MiB/s |
+| 6 | 435 / 238 MiB/s | |
+| 8 | 441 / 241 MiB/s | 310 / 208 MiB/s |
+| 12 | 429 / 237 MiB/s | |
+
+(CLI times include the start: unlocking and loading the plugins.) The limit
+is the main process (passing segments through the pipes, erasure coding, the
+plugin calls, the checksum pass), not the workers and not the disk. So the cap
+of 4 stays; a server edition that needs more throughput has to speed up the
+main process, not add workers. `MISTARCS_SPEED_WORKERS="0,4,8"` picks the
+counts for the measurement test.
+
 ### Open questions
 
 - Should the database text, too, be kept in a worker (it is locked already)?
