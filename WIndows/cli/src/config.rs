@@ -114,8 +114,7 @@ pub struct Defaults {
     /// nodes per file when `put` gets no --nodes (default: all nodes)
     pub n: Option<usize>,
     /// worker processes for the work on file plaintext, each with a locked
-    /// arena: 0 = none; default: in privacy mode cores - 1 (2 to 4),
-    /// otherwise none
+    /// arena: 0 = none; default: cores - 1 (2 to 4), in every mode
     pub workers: Option<usize>,
     /// Operating mode: "privacy", "single" (default), "team" or "enterprise".
     pub mode: Option<String>,
@@ -962,8 +961,8 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 # probe_min_segments = 10   # files with at least this many segments start with a speed test
 # slow_factor = 3.0         # skip nodes this many times slower than needed
 # workers = 3               # processes with locked memory for file plaintext
-#                           #   (privacy mode: cores - 1, 2 to 4; 0 = none;
-#                           #   other modes: none unless set)
+#                           #   (default: cores - 1, 2 to 4, in every mode;
+#                           #   0 = none, e.g. for a fast local network)
 
 # n = 4                     # nodes per file when put gets no --nodes (default: all)
 

@@ -71,15 +71,17 @@ by locking them into memory:
   password, the database locator and the decrypted database (catalog and
   account credentials as they come from the stick file). Copies in parsed
   structures are not covered then. This is also what the other modes do.
-- **File data goes through worker processes** in privacy mode: MistARCs
+- **File data goes through worker processes**, in every mode: MistARCs
   starts itself again as 2 to 4 workers (cores minus one), each with its own
   locked 6 MiB arena, within the usual 8 MB limit per process. They read,
   hash, encrypt and erasure code what `put` sends, and decrypt and write what
   `get` brings back; the main process only ever sees ciphertext. Workers get
   their secrets through a pipe, load no plugins and open no connection.
-  `defaults.workers` sets their number (`0` = none, also in `db config`); in
-  the other modes they are off unless set. If no worker starts, privacy mode
-  says so and carries on in the main process. `get -o -` (to standard output)
+  `defaults.workers` sets their number (`0` = none, also in `db config`).
+  They cost some speed (measured: about 420 MiB/s up and 240 MiB/s down
+  instead of 635 / 357), far above what internet connections carry; only a
+  fast local network may want `0`. If no worker starts, MistARCs says so and
+  carries on in the main process. `get -o -` (to standard output)
   decrypts in the main process.
 - **How much may be locked** is the system's limit, `ulimit -l`. A normal
   user usually gets 8 MB, enough for the secrets, not for the whole process.
