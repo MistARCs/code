@@ -393,14 +393,16 @@ stick file. An account whose fingerprint does not match the catalog is named
 with what is expected ("account `aws` does not match: expected bucket X, root
 Y").
 
-### Dead man's switch (default)
+### Stick or storages: the user's choice
 
-- By default there is **no other copy**: while the database is on the stick,
-  losing the stick (or the password, or the second factor) loses the data.
-  This is intended, as with a hardware wallet. Setup says so plainly and
-  asks for confirmation.
-- Optional copies, only when the user asks: a second stick (`stick copy
-  <path>`), or `db store` before putting the stick away.
+- `db new` puts both ways side by side and asks, **without a default**
+  (decided 2027-01-01): **stick** keeps the database only on the stick, the
+  only copy, a dead man's switch like a hardware wallet; **storages** keeps it
+  on the storages between sessions (`db store` when finishing, `db fetch`
+  next time), restorable with the accounts, the password and the second
+  factor. The choice lies in the stick file's settings (`db.keep`); `db
+  status`, `db store` and `db fetch` remind of it. Scripts give `--keep`.
+- A second stick (`db copy <path>`) is a further copy either way.
 - While the database is stored on the storages, password and second factor
   find it, as today; the switch only holds while it is on the stick.
 
@@ -487,6 +489,44 @@ command must look the same as without a decoy.
   decoy session changes only one half.
 - The decoy should hold plausible content in a plausible amount; the tool
   says so when the decoy is created.
+
+## Local mode: the database mirrored on the storages
+
+Decided 2027-01-01: outside privacy mode, losing the computer must not lose
+the data. The accounts, the master password and the second factor are
+enough to get everything back.
+
+- **Local copy + mirror.** The home keeps `vault.json`, `catalog.enc`,
+  `nodes.vault` and `secrets.vault` for fast work, as before. After every
+  change (`persist`) the database (master key + catalog, the format of the
+  wandering database) is written to the storages as well. The accounts stay
+  local (decided): after a crash they are added again.
+- **No second factor per change.** `init` asks for the second factor
+  (codeword or YubiKey, the user's choice) and keeps the locator's root in
+  `db.key`, sealed with the vault's catalog key: it opens only with the
+  master password, like the rest of the home, and adds nothing an attacker
+  with the unlocked home would not have anyway. `db.key` also holds the
+  generation this computer wrote last; a newer generation on the storages
+  (another computer) stops the mirror with a note instead of overwriting it.
+- **Four providers.** Files are stored (and the mirror written) only once the
+  storages belong to four different providers (decided): one provider alone
+  must never be able to lose or hand over a file. Beyond that the choice is
+  free. The provider is guessed offline from kind and host
+  (`backends::provider`, Gmail and Drive are one provider), `provider=` on a
+  node overrides it. Reading always works. `MISTARCS_DEV_FEW_PROVIDERS=1`
+  lifts the rule for development and lab tests.
+- **A new computer.** `init --restore` creates a provisional vault with the
+  password and keeps the locator in `db.key`, marked `restore.pending`:
+  nothing can be uploaded, pushed or mirrored then, so the provisional vault
+  never overwrites the database. The user adds the accounts; `db pull`
+  restores vault and catalog and moves the accounts from the provisional
+  vault's keys to the real ones.
+- **Database nodes:** `[db] nodes` if set, else every node that can list its
+  objects. `[db] mirror = false` switches the mirror off; then `vault.json`
+  is the only way back, as before.
+- **Cost:** every change writes the database once more (a few fragments and
+  the deletion of the previous version). A failed write does not fail the
+  command: the change is saved locally, the next change writes again.
 
 ## Plaintext only in locked worker arenas
 

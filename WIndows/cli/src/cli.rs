@@ -54,6 +54,11 @@ pub(crate) enum Cmd {
         /// e.g. on a USB stick); it is then used without --home
         #[arg(long)]
         portable: bool,
+        /// A new computer for a database that is on your storages: asks the
+        /// master password and the second factor; add your accounts, then
+        /// `mistarcs db pull` brings vault and catalog back
+        #[arg(long)]
+        restore: bool,
     },
     /// Interactive session: run commands without restarting. The master
     /// password, the unlocked vault and the loaded plugins stay in memory
@@ -412,7 +417,13 @@ pub(crate) enum DbCmd {
     /// mode with a stick: whether it is on the stick or on the storages
     Status,
     /// Privacy mode: create a new, empty database on the stick (--nodes-file)
-    New,
+    New {
+        /// Where the database stays between sessions: `stick` (the only copy,
+        /// a dead man's switch) or `storages` (`db store` when you finish);
+        /// asked when not given
+        #[arg(long, value_parser = ["stick", "storages"])]
+        keep: Option<String>,
+    },
     /// Privacy mode: move the database from the stick to the storages (written
     /// once, read back, then removed from the stick)
     Store,

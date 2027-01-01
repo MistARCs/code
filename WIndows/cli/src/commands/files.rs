@@ -73,6 +73,8 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
         }
 
         Cmd::Put { file, path, nodes, k, shards, overwrite, manifest_out, manifest_password, no_catalog } => {
+            ensure!(!ctx.restore_pending(), "the restore is not finished: `mistarcs db pull` brings your vault and catalog back first");
+            ctx.require_providers()?;
             let mut engine = ctx.engine_for(crate::ctx::Direction::Up)?;
             let explicit = !nodes.is_empty();
             let pool = if explicit {

@@ -17,6 +17,7 @@ mod ctx;
 mod factor;
 mod live;
 mod memguard;
+mod mirror;
 mod output;
 mod shell;
 mod tails;
@@ -186,7 +187,7 @@ fn error_code(json: bool, r: Result<u8>) -> u8 {
 
 async fn run(cli: Cli, session: &mut Session) -> Result<u8> {
     let (home, home_source) = match cli.cmd {
-        Cmd::Init { portable: true } => {
+        Cmd::Init { portable: true, .. } => {
             match config::resolve_home(cli.home.clone()).1 {
                 config::HomeSource::Flag => bail!("--portable creates the home next to the program; leave out --home"),
                 config::HomeSource::Env if !cli.quiet => eprintln!("note: MISTARCS_HOME is ignored for init --portable"),

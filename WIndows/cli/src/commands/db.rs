@@ -38,22 +38,29 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 });
                 return Ok(0);
             }
+            ensure!(!ctx.restore_pending(), "the restore is not finished: `mistarcs db pull` first (a push now would overwrite your database)");
             let mut catalog = ctx.catalog()?;
+            // what this computer knows: the catalog, and the mirror's last write
+            let known = if ctx.remote { None } else { ctx.mirror_generation()?.max(catalog.db_generation()) };
             if !ctx.remote
                 && let Some(l) = &state.located
-                && l.db.generation > catalog.db_generation().unwrap_or(0)
+                && l.db.generation > known.unwrap_or(0)
             {
                 bail!(
                     "the remote database (generation {}) has changes the local catalog does not know (based on {}); \
                      run `mistarcs db pull --merge` first",
                     l.db.generation,
-                    catalog.db_generation().map(|g| g.to_string()).unwrap_or_else(|| "none".into())
+                    known.map(|g| g.to_string()).unwrap_or_else(|| "none".into())
                 );
             }
             let (v, failed) = ctx.push_db(catalog.tree()).await?;
             if !ctx.remote {
                 catalog.set_db_generation(v.generation.unwrap_or(0));
                 catalog.save()?;
+                // from now on every change keeps it on the storages
+                if ctx.mirror_on() {
+                    ctx.save_mirror(&*ctx.keys()?, v.generation)?;
+                }
             }
             let nodes: Vec<&str> = v.objects.iter().map(|(n, _)| n.as_str()).collect();
             ctx.out(json!({ "generation": v.generation, "nodes": nodes, "old_fragments_not_deleted": failed }), || {
@@ -73,10 +80,11 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             };
             let nodes: Vec<&str> = l.current.objects.iter().map(|(n, _)| n.as_str()).collect();
             ctx.out(
-                json!({ "generation": l.db.generation, "written_unix": l.db.written_unix, "files": l.db.tree.file_count(), "nodes": nodes, "stale_versions": l.stale.len(), "unreachable": l.unreachable, "factor": ctx.db_factor()?.describe() }),
+                json!({ "generation": l.db.generation, "written_unix": l.db.written_unix, "files": l.db.tree.file_count(), "nodes": nodes, "stale_versions": l.stale.len(), "unreachable": l.unreachable, "factor": ctx.db_factor()?.describe(), "mirror": ctx.mirror_on() }),
                 || {
+                    let mirror = if ctx.mirror_on() { "\nkept up to date after every change on this computer" } else { "" };
                     format!(
-                        "generation {} ({} files), written {} (unix time)\nsecond factor: {}{}\nfragments on: {}\nold versions left: {}{}",
+                        "generation {} ({} files), written {} (unix time){mirror}\nsecond factor: {}{}\nfragments on: {}\nold versions left: {}{}",
                         l.db.generation,
                         l.db.tree.file_count(),
                         l.db.written_unix,
@@ -372,15 +380,16 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
 
         Cmd::Db(DbCmd::Pull { force, merge }) => {
             ensure!(!ctx.remote, "db pull writes local files; do not use it in remote mode");
+            let restoring = ctx.restore_pending();
             let exists = ctx.vault_path().exists() || ctx.catalog_path().exists();
-            if exists && !force && !merge {
+            if exists && !force && !merge && !restoring {
                 bail!("a local vault or catalog exists already (use --merge to add remote entries, or --force to replace it)");
             }
             let state = ctx.remote_state().await?;
             let l = state.located.as_ref().context("no remote database found (wrong password or second factor?)")?;
             let master = mistarcs_core::crypto::unhex_key(&l.db.master_key)?;
 
-            if merge && exists {
+            if merge && exists && !restoring {
                 // the local vault must belong to the same master key
                 let local = ctx.keys()?;
                 ensure!(local.master() == &*master, "the remote database belongs to a different vault");
@@ -388,6 +397,9 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 let mistarcs_core::vfs::Merged { added, conflicts } = catalog.tree_mut().merge_from(&l.db.tree);
                 catalog.set_db_generation(l.db.generation);
                 catalog.save()?;
+                if ctx.mirror_on() {
+                    ctx.save_mirror(&local, Some(l.db.generation))?;
+                }
                 ctx.out(json!({ "generation": l.db.generation, "added": added, "conflicts": conflicts }), || {
                     let mut s = format!("merged database generation {}: {} entries added", l.db.generation, added.len());
                     for a in &added {
@@ -401,8 +413,18 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 return Ok(if conflicts.is_empty() { 0 } else { 2 });
             }
 
+            // restore: the accounts added meanwhile move from the
+            // provisional vault to the real one
+            let provisional = if restoring { Some(ctx.keys()?) } else { None };
             VaultFile::from_master(ctx.password()?.as_bytes(), &master)?.save(&ctx.vault_path())?;
             let keys = Keys::from_master(master);
+            if let Some(old) = &provisional {
+                let nodes = config::load_node_file(&ctx.nodes_path(), &old.secrets)?;
+                config::save_node_file(&ctx.nodes_path(), &keys.secrets, &nodes)?;
+                let mut secrets = crate::accounts::SecretStore::open(&ctx.secrets_path(), old)?;
+                secrets.rekey(&keys);
+                secrets.save()?;
+            }
             if ctx.catalog_path().exists() {
                 std::fs::remove_file(ctx.catalog_path())?;
             }
@@ -410,6 +432,12 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
             catalog.replace_tree(l.db.tree.clone());
             catalog.set_db_generation(l.db.generation);
             catalog.save()?;
+            if ctx.mirror_on() {
+                ctx.save_mirror(&keys, Some(l.db.generation))?;
+            }
+            if restoring {
+                std::fs::remove_file(ctx.restore_path())?;
+            }
             ctx.out(json!({ "generation": l.db.generation, "files": l.db.tree.file_count() }), || {
                 format!("vault and catalog restored from database generation {} ({} files)", l.db.generation, l.db.tree.file_count())
             });

@@ -64,6 +64,11 @@ impl SecretStore {
         self.map.get(name)
     }
 
+    /// Seals the secrets with another vault's key from the next `save` on.
+    pub fn rekey(&mut self, keys: &Keys) {
+        self.key = keys.secrets.clone();
+    }
+
     pub fn set(&mut self, name: &str, value: &str) {
         self.map.insert(name.to_string(), value.to_string());
     }

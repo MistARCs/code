@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 
 pub mod jurisdiction;
+pub mod provider;
 pub mod secrets;
 /// The transport layer's proxy module (moved to `mistarcs-transport`).
 pub use mistarcs_transport::proxy;

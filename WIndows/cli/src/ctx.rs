@@ -23,6 +23,17 @@ pub(crate) fn resolve_mode(config: &Config, policy: &Policy) -> Result<Mode> {
     Ok(Mode::Single)
 }
 
+/// Storages at this many different providers at least (see `require_providers`).
+pub(crate) const MIN_PROVIDERS: usize = 4;
+/// Development and lab tests: allow fewer providers.
+pub(crate) const FEW_PROVIDERS_ENV: &str = "MISTARCS_DEV_FEW_PROVIDERS";
+
+/// Only the nodes whose storage can list its objects (the database is found
+/// by listing).
+fn listing_only(engine: &Engine, names: Vec<String>) -> Vec<String> {
+    names.into_iter().filter(|n| engine.node_handles(std::slice::from_ref(n)).ok().and_then(|h| h.first().map(|x| x.backend.capabilities().can_list)).unwrap_or(true)).collect()
+}
+
 pub(crate) struct Ctx {
     pub(crate) home: PathBuf,
     /// where `home` came from (for messages)
@@ -348,7 +359,10 @@ impl Ctx {
         }
         let l = match &self.session_locator {
             Some(l) => l.clone(),
-            None => self.factor_answer(self.db_factor()?)?.locator(self.password()?.as_bytes())?,
+            None => match self.mirror_locator()? {
+                Some(l) => l,
+                None => self.factor_answer(self.db_factor()?)?.locator(self.password()?.as_bytes())?,
+            },
         };
         let l = self.locator_cache.get_or_init(|| l);
         crate::memguard::lock(l);
@@ -564,6 +578,12 @@ impl Ctx {
 
     /// Nodes released for the remote database.
     pub(crate) fn db_nodes(&self) -> Result<Vec<String>> {
+        // local mode: every node, unless [db] nodes says otherwise
+        if self.cfg().db.nodes.is_none() && self.mirror_on() {
+            let all: Vec<String> = self.nodes()?.names().cloned().collect();
+            ensure!(all.len() >= 2, "the database needs at least 2 nodes");
+            return Ok(all);
+        }
         let nodes = self.cfg().db.nodes.clone().with_context(|| {
             if self.stick() {
                 "no nodes released for the database: `mistarcs db config db.nodes=a,b,c,d` keeps them in the stick file"
@@ -685,7 +705,8 @@ impl Ctx {
     /// The database nodes: where a new version goes (placement), all of them,
     /// and k.
     pub(crate) fn db_targets(&self, engine: &Engine) -> Result<(NodeList, NodeList, usize)> {
-        let names = self.db_nodes()?;
+        let names = listing_only(engine, self.db_nodes()?);
+        ensure!(names.len() >= 2, "the database needs at least 2 nodes that can list their objects");
         let n = self.cfg().db.n.unwrap_or(4).min(names.len());
         let k = self.cfg().db.k.unwrap_or(n - n / 2);
         let candidates = self.candidates(engine, &names);
@@ -714,7 +735,7 @@ impl Ctx {
             bail!("the database's nodes are not known yet ({}): {hint}", missing.join(", "));
         }
         let engine = self.engine_nodes_only()?;
-        let nodes = engine.node_handles(&self.db_nodes()?)?;
+        let nodes = engine.node_handles(&listing_only(&engine, self.db_nodes()?))?;
         // a shell session's locator first, then the TPM unlock aid; else ask
         let mut found = None;
         // a locator derived already (it opened the node file), else a shell
@@ -877,7 +898,8 @@ impl Ctx {
     }
 
     /// After a command that changed the catalog: in remote mode, move the
-    /// database to a new location. (In local mode the catalog is already saved.)
+    /// database to a new location; in local mode (catalog already saved)
+    /// write it to the storages too, unless the mirror is switched off.
     pub(crate) async fn persist(&self, catalog: &Catalog) -> Result<()> {
         if self.stick() {
             self.write_stick_db(catalog.tree())?;
@@ -886,8 +908,128 @@ impl Ctx {
             if failed > 0 && !self.quiet {
                 eprintln!("warning: {failed} fragments of the previous database version could not be deleted yet");
             }
+        } else if self.mirror_on()
+            && let Err(e) = self.mirror(catalog).await
+            && !self.quiet
+        {
+            // the change is saved on this computer; the next one tries again
+            eprintln!("warning: the database was not written to your storages: {e:#}");
         }
         Ok(())
+    }
+
+    /// Local mode keeps the database on the storages as well (`[db] mirror`).
+    pub(crate) fn mirror_on(&self) -> bool {
+        !self.remote && !self.stick() && self.mode != Mode::Privacy && self.config.db.mirror != Some(false)
+    }
+
+    pub(crate) fn mirror_path(&self) -> PathBuf {
+        self.home.join("db.key")
+    }
+
+    /// `init --restore` waits for `db pull`: nothing may be uploaded or
+    /// written to the storages with the provisional vault.
+    pub(crate) fn restore_path(&self) -> PathBuf {
+        self.home.join("restore.pending")
+    }
+
+    pub(crate) fn restore_pending(&self) -> bool {
+        self.restore_path().exists()
+    }
+
+    /// The locator kept in `db.key` (local mode), if there is one.
+    fn mirror_locator(&self) -> Result<Option<DbLocator>> {
+        if !self.mirror_on() || !self.mirror_path().exists() {
+            return Ok(None);
+        }
+        Ok(crate::mirror::load(&self.mirror_path(), &*self.keys()?)?.map(|m| DbLocator::from_root(m.root)))
+    }
+
+    /// The database generation the mirror wrote or read last.
+    pub(crate) fn mirror_generation(&self) -> Result<Option<u64>> {
+        if !self.mirror_path().exists() {
+            return Ok(None);
+        }
+        Ok(crate::mirror::load(&self.mirror_path(), &*self.keys()?)?.and_then(|m| m.generation))
+    }
+
+    /// Remembers the locator and the generation written or read last.
+    pub(crate) fn save_mirror(&self, keys: &mistarcs_core::Keys, generation: Option<u64>) -> Result<()> {
+        let locator = self.locator()?;
+        crate::mirror::save(&self.mirror_path(), keys, &crate::mirror::Mirror { root: locator.root().clone(), generation })
+    }
+
+    /// Writes the database to the storages after a change (local mode).
+    async fn mirror(&self, catalog: &Catalog) -> Result<()> {
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let note = |text: String| {
+            if !self.quiet && !self.json && !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("note: {text}");
+            }
+        };
+        ensure!(!self.restore_pending(), "the restore is not finished: `mistarcs db pull` first");
+        let keys = self.keys()?;
+        let Some(m) = crate::mirror::load(&self.mirror_path(), &keys)? else {
+            note(
+                "the database is not on your storages yet, so vault.json is the only way back: `mistarcs db push` puts it \
+                 there once (asks for the second factor), then every change keeps it there"
+                    .into(),
+            );
+            return Ok(());
+        };
+        if let Err(e) = self.require_providers() {
+            note(format!("the database goes to your storages as soon as {e:#}"));
+            return Ok(());
+        }
+        let state = self.remote_state().await?;
+        let found = state.located.as_ref().map(|l| l.db.generation);
+        if let Some(g) = found
+            && Some(g) != m.generation
+            && m.generation.is_none_or(|known| g > known)
+        {
+            bail!(
+                "the database on your storages has changes this computer does not know (generation {g}, this computer: {}); \
+                 `mistarcs db pull --merge`, then `mistarcs db push`",
+                m.generation.map(|g| g.to_string()).unwrap_or_else(|| "none".into())
+            );
+        }
+        let (v, failed) = self.push_db(catalog.tree()).await?;
+        crate::mirror::save(&self.mirror_path(), &keys, &crate::mirror::Mirror { root: m.root.clone(), generation: v.generation })?;
+        if failed > 0 && !self.quiet {
+            eprintln!("warning: {failed} fragments of the previous database version could not be deleted yet");
+        }
+        Ok(())
+    }
+
+    /// The providers of the configured storages, each with its nodes.
+    pub(crate) fn providers(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let set = self.nodes()?;
+        let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for name in set.names() {
+            if let Some(p) = set.provider(name) {
+                by.entry(p).or_default().push(name.clone());
+            }
+        }
+        Ok(by)
+    }
+
+    /// MistARCs needs storages at [`MIN_PROVIDERS`] different providers:
+    /// no single provider may be able to lose or hand over a file.
+    pub(crate) fn require_providers(&self) -> Result<()> {
+        if mistarcs_backends::secrets::var(FEW_PROVIDERS_ENV).is_some_and(|v| v == "1") {
+            return Ok(());
+        }
+        let by = self.providers()?;
+        if by.len() >= MIN_PROVIDERS {
+            return Ok(());
+        }
+        let list = if by.is_empty() { "none yet".to_string() } else { by.keys().cloned().collect::<Vec<_>>().join(", ") };
+        bail!(
+            "storages at {MIN_PROVIDERS} different providers are needed, {} found ({list}): add {} more (`mistarcs account add`); \
+             more storages of the same provider are welcome on top, for space and speed",
+            by.len(),
+            MIN_PROVIDERS - by.len()
+        )
     }
 
     /// Placement candidates with jurisdiction, measured capacity and weight.

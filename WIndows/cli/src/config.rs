@@ -82,6 +82,14 @@ pub struct DbConfig {
     pub k: Option<usize>,
     /// work without local vault/catalog: everything comes from the remote database
     pub remote: Option<bool>,
+    /// privacy mode with a stick: where the database stays between
+    /// sessions, "stick" (the only copy: a dead man's switch) or "storages"
+    /// (`db store` when you finish); chosen at `db new`
+    pub keep: Option<String>,
+    /// local mode: write the database (vault + catalog) to the storages
+    /// after every change (default true; false keeps it on this computer
+    /// only, then vault.json is the only way back)
+    pub mirror: Option<bool>,
     /// second part of the database password: "codeword" (default) or
     /// "yubikey" (switch with `mistarcs db factor`)
     pub factor: Option<String>,
@@ -213,6 +221,13 @@ impl NodeSet {
             return Some((j, false));
         }
         self.jurisdiction_auto(name).map(|d| (d.code, true))
+    }
+
+    /// The provider running a node: option `provider`, else guessed from
+    /// its kind and endpoint (see `backends::provider`).
+    pub fn provider(&self, name: &str) -> Option<String> {
+        let nc = self.node(name).ok()?;
+        Some(mistarcs_backends::provider::detect(&nc.kind, &nc.options))
     }
 
     /// Failure domain of a node (option `site`): storages on the same server
@@ -406,6 +421,7 @@ pub const STICK_KEYS: &[(&str, &str)] = &[
     ("db.nodes", "list"),
     ("db.n", "number"),
     ("db.k", "number"),
+    ("db.keep", "text"),
     ("defaults.n", "number"),
     ("defaults.k", "number"),
     ("defaults.nodes", "list"),
@@ -427,6 +443,10 @@ impl StickSettings {
             "the stick file's settings may not hold the second factor"
         );
         ensure!(s.defaults.mode.is_none() && s.defaults.edition.is_none(), "the stick file's settings may not hold the mode");
+        ensure!(
+            matches!(s.db.keep.as_deref(), None | Some("stick" | "storages")),
+            "db.keep is \"stick\" or \"storages\""
+        );
         Ok(s)
     }
 }
@@ -442,7 +462,7 @@ impl Config {
             ($($dst:expr => $src:expr),* $(,)?) => { $( if $src.is_some() { $dst = $src.clone(); } )* };
         }
         over!(
-            c.db.nodes => s.db.nodes, c.db.n => s.db.n, c.db.k => s.db.k,
+            c.db.nodes => s.db.nodes, c.db.n => s.db.n, c.db.k => s.db.k, c.db.keep => s.db.keep,
             c.defaults.n => s.defaults.n, c.defaults.k => s.defaults.k, c.defaults.nodes => s.defaults.nodes,
             c.defaults.segment_size => s.defaults.segment_size, c.defaults.max_ram => s.defaults.max_ram,
             c.defaults.probe_min_segments => s.defaults.probe_min_segments, c.defaults.slow_factor => s.defaults.slow_factor,
@@ -468,6 +488,7 @@ impl Config {
         put("db.nodes", self.db.nodes.as_ref().map(list));
         put("db.n", self.db.n.map(|v| toml::Value::Integer(v as i64)));
         put("db.k", self.db.k.map(|v| toml::Value::Integer(v as i64)));
+        put("db.keep", self.db.keep.clone().map(toml::Value::String));
         put("defaults.n", self.defaults.n.map(|v| toml::Value::Integer(v as i64)));
         put("defaults.k", self.defaults.k.map(|v| toml::Value::Integer(v as i64)));
         put("defaults.nodes", self.defaults.nodes.as_ref().map(list));
@@ -946,12 +967,16 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 
 # n = 4                     # nodes per file when put gets no --nodes (default: all)
 
-# Wandering remote database (catalog + master key on the nodes, found with
-# master password + codeword; see `mistarcs db --help`)
+# The database (catalog + master key) on your storages, found with the
+# master password + second factor; see `mistarcs db --help`. In local mode
+# it is written there after every change, so a new computer gets everything
+# back with your accounts, the password and the second factor.
 [db]
-# nodes = ["alpha", "beta", "gamma", "delta", "epsilon"]   # must support listing
+# nodes = ["alpha", "beta", "gamma", "delta", "epsilon"]   # default: every node that can list
 # n = 4
 # k = 2
+# mirror = true             # false: keep the database on this computer only
+#                           #   (then vault.json is the only way back)
 # remote = false            # true: no local vault/catalog at all
 
 # Plugins: official plugins (installed with MistARCs, e.g. by its apt
@@ -1053,6 +1078,15 @@ pub const SAMPLE: &str = r#"# MistARCs client configuration
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stick_keeps_where_the_database_stays() {
+        let mut t = toml::Table::new();
+        set_stick_setting(&mut t, "db.keep", "storages").unwrap();
+        let c = Config::default().with_stick_settings(&t).unwrap();
+        assert_eq!(c.db.keep.as_deref(), Some("storages"));
+        assert!(set_stick_setting(&mut toml::Table::new(), "db.keep", "cloud").is_err(), "only stick or storages");
+    }
 
     fn stick_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mistarcs-stick-{name}-{}", std::process::id()));

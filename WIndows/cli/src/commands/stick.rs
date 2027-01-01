@@ -8,14 +8,19 @@ use crate::*;
 const DECOY_PASSWORD_ENV: &str = "MISTARCS_DECOY_PASSWORD";
 const DECOY_CODEWORD_ENV: &str = "MISTARCS_DECOY_CODEWORD";
 
-/// Said when a database is created on the stick: there is no other copy.
-const DEAD_MAN: &str = "The database is kept only on this stick. Without the stick, the master password and the \
-     second factor nobody can restore your files, not even you. For a way back keep a copy on a second stick \
-     (`mistarcs db copy <path>`) or move the database to the storages when you finish (`mistarcs db store`).";
+/// The two ways to keep the database, put side by side at `db new`: the
+/// user decides, there is no default.
+const KEEP_CHOICE: &str = "Where should the database stay between sessions? You decide; `db store` and `db fetch` change it any time.\n\
+     \n  stick     Only on this stick: the only copy. Without the stick, the master password and the second factor\n\
+     \x20           nobody can restore your files, not even you (a dead man's switch). A copy on a second stick\n\
+     \x20           (`mistarcs db copy <path>`) is the only way back.\n\
+     \n  storages  On your storages between sessions, encrypted like your files: your accounts, the master password\n\
+     \x20           and the second factor restore everything, also without the stick. Work on the stick as usual,\n\
+     \x20           `mistarcs db store` when you finish, `mistarcs db fetch` next time.";
 
 pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
     match cmd {
-        Cmd::Db(DbCmd::New) => new(ctx).await,
+        Cmd::Db(DbCmd::New { keep }) => new(ctx, keep).await,
         Cmd::Db(DbCmd::Store) => store(ctx).await,
         Cmd::Db(DbCmd::Fetch) => fetch(ctx).await,
         Cmd::Db(DbCmd::Status) => status(ctx).await,
@@ -66,7 +71,7 @@ fn stick_path(ctx: &Ctx) -> Result<&PathBuf> {
     ctx.nodes_file.as_ref().context("no node file given (--nodes-file)")
 }
 
-async fn new(ctx: &Ctx) -> Result<u8> {
+async fn new(ctx: &Ctx, keep: Option<String>) -> Result<u8> {
     ensure!(ctx.stick_db()?.is_none(), "there is a database on the stick already; nothing created");
     let (_, found, unreachable) = on_storages(ctx).await?;
     if let Some(l) = &found {
@@ -77,20 +82,46 @@ async fn new(ctx: &Ctx) -> Result<u8> {
         "cannot tell whether a database is stored on the storages: {} not reachable; try again (nothing created)",
         unreachable.join(", ")
     );
-    if !ctx.json {
-        eprintln!("{DEAD_MAN}");
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !crate::accounts::confirm("Create the database on this stick?", false)? {
-            bail!("nothing created");
+    let keep = match keep {
+        Some(k) => k,
+        None if std::io::IsTerminal::is_terminal(&std::io::stdin()) && !ctx.json => {
+            eprintln!("{KEEP_CHOICE}\n");
+            loop {
+                // no default: an empty answer asks again
+                match crate::accounts::ask("Keep it on the stick or on the storages? (stick/storages)", None)?.trim().to_ascii_lowercase().as_str() {
+                    "stick" => break "stick".to_string(),
+                    "storages" => break "storages".to_string(),
+                    _ => eprintln!("answer stick or storages"),
+                }
+            }
         }
-    }
+        None => bail!("say where the database stays between sessions: --keep stick or --keep storages (nothing created)"),
+    };
     let decoy = ask_decoy(ctx)?;
+    // the choice lies in the stick file's settings (a decoy gets the same)
+    {
+        let path = stick_path(ctx)?;
+        let key = ctx.locator()?.node_file_key();
+        let (mut file, _) = config::load_stick(path, &key, config::PRIVATE_NODE_FILE_AAD)?;
+        let mut table = file.settings.clone().unwrap_or_default();
+        config::set_stick_setting(&mut table, "db.keep", &keep)?;
+        file.settings = Some(table);
+        config::save_stick(path, &key, config::PRIVATE_NODE_FILE_AAD, &file)?;
+    }
+    let after = if keep == "storages" {
+        "\nwork with it as usual; `mistarcs db store` moves it to your storages when you finish, `mistarcs db fetch` brings it back"
+    } else {
+        "\nit stays only on this stick: without the stick, the password and the second factor nobody can restore your files"
+    };
     let keys = Arc::new(mistarcs_core::crypto::Keys::from_master(mistarcs_core::crypto::random_key()));
     crate::memguard::lock(&*keys);
     let _ = ctx.keys.set(keys.clone());
     let path = stick_path(ctx)?;
     let Some(decoy_key) = decoy else {
         let generation = ctx.write_stick_db(&mistarcs_core::Tree::default())?;
-        ctx.out(json!({ "created": true, "generation": generation, "stick": path, "decoy": false }), || format!("new database created on the stick ({}): empty", path.display()));
+        ctx.out(json!({ "created": true, "generation": generation, "stick": path, "decoy": false, "keep": keep }), || {
+            format!("new database created on the stick ({}): empty{after}", path.display())
+        });
         return Ok(0);
     };
     // both at once: the real database knows the decoy's key, the decoy knows nothing
@@ -102,11 +133,11 @@ async fn new(ctx: &Ctx) -> Result<u8> {
     let decoy_db = RemoteDb::new(&mistarcs_core::crypto::random_key(), mistarcs_core::Tree::default(), 1);
     let decoy_file = config::StickFile { nodes: real.nodes.clone(), settings: real.settings.clone(), database: Some(Zeroizing::new(decoy_db.to_json()?)), place: None };
     config::save_stick_pair(path, config::PRIVATE_NODE_FILE_AAD, (&key, &real), (&decoy_key, &decoy_file))?;
-    ctx.out(json!({ "created": true, "generation": 1, "stick": path, "decoy": true }), || {
+    ctx.out(json!({ "created": true, "generation": 1, "stick": path, "decoy": true, "keep": keep }), || {
         format!(
             "new database created on the stick ({}): empty, with a decoy\n\
              put believable files into the decoy: start with the decoy password and codeword, then put them there; \
-             your own database keeps the decoy in step (accounts, settings, and your data counted as its reserve)",
+             your own database keeps the decoy in step (accounts, settings, and your data counted as its reserve){after}",
             path.display()
         )
     });
@@ -287,6 +318,9 @@ async fn fetch(ctx: &Ctx) -> Result<u8> {
         json!({ "fetched": true, "generation": db.generation, "files": db.tree.file_count(), "nodes_restored": restored, "nodes_differ": differ, "old_fragments_not_deleted": failed }),
         || {
             let mut s = format!("database (generation {}, {} files) moved to the stick ({})", db.generation, db.tree.file_count(), path.display());
+            if ctx.cfg().db.keep.as_deref() == Some("storages") {
+                s.push_str("\nwhen you finish, `mistarcs db store` moves it back to your storages");
+            }
             if !restored.is_empty() {
                 s.push_str(&format!("\naccounts restored from the database: {}", restored.join(", ")));
             }
@@ -317,6 +351,7 @@ async fn status(ctx: &Ctx) -> Result<u8> {
             "storages": stored.as_ref().map(|(g, f, n)| json!({ "generation": g, "files": f, "nodes": n })),
             "unreachable": unreachable,
             "factor": ctx.db_factor()?.describe(),
+            "keep": ctx.cfg().db.keep,
         }),
         || {
             let mut s = match (&on_stick, &stored) {
@@ -329,6 +364,12 @@ async fn status(ctx: &Ctx) -> Result<u8> {
                 (None, None) => "no database on the stick and none found on the storages: `mistarcs db new` creates one".to_string(),
             };
             s.push_str(&format!("\nsecond factor: {}{}", ctx.db_factor().map(|f| f.describe()).unwrap_or_default(), unreachable_note(&unreachable)));
+            match (ctx.cfg().db.keep.as_deref(), place) {
+                (Some("storages"), "stick") => s.push_str("\nbetween sessions it stays on your storages (your choice): `mistarcs db store` when you finish"),
+                (Some("storages"), _) => s.push_str("\nbetween sessions it stays on your storages (your choice)"),
+                (Some("stick"), _) => s.push_str("\nbetween sessions it stays only on the stick (your choice: a dead man's switch)"),
+                _ => {}
+            }
             s
         },
     );

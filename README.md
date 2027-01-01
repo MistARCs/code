@@ -52,7 +52,7 @@ still maps to team):
 | mode | meaning |
 |------|---------|
 | `privacy` | remote-only — no local vault or catalog; everything lives in the wandering database. Meant for Linux / Tails. |
-| `single` | local vault + catalog (default). |
+| `single` | local vault + catalog (default), the database mirrored on the storages after every change. |
 | `team` | professional storage only (S3, FTP, WebDAV, local/NAS). |
 | `enterprise` | like team, plus stricter governance (audit, emergency keys — planned). |
 
@@ -159,19 +159,39 @@ package lists, so a source given only on the command line fails there.
 ## Quick start
 
 ```powershell
-mistarcs init                                   # creates %APPDATA%\MistARCs (config + vault, asks for a master password)
+mistarcs init                                   # creates %APPDATA%\MistARCs: config + vault; asks for a master password and a second factor (codeword or YubiKey)
 mistarcs account add gdrive                     # assistant: asks what the plugin needs, signs in, tests, keeps the secrets encrypted
-mistarcs account add imap                       # provider outlook: signs in with Microsoft (XOAUTH2); other: server, user, password
-mistarcs node add disk1 --kind local --opt path=D:\nodes\disk1
-mistarcs node add disk2 --kind local --opt path=E:\nodes\disk2
-mistarcs node add mail  --kind imap --opt host=imap.example.org --opt user=me@example.org --opt password=env:MISTARCS_IMAP_PASSWORD
-mistarcs node add tg    --kind telegram --opt token=env:MISTARCS_TG_TOKEN --opt chat_id=-1001234567890
+mistarcs account add onedrive
+mistarcs account add dropbox
+mistarcs account add s3                         # e.g. a bucket at a fourth provider
+mistarcs node add disk1 --kind local --opt path=D:\nodes\disk1    # more storages on top: any provider, also the same again
+mistarcs node list                              # PROVIDER column; says when fewer than 4 providers are there
 mistarcs node test
 
-mistarcs put report.pdf /work/report.pdf --nodes disk1,disk2,mail,tg -k 2
+mistarcs put report.pdf /work/report.pdf
 mistarcs ls -l
 mistarcs get /work/report.pdf -o report.pdf
 ```
+
+**Four providers at least.** MistARCs stores files only once storages at four
+different providers are configured: one provider alone must never be able to
+lose or hand over a file. On top of that the choice is free: more storages of
+the same provider for more space, fast and slow ones for speed (uploads and
+downloads run in parallel), several for more safety. A good mix is several
+storages at each of several providers, e.g. three each at Microsoft, Google and
+Dropbox plus a fourth provider. The provider is guessed offline from the kind
+and the host (Google Drive and Gmail count as one, Google); `provider=<name>`
+on a node overrides the guess, e.g. for your own NAS or server. Reading
+(`ls`, `get`) always works.
+
+**A new computer.** In local mode the database (vault and catalog) is written
+to your storages after every change, once the four providers are there. If the
+computer dies, `mistarcs init --restore` on the new one asks for the master
+password and the second factor; add your storage accounts again (`account add`,
+the same accounts), then `mistarcs db pull` finds the database on them and
+brings vault and catalog back. Nothing else is needed: no backup of
+`vault.json`. Before the database is on the storages (fewer than four
+providers, or `[db] mirror = false`), `vault.json` is the only way back.
 
 **Before adding storage:**
 
@@ -528,8 +548,11 @@ per file version: random data key --> XChaCha20-Poly1305 per segment
   Hardware keys / passkeys are planned as additional slot factors.
 - **Password change** (`mistarcs vault passwd`) only re-wraps the master key of
   that slot; fragments stay valid.
-- **Back up `vault.json`.** It holds the wrapped master key; without it the
-  password alone cannot decrypt anything.
+- **The master key** is random and lies wrapped in `vault.json`, and (local
+  mode, by default) in the database on your storages, found only with the
+  master password and the second factor. Provider logins alone decrypt
+  nothing: they reach ciphertext. With `[db] mirror = false`, back up
+  `vault.json`: without it the password alone cannot decrypt anything.
 - For scripts, the password can be given in `MISTARCS_PASSWORD`. Environment
   variables can be read by other processes of the same user; prefer the prompt.
 
@@ -625,10 +648,18 @@ with a codeword: privacy is the default mode there, Tor is used without a
 settings win over `config.toml`; when `config.toml` still holds some of them,
 MistARCs points to `db config --import`.
 
-- **Dead man's switch:** while the database is on the stick there is no other
-  copy. Without the stick, the master password and the second factor nobody
-  can restore the files. `db new` says so and asks. For a way back keep a
-  second stick (`db copy`) or `db store` when you finish.
+- **Your choice: stick or storages.** `db new` puts both side by side and
+  asks, without a default (`--keep stick|storages` in scripts); the choice is
+  kept in the stick file (`db.keep`) and `db status` shows it:
+  - **stick:** the database stays only on the stick, the only copy. Without
+    the stick, the master password and the second factor nobody can restore
+    the files, not even you: a dead man's switch. A second stick (`db copy`)
+    is the only way back.
+  - **storages:** between sessions it lies on your storages, encrypted like
+    your files; your accounts, the password and the second factor restore
+    everything without the stick. Work on the stick, `db store` when you
+    finish, `db fetch` next time (both remind you).
+  `db store` and `db fetch` change it any time.
 - **Safe writes:** the new version goes to `<file>.new`, the old one becomes
   `<file>.prev`, the new one takes its place and is read back; then
   `<file>.prev` is overwritten with random bytes and deleted, so no older
@@ -681,9 +712,25 @@ file still needs the vault (maintenance key).
 
 ## Wandering remote database (no local files needed)
 
-The catalog and the master key can live on the nodes themselves, found with
+The catalog and the master key live on the nodes themselves, found with
 nothing but the **master password** and a **second factor**: a **codeword**
-or a **YubiKey**:
+or a **YubiKey**.
+
+- **Local mode (default): the mirror.** `init` asks for the second factor and
+  keeps the locator (derived from password and second factor) in `db.key` in
+  the home, sealed with a key of the vault, so changes need no second factor.
+  After every change the database is written to the storages, as soon as
+  storages at four providers are there (`[db] nodes`: default every node that
+  can list its objects). `db.key` remembers the generation this computer
+  wrote; a newer one from another computer is not overwritten: `db pull
+  --merge`, then `db push`. `[db] mirror = false` keeps it on this computer
+  only. A home from before the mirror gets it with one `db push`.
+- **A new computer:** `init --restore` (master password, second factor), add
+  the accounts, `db pull`. Until then nothing can be uploaded or written to the
+  storages, so the provisional vault of the restore never overwrites your
+  database; the accounts added meanwhile move into the restored vault.
+- **Remote mode** (`[db] remote = true`) keeps no local vault or catalog at
+  all; privacy mode works like that, or with the database on a stick.
 
 ```text
 root = Argon2id(password, salt from codeword | YubiKey answer)
