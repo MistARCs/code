@@ -678,7 +678,13 @@ times, and a restored file was read again for its checksum.
 ### Open questions
 
 - Should the database text, too, be kept in a worker (it is locked already)?
-- `get -o -` (to standard output) still decrypts in the main process.
+- ~~`get -o -` decrypts in the main process~~: done (`feat/stdout-worker`). An
+  output worker (`mistarcs worker --stdout`) gets the program's standard
+  output as its own and answers over its stderr; the segments reach it in
+  order, it decrypts each in its arena and writes it out, and its hash piece
+  makes up the file hash. A dead output worker ends the restore (part of the
+  data may be out already). Segment sizes whose pieces cannot be merged
+  still decrypt in the main process.
 - Windows: `VirtualLock` is bound to the working set; each worker raises its
   minimum working set by the arena first (`SetProcessWorkingSetSize`).
 

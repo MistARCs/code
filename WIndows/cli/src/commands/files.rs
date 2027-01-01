@@ -293,10 +293,8 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 (None, None) => unreachable!("clap requires path or --manifest"),
             };
             let result = match output.as_deref() {
-                Some("-") => {
-                    let mut stdout = tokio::io::stdout();
-                    engine.restore(&m, &mut stdout).await.map(|r| (r, None))
-                }
+                // with workers one of them writes the plaintext, in order
+                Some("-") => engine.restore_to_stdout(&m).await.map(|r| (r, None)),
                 other => {
                     let out = match other {
                         Some(o) => PathBuf::from(o),
