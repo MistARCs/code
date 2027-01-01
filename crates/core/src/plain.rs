@@ -42,10 +42,12 @@ pub struct EncodeJob {
     pub n: usize,
 }
 
-/// One segment to decode, decrypt and write at its place in `out`.
+/// One segment to decode, decrypt and write at its place in `out`, or, with
+/// no `out`, to the standard output of whoever does the work (segments come
+/// in order then).
 #[derive(Clone)]
 pub struct DecodeJob {
-    pub out: PathBuf,
+    pub out: Option<PathBuf>,
     pub offset: u64,
     /// length of the encrypted segment (plaintext + tag)
     pub ct_len: usize,
@@ -184,10 +186,20 @@ pub mod work {
 
     pub fn decode_to(job: &DecodeJob, slots: &[Option<Vec<u8>>], buf: &mut [u8]) -> Result<[u8; 32]> {
         let ct = decode_segment(slots, job.k, job.n, job.ct_len)?;
-        let file = std::fs::OpenOptions::new().write(true).open(&job.out).with_context(|| format!("cannot open {}", job.out.display()))?;
+        let file = match &job.out {
+            Some(out) => Some(std::fs::OpenOptions::new().write(true).open(out).with_context(|| format!("cannot open {}", out.display()))?),
+            None => None,
+        };
         let r = (|| {
             let len = decrypt_segment_into(&job.dek, job.file_id, job.index, job.count, job.size, &ct, buf)?;
-            write_at(&file, job.offset, &buf[..len]).context("write error")?;
+            match &file {
+                Some(f) => write_at(f, job.offset, &buf[..len]).context("write error")?,
+                None => {
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(&buf[..len]).and_then(|_| out.flush()).context("cannot write to standard output")?;
+                }
+            }
             let piece = segment_piece(&buf[..len], job.offset, job.count);
             buf[..len].fill(0);
             Ok(piece)
@@ -253,6 +265,16 @@ impl PlainWork for InProcess {
 /// Whether segments of this size can be put together into the file hash.
 pub fn pieces_fit(segment_size: u64) -> bool {
     segment_size.is_power_of_two() && segment_size >= blake3::CHUNK_LEN as u64
+}
+
+/// Whether a file of segments with these lengths (in order) gets its hash
+/// from pieces: one segment, or all but the last of one size that fits.
+pub fn lengths_fit(lengths: &[u64]) -> bool {
+    match lengths {
+        [] => false,
+        [_] => true,
+        [first, rest @ ..] => pieces_fit(*first) && rest[..rest.len() - 1].iter().all(|l| l == first),
+    }
 }
 
 /// A segment's piece of the whole-file hash: the file hash itself when the

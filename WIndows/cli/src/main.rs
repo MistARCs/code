@@ -57,13 +57,15 @@ const WORKER_STACK: usize = 8 << 20;
 
 fn main() -> ExitCode {
     // a worker process (started by MistARCs itself): no runtime, no config
-    if std::env::args_os().nth(1).is_some_and(|a| a == "worker") && std::env::args_os().len() == 2 {
+    // (`worker --stdout`: writes restored data to its standard output)
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == "worker") && (args.len() == 2 || (args.len() == 3 && args[2] == "--stdout")) {
         use std::io::IsTerminal;
         if std::io::stdin().is_terminal() {
             eprintln!("error: `worker` is started by MistARCs itself, not by hand");
             return ExitCode::FAILURE;
         }
-        return ExitCode::from(worker::serve());
+        return ExitCode::from(worker::serve(args.len() == 3));
     }
     let main = std::thread::Builder::new().name("main".into()).stack_size(MAIN_STACK).spawn(|| {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(WORKER_STACK).build();

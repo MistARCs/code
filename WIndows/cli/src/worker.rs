@@ -4,10 +4,14 @@
 //! worker over its stdin/stdout: length-prefixed messages, a version
 //! handshake first, one job at a time. The fragments of a segment (only
 //! ciphertext) go through a shared memory region instead, when it fits.
+//!
+//! For a restore to standard output (`get -o -`) one more worker is started
+//! with the program's own standard output as its output: it decrypts the
+//! segments in order and writes them there, and answers over its stderr.
 
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Condvar, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,7 +25,7 @@ use crate::shm::Region;
 pub(crate) const ARENA: usize = 6 * 1024 * 1024;
 /// The protocol; worker and main process are the same program, but a worker
 /// of another build is refused.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Shared memory per worker for the fragments of one segment: a 4 MiB
 /// segment at k = 3 of 5 needs about 7 MiB; larger jobs use the pipe.
 const SHARED: usize = 32 * 1024 * 1024;
@@ -154,7 +158,12 @@ fn read_encode_job(i: &mut In) -> Result<EncodeJob> {
 /// then carries only their lengths), otherwise into the message.
 fn decode_job(j: &DecodeJob, slots: &[Option<Vec<u8>>], region: Option<&mut Region>) -> Out {
     let mut o = Out::new(DECODE);
-    o.path(&j.out).u64(j.offset).u32(j.ct_len as u32).u32(j.k as u32).u32(j.n as u32).raw(j.dek.as_ref()).raw(j.file_id.as_bytes());
+    // no file: the worker's standard output
+    match &j.out {
+        Some(p) => o.path(p),
+        None => o.bytes(b""),
+    };
+    o.u64(j.offset).u32(j.ct_len as u32).u32(j.k as u32).u32(j.n as u32).raw(j.dek.as_ref()).raw(j.file_id.as_bytes());
     o.u32(j.index).u32(j.count).u64(j.size).u32(slots.len() as u32);
     let total: usize = slots.iter().flatten().map(Vec::len).sum();
     match region {
@@ -190,7 +199,7 @@ fn decode_job(j: &DecodeJob, slots: &[Option<Vec<u8>>], region: Option<&mut Regi
 
 fn read_decode_job(i: &mut In, region: Option<&Region>) -> Result<(DecodeJob, Vec<Option<Vec<u8>>>)> {
     let job = DecodeJob {
-        out: i.path()?,
+        out: Some(i.path()?).filter(|p| !p.as_os_str().is_empty()),
         offset: i.u64()?,
         ct_len: i.u32()? as usize,
         k: i.u32()? as usize,
@@ -227,19 +236,22 @@ fn read_decode_job(i: &mut In, region: Option<&Region>) -> Result<(DecodeJob, Ve
 
 // ------------------------------------------------------------------ worker
 
-/// `mistarcs worker`: serves jobs on stdin/stdout until stdin closes.
-pub(crate) fn serve() -> u8 {
+/// `mistarcs worker`: serves jobs on stdin/stdout until stdin closes. With
+/// `to_stdout` (`worker --stdout`) the standard output is the program's
+/// output for restored data, and the answers go to stderr.
+pub(crate) fn serve(to_stdout: bool) -> u8 {
     crate::memguard::harden_process();
     let mut arena = Zeroizing::new(vec![0u8; ARENA]);
     let locked = crate::memguard::lock_arena(arena.as_ptr(), arena.len());
     let mut region: Option<Region> = None;
-    let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
+    let mut input = std::io::stdin().lock();
+    let mut output: Box<dyn Write> = if to_stdout { Box::new(std::io::stderr().lock()) } else { Box::new(std::io::stdout().lock()) };
     loop {
         let msg = match receive(&mut input) {
             Ok(m) => m,
             Err(_) => return 0, // the main process is gone or done
         };
-        let reply = match handle(&msg, &mut arena, locked, &mut region) {
+        let reply = match handle(&msg, &mut arena, locked, &mut region, to_stdout) {
             Ok(o) => o,
             Err(e) => {
                 let mut o = Out::new(FAILED);
@@ -253,7 +265,7 @@ pub(crate) fn serve() -> u8 {
     }
 }
 
-fn handle(msg: &[u8], arena: &mut [u8], locked: bool, region: &mut Option<Region>) -> Result<Out> {
+fn handle(msg: &[u8], arena: &mut [u8], locked: bool, region: &mut Option<Region>, to_stdout: bool) -> Result<Out> {
     let mut i = In(msg);
     let mut o = Out::new(OK);
     match i.u8()? {
@@ -297,6 +309,9 @@ fn handle(msg: &[u8], arena: &mut [u8], locked: bool, region: &mut Option<Region
         }
         DECODE => {
             let (job, slots) = read_decode_job(&mut i, region.as_ref())?;
+            // only the output worker writes to standard output: the others'
+            // standard output is their answer channel
+            ensure!(job.out.is_some() || to_stdout, "this worker does not write to standard output");
             o.raw(&work::decode_to(&job, &slots, arena)?);
         }
         HASH => {
@@ -322,15 +337,27 @@ fn handle(msg: &[u8], arena: &mut [u8], locked: bool, region: &mut Option<Region
 struct Worker {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// the answers: the worker's stdout, or for the output worker its stderr
+    stdout: BufReader<Box<dyn Read + Send>>,
     /// shared with the worker for fragments; None: they go through the pipe
     region: Option<Region>,
 }
 
 impl Worker {
     fn start(exe: &Path) -> Result<(Self, bool)> {
+        Self::start_as(exe, false)
+    }
+
+    /// `to_stdout`: the output worker, writing restored data to this
+    /// program's standard output and answering over its stderr.
+    fn start_as(exe: &Path, to_stdout: bool) -> Result<(Self, bool)> {
         let mut cmd = Command::new(exe);
-        cmd.arg("worker").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        cmd.arg("worker").stdin(Stdio::piped());
+        if to_stdout {
+            cmd.arg("--stdout").stdout(Stdio::inherit()).stderr(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+        }
         // nothing of the main process's environment (passwords for scripts)
         cmd.env_clear();
         #[cfg(windows)]
@@ -339,7 +366,12 @@ impl Worker {
         }
         let mut child = cmd.spawn().with_context(|| format!("cannot start a worker ({})", exe.display()))?;
         let stdin = child.stdin.take().context("no worker stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("no worker stdout")?);
+        let answers: Box<dyn Read + Send> = if to_stdout {
+            Box::new(child.stderr.take().context("no worker stderr")?)
+        } else {
+            Box::new(child.stdout.take().context("no worker stdout")?)
+        };
+        let stdout = BufReader::new(answers);
         let region = Region::create(SHARED).ok();
         let mut hello = Out::new(HELLO);
         hello.raw(MAGIC).u32(VERSION);
@@ -399,6 +431,8 @@ pub(crate) struct WorkerPool {
     size: usize,
     state: Mutex<PoolState>,
     free: Condvar,
+    /// the output worker for restores to standard output, started when needed
+    out: Mutex<Option<Worker>>,
 }
 
 #[derive(Default)]
@@ -423,7 +457,7 @@ impl std::error::Error for NoWorker {}
 impl WorkerPool {
     pub(crate) fn new(size: usize) -> Result<Self> {
         let exe = std::env::current_exe().context("cannot find the program to start workers")?;
-        Ok(Self { exe, size: size.max(1), state: Mutex::new(PoolState::default()), free: Condvar::new() })
+        Ok(Self { exe, size: size.max(1), state: Mutex::new(PoolState::default()), free: Condvar::new(), out: Mutex::new(None) })
     }
 
     /// Starts one worker now, so a broken setup shows before a transfer.
@@ -501,6 +535,31 @@ impl WorkerPool {
         unreachable!("the loop returns")
     }
 
+    /// A segment to standard output through the output worker. Not tried
+    /// again when the worker dies: part of the segment may be out already.
+    fn to_stdout(&self, job: &DecodeJob, slots: &[Option<Vec<u8>>]) -> Result<[u8; 32]> {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if out.is_none() {
+            let (w, _) = Worker::start_as(&self.exe, true).map_err(|e| NoWorker(format!("{e:#}")))?;
+            *out = Some(w);
+        }
+        let w = out.as_mut().expect("started above");
+        let msg = decode_job(job, slots, w.region.as_mut());
+        let answer = send(&mut w.stdin, &msg.0).and_then(|_| receive(&mut w.stdout));
+        let reply = match answer {
+            Ok(r) => r,
+            Err(e) => {
+                *out = None;
+                bail!("the output worker ended unexpectedly: {e:#}");
+            }
+        };
+        match reply.first() {
+            Some(&OK) => In(&reply[1..]).array(),
+            Some(&FAILED) => bail!("{}", In(&reply[1..]).string().unwrap_or_else(|_| "the output worker failed".into())),
+            _ => bail!("the output worker answered nonsense"),
+        }
+    }
+
     /// A job whose answer is read from the message alone.
     fn run(&self, msg: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         self.with(&mut |_| Out(Zeroizing::new(msg.to_vec())), &mut |payload, _| Ok(Zeroizing::new(payload.to_vec())))
@@ -546,6 +605,9 @@ impl PlainWork for WorkerPool {
     }
 
     fn decode_to(&self, job: &DecodeJob, slots: Vec<Option<Vec<u8>>>) -> Result<[u8; 32]> {
+        if job.out.is_none() {
+            return self.to_stdout(job, &slots);
+        }
         self.with(&mut |region| decode_job(job, &slots, region), &mut |payload, _| In(payload).array())
     }
 
@@ -608,7 +670,7 @@ mod tests {
         assert_eq!(back.dek.as_ref(), enc.dek.as_ref());
         assert_eq!(back.file_id, enc.file_id);
 
-        let dec = DecodeJob { out: PathBuf::from("out.part"), offset: 42, ct_len: 100, k: 2, n: 3, dek: key([1; 32]), file_id: enc.file_id, index: 0, count: 1, size: 84 };
+        let dec = DecodeJob { out: Some(PathBuf::from("out.part")), offset: 42, ct_len: 100, k: 2, n: 3, dek: key([1; 32]), file_id: enc.file_id, index: 0, count: 1, size: 84 };
         let slots = vec![Some(vec![1, 2, 3]), None, Some(vec![])];
         let o = decode_job(&dec, &slots, None);
         let (back, back_slots) = read_decode_job(&mut In(&o.0[1..]), None).unwrap();
@@ -633,10 +695,10 @@ mod tests {
         let mut region = None;
         let mut hello = Out::new(HELLO);
         hello.raw(MAGIC).u32(VERSION + 1).bytes(b"").u64(0);
-        assert!(handle(&hello.0, &mut arena, true, &mut region).is_err());
+        assert!(handle(&hello.0, &mut arena, true, &mut region, false).is_err());
         let mut hello = Out::new(HELLO);
         hello.raw(MAGIC).u32(VERSION).bytes(b"").u64(0);
-        assert!(handle(&hello.0, &mut arena, true, &mut region).is_ok());
+        assert!(handle(&hello.0, &mut arena, true, &mut region, false).is_ok());
     }
 
     /// The real program next to the test binary (cargo builds it for the
@@ -652,7 +714,7 @@ mod tests {
     }
 
     fn pool(size: usize) -> WorkerPool {
-        WorkerPool { exe: program(), size, state: Mutex::new(PoolState::default()), free: Condvar::new() }
+        WorkerPool { exe: program(), size, state: Mutex::new(PoolState::default()), free: Condvar::new(), out: Mutex::new(None) }
     }
 
     fn temp_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -766,6 +828,38 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_output_worker_writes_plaintext_to_its_stdout_and_answers_on_stderr() {
+        let (path, data) = temp_file("out", 10_000);
+        let file_id = uuid::Uuid::new_v4();
+        let dek = key([5; 32]);
+        let plan = mistarcs_core::plain::InProcess { buffer: 1 << 16 }.plan(&path, 1 << 16).unwrap();
+        let enc = EncodeJob { path: path.clone(), offset: 0, len: data.len(), hash: plan.segment_hashes[0], dek: dek.clone(), file_id, index: 0, count: 1, size: data.len() as u64, k: 2, n: 3 };
+        let shards = mistarcs_core::plain::InProcess { buffer: 1 << 16 }.encode(&enc).unwrap();
+        let mut child = Command::new(program()).args(["worker", "--stdout"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (mut stdin, mut out, mut answers) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let mut hello = Out::new(HELLO);
+        hello.raw(MAGIC).u32(VERSION).bytes(b"").u64(0);
+        send(&mut stdin, &hello.0).unwrap();
+        assert_eq!(receive(&mut answers).unwrap()[0], OK);
+        let job = DecodeJob { out: None, offset: 0, ct_len: data.len() + mistarcs_core::crypto::TAG_LEN, k: 2, n: 3, dek, file_id, index: 0, count: 1, size: data.len() as u64 };
+        let slots: Vec<Option<Vec<u8>>> = vec![Some(shards[0].clone()), None, Some(shards[2].clone())];
+        send(&mut stdin, &decode_job(&job, &slots, None).0).unwrap();
+        let reply = receive(&mut answers).unwrap();
+        assert_eq!(reply[0], OK, "{}", String::from_utf8_lossy(&reply));
+        assert_eq!(In(&reply[1..]).array::<32>().unwrap(), plan.segment_hashes[0], "a single segment's piece is the file hash");
+        drop(stdin);
+        let mut written = Vec::new();
+        out.read_to_end(&mut written).unwrap();
+        assert_eq!(written, data);
+        assert!(child.wait().unwrap().success());
+        // an ordinary worker refuses: its stdout carries the answers
+        let (mut w, _) = Worker::start(&program()).unwrap();
+        let reply = w.call(&decode_job(&job, &slots, None).0);
+        assert!(format!("{:#}", reply.unwrap_err()).contains("does not write to standard output"));
         let _ = std::fs::remove_file(&path);
     }
 

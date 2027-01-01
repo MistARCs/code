@@ -1090,7 +1090,7 @@ impl Engine {
             // workers decrypt and write every segment at its place
             Some(p) => {
                 drop(f);
-                self.restore_with(m, &mut tokio::io::sink(), Some((p.clone(), part.clone()))).await
+                self.restore_with(m, &mut tokio::io::sink(), Some((p.clone(), Some(part.clone())))).await
             }
             None => {
                 let r = self.restore(m, &mut f).await;
@@ -1117,7 +1117,18 @@ impl Engine {
         self.restore_with(m, w, None).await
     }
 
-    async fn restore_with<W: AsyncWrite + Unpin>(&self, m: &FileManifest, w: &mut W, plain: Option<(Arc<dyn crate::plain::PlainWork>, PathBuf)>) -> Result<DownloadReport> {
+    /// Restores a file to standard output. With workers one of them decrypts
+    /// and writes it, segment by segment in order, so the plaintext never
+    /// passes this process (when the file hash can be put together from the
+    /// segments; otherwise this process does it, as without workers).
+    pub async fn restore_to_stdout(&self, m: &FileManifest) -> Result<DownloadReport> {
+        match &self.plain {
+            Some(p) if download::segments_fit(m) => self.restore_with(m, &mut tokio::io::sink(), Some((p.clone(), None))).await,
+            _ => self.restore(m, &mut tokio::io::stdout()).await,
+        }
+    }
+
+    async fn restore_with<W: AsyncWrite + Unpin>(&self, m: &FileManifest, w: &mut W, plain: Option<(Arc<dyn crate::plain::PlainWork>, Option<PathBuf>)>) -> Result<DownloadReport> {
         // nodes known to be down are left out from the start
         let down: HashSet<String> = self.nodes.keys().filter(|n| self.unreachable.down(n).is_some()).cloned().collect();
         let r = download::run(self.nodes.clone(), m, &self.options, w, self.progress.clone(), &down, plain).await;

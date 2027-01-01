@@ -121,12 +121,22 @@ struct Scheduler<'a> {
     head: usize,
     ready: BTreeMap<usize, Vec<u8>>,
     report: DownloadReport,
-    /// workers decrypt and write each segment at its place in this file
-    plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, std::path::PathBuf)>,
+    /// workers decrypt and write each segment at its place in this file, or
+    /// (no file) one worker writes them in order to its standard output
+    plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, Option<std::path::PathBuf>)>,
+    /// standard output through a worker: fragments of finished segments,
+    /// decoded in order when the write position reaches them
+    to_out: BTreeMap<usize, Vec<Option<Vec<u8>>>>,
     /// with workers: each segment's piece of the file hash
     pieces: BTreeMap<usize, [u8; 32]>,
     /// segments being decoded, several at once (one per worker)
     decoding: JoinSet<Decoded>,
+}
+
+/// Whether the file's hash can be put together from its segments' pieces.
+pub(crate) fn segments_fit(m: &FileManifest) -> bool {
+    let lengths: Vec<u64> = m.segments.iter().map(|s| s.len as u64).collect();
+    crate::plain::lengths_fit(&lengths)
 }
 
 pub(crate) async fn run<W: AsyncWrite + Unpin>(
@@ -136,7 +146,7 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
     w: &mut W,
     progress: Option<ProgressFn>,
     down: &std::collections::HashSet<String>,
-    plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, std::path::PathBuf)>,
+    plain: Option<(std::sync::Arc<dyn crate::plain::PlainWork>, Option<std::path::PathBuf>)>,
 ) -> Result<DownloadReport> {
     let started = Instant::now();
     let mut s = Scheduler::new(nodes, m, opt, down)?;
@@ -147,7 +157,15 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
 
     loop {
         // write finished segments in order
-        while let Some(data) = s.ready.remove(&s.head) {
+        loop {
+            // to standard output through a worker: decoded here, in order
+            if let Some(slots) = s.to_out.remove(&s.head) {
+                let (p, job) = s.decode_job(s.head);
+                let piece = tokio::task::spawn_blocking(move || p.decode_to(&job, slots)).await.context("decoder task failed")??;
+                s.pieces.insert(s.head, piece);
+                s.ready.insert(s.head, Vec::new());
+            }
+            let Some(data) = s.ready.remove(&s.head) else { break };
             // with workers the segment is in the file already
             if s.plain.is_none() {
                 hasher.update(&data);
@@ -194,10 +212,11 @@ pub(crate) async fn run<W: AsyncWrite + Unpin>(
             let pieces: Vec<[u8; 32]> = s.pieces.values().copied().collect();
             crate::plain::file_hash_from(&pieces)
         }
-        Some((p, path)) => {
+        Some((p, Some(path))) => {
             let (p, path) = (p.clone(), path.clone());
             tokio::task::spawn_blocking(move || p.hash_file(&path)).await.context("checksum task failed")??
         }
+        Some((_, None)) => bail!("the restored data cannot be checked: its segments do not make up the file hash"),
         None => hasher.finalize().to_hex().to_string(),
     };
     ensure!(hash == m.hash, "restored file checksum does not match");
@@ -302,6 +321,7 @@ impl<'a> Scheduler<'a> {
             plain: None,
             pieces: BTreeMap::new(),
             decoding: JoinSet::new(),
+            to_out: BTreeMap::new(),
             report,
         })
     }
@@ -508,26 +528,19 @@ impl<'a> Scheduler<'a> {
             }
         }
         let slots = std::mem::take(&mut s.slots);
+        if matches!(&self.plain, Some((_, None))) {
+            // standard output: written in order, when the write position is here
+            self.to_out.insert(seg, slots);
+            return Ok(());
+        }
         // the erasure coded data is the encrypted segment (plaintext + tag)
         let (k, n, ct_len) = (self.k, self.n, self.m.segments[seg].len as usize + TAG_LEN);
         let (dek, file_id, count, size) = (self.dek.clone(), self.m.file_id, self.total as u32, self.m.size);
         let index = seg as u32;
         let decoded = match &self.plain {
             // decoded and decrypted in a worker, written at its place there
-            Some((p, out)) => {
-                let job = crate::plain::DecodeJob {
-                    out: out.clone(),
-                    offset: self.m.segments[..seg].iter().map(|s| s.len as u64).sum(),
-                    ct_len,
-                    k,
-                    n,
-                    dek,
-                    file_id,
-                    index,
-                    count,
-                    size,
-                };
-                let p = p.clone();
+            Some(_) => {
+                let (p, job) = self.decode_job(seg);
                 tokio::task::spawn_blocking(move || p.decode_to(&job, slots).map(|piece| (Vec::new(), Some(piece))))
             }
             None => tokio::task::spawn_blocking(move || {
@@ -544,11 +557,25 @@ impl<'a> Scheduler<'a> {
     /// one from every segment, and every segment but the last of one size
     /// that fits (a power of two of at least 1 KiB).
     fn pieces_complete(&self) -> bool {
-        let segs = &self.m.segments;
-        let Some(first) = segs.first() else { return false };
-        self.pieces.len() == segs.len()
-            && (segs.len() == 1 || crate::plain::pieces_fit(first.len as u64))
-            && segs[..segs.len() - 1].iter().all(|s| s.len == first.len)
+        self.pieces.len() == self.m.segments.len() && segments_fit(self.m)
+    }
+
+    /// The worker job for segment `seg` (only with workers).
+    fn decode_job(&self, seg: usize) -> (std::sync::Arc<dyn crate::plain::PlainWork>, crate::plain::DecodeJob) {
+        let (p, out) = self.plain.as_ref().expect("decode jobs only with workers");
+        let job = crate::plain::DecodeJob {
+            out: out.clone(),
+            offset: self.m.segments[..seg].iter().map(|s| s.len as u64).sum(),
+            ct_len: self.m.segments[seg].len as usize + TAG_LEN,
+            k: self.k,
+            n: self.n,
+            dek: self.dek.clone(),
+            file_id: self.m.file_id,
+            index: seg as u32,
+            count: self.total as u32,
+            size: self.m.size,
+        };
+        (p.clone(), job)
     }
 
     /// Periodic check: hedge slow requests near the write position and help

@@ -81,9 +81,10 @@ by locking them into memory:
   They cost no speed worth mentioning: measured about 790 MiB/s up and
   750 MiB/s down with 4 workers, 640 / 800 without (details in
   ARCHITECTURE.md), far above what internet connections carry. The fragments
-  (ciphertext only) reach the main process through shared memory. If no worker starts, MistARCs says so and
-  carries on in the main process. `get -o -` (to standard output)
-  decrypts in the main process.
+  (ciphertext only) reach the main process through shared memory. If no
+  worker starts, MistARCs says so and carries on in the main process.
+  `get -o -` (to standard output) goes through one more worker that writes
+  the file to the program's output in order.
 - **How much may be locked** is the system's limit, `ulimit -l`. A normal
   user usually gets 8 MB, enough for the secrets, not for the whole process.
   It can be raised in `/etc/security/limits.conf`, e.g.
