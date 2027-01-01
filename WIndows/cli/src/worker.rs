@@ -578,7 +578,12 @@ mod tests {
         use mistarcs_core::{Catalog, Engine, EngineOptions};
         let (path, _) = temp_file("speed", 256 * 1024 * 1024);
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        for workers in [0, 1, 2, 3, 4] {
+        // MISTARCS_SPEED_WORKERS="0,4,8" picks the counts to measure
+        let counts: Vec<usize> = std::env::var("MISTARCS_SPEED_WORKERS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![0, 1, 2, 3, 4]);
+        for workers in counts {
             let nodes: Vec<(String, std::sync::Arc<dyn mistarcs_core::Backend>)> =
                 (0..5).map(|i| (format!("n{i}"), std::sync::Arc::new(Store::default()) as std::sync::Arc<dyn mistarcs_core::Backend>)).collect();
             let options = EngineOptions { segment_size: 1024 * 1024, probe_min_segments: 100_000, ..Default::default() };
