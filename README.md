@@ -1060,6 +1060,14 @@ SFTP verifies the server's host key (`host_key = "SHA256:…"`), which matters
 over Tor where a malicious exit node could impersonate the server;
 `host_key = "any"` disables this for a trusted local server.
 
+TLS connections (WebDAV, S3, IMAP, FTPS and the cloud APIs) trust what the
+system trust store trusts: publicly valid certificate chains. A server of your
+own (a NAS, your own Nextcloud or mail server) needs a publicly valid
+certificate — Let's Encrypt is free — or your own CA added to the system trust
+store. A refused certificate fails with the reason in plain words: not from a
+publicly trusted authority, issued for another name, or expired. (Tails forgets
+a CA added to its trust store at every restart.)
+
 > Live status: SFTP over Tor to an onion service, including a data round-trip,
 > was tested in Tails 7.19.1 (see `SpareFiles/wsl-testlab/README.md`).
 

@@ -6,6 +6,7 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 `idea` (raised, not yet decided).
 
 ## Done (today)
+- **Plain reason for a refused TLS certificate** (`feat/tls-error-hint`, decided 2027-01-01): a server certificate that is self-signed or from a private CA, issued for another name, or expired fails with that reason and what to do (a publicly valid chain, e.g. Let's Encrypt, or the own CA in the system trust store); MistARCs keeps trusting only the system trust store
 - **Database mirrored on the storages, four providers** (`feat/db-mirror`, decided 2027-01-01): local mode writes the database (master key + catalog) to the storages after every change; `init` asks for the second factor (codeword or YubiKey) and keeps the locator sealed in `db.key`, so changes need no second factor; a newer generation from another computer is never overwritten. A new computer: `init --restore`, add the accounts, `db pull` (accounts stay local and are typed in again). Files are stored only with storages at four different providers (guessed offline from kind and host, `provider=` overrides; `node list` shows them). Privacy mode: `db new` asks, without a default, whether the database stays on the stick (dead man's switch) or on the storages between sessions (`db.keep`)
 - Erasure coding (Reed-Solomon k-of-n), segmenting, self-healing `repair`, `move-fragments`
 - Dynamic download scheduler: speed test, speed chart, hedging (k+1), RAM window, skip slow nodes
@@ -215,6 +216,9 @@ encryption + erasure + distribution centrally.
 ### Process / quality
 - **External security/crypto audit** before any high-risk real-world use — planned
 - Live tests still open: SFTP data round-trip over real accounts, the full **Tor path**, and the **cloud connectors** (OneDrive/GDrive/Dropbox/Telegram) with throwaway accounts
+
+### Only on request (lowest priority)
+- **Own CA and key pinning per account** (`ca=<file>`, `pin=sha256:…`, the fingerprint shown by `node test` / `account add` to adopt on first use, a changed pin refused until confirmed): only if users ask for it, e.g. a Tails user with an own server whose CA would otherwise be forgotten at every restart. Until then: publicly valid certificates or the own CA in the system trust store (decided 2027-01-01)
 
 ## Decisions (this round)
 - **Compression:** optional, user-controlled; zstd in-core before encryption; exposed as a VFS folder/file setting; trade-off surfaced (see above).

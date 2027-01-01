@@ -358,7 +358,13 @@ impl HostCtx {
             })
             // only scheme and host in errors: paths and queries can carry secrets
             // (Telegram puts the bot token into the path, presigned URLs a signature)
-            .map_err(|e| io_err(format!("HTTP {}: {}", origin(&req.url), with_causes(&e.without_url()))))?;
+            .map_err(|e| {
+                let e = e.without_url();
+                match tls::certificate_hint(&e) {
+                    Some(hint) => io_err(format!("HTTP {}: {} ({hint})", origin(&req.url), with_causes(&e))),
+                    None => io_err(format!("HTTP {}: {}", origin(&req.url), with_causes(&e))),
+                }
+            })?;
         let head = serde_json::to_vec(&ResponseHead { status, headers }).map_err(io_err)?;
         Ok((head, bytes.to_vec()))
     }
