@@ -6,7 +6,7 @@ mod stick;
 mod files;
 mod health;
 mod accounts;
-mod nodes;
+pub(crate) mod nodes;
 mod plugins;
 mod vfs;
 

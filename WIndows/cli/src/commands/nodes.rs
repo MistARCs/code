@@ -88,10 +88,16 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
         }
 
         Cmd::Node(NodeCmd::List) => {
-            if ctx.remote && !ctx.stick() {
-                ctx.remote_state().await?; // usage counts come from the remote database
-            }
-            let engine = ctx.engine()?;
+            // usage counts come from the database; without one the storages
+            // are listed all the same (space, provider), with nothing stored
+            let no_db = if ctx.stick() {
+                ctx.stick_db()?.is_none()
+            } else if ctx.remote {
+                ctx.remote_state().await?.located.is_none()
+            } else {
+                false
+            };
+            let engine = if no_db { ctx.engine_nodes_only()? } else { ctx.engine()? };
             let usage = engine.node_usage();
             let set = ctx.nodes()?;
             // the space of every storage, asked at once
@@ -139,6 +145,9 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                 }
                 if let Err(e) = ctx.require_providers() {
                     s.push_str(&format!("\nnot ready to store files: {e:#}"));
+                }
+                if no_db {
+                    s.push_str(&format!("\n{}", no_database_note(ctx)));
                 }
                 let mut unknown = Vec::new();
                 let mut no_size = Vec::new();
@@ -379,5 +388,15 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
             Ok(0)
         }
         _ => unreachable!("not a nodes command"),
+    }
+}
+
+/// What to do when the storages hold no database for this password and
+/// second factor yet (privacy and remote mode).
+pub(crate) fn no_database_note(ctx: &Ctx) -> String {
+    if ctx.stick() {
+        crate::ctx::NO_STICK_DB.to_string()
+    } else {
+        "no database on the storages for this password and second factor yet: `mistarcs db push --new` creates an empty one (or check password, second factor and that the storages answer)".into()
     }
 }
