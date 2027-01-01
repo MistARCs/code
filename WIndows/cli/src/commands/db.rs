@@ -164,6 +164,12 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
                 let _ = remote_db::delete_version(&written, &all).await;
                 bail!("the database written with the new factor could not be found again; the old one is kept, nothing changed");
             }
+            // what else opens with password + factor follows the new one before
+            // the old database goes; if it cannot, the new copy goes instead
+            if let Err(e) = follow_new_factor(ctx, &state.locator, &new_locator) {
+                let _ = remote_db::delete_version(&written, &all).await;
+                return Err(e.context("the database with the old factor is kept, nothing changed"));
+            }
             let mut failed = remote_db::delete_version(&located.current, &all).await;
             for v in &located.stale {
                 failed += remote_db::delete_version(v, &all).await;
@@ -445,4 +451,27 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx, config_path: PathBuf) -> Result<u8>
         }
         _ => unreachable!("not a db command"),
     }
+}
+
+/// After `db factor`: the files sealed with password + second factor follow
+/// the new factor. Remote mode: the encrypted node file (--nodes-file).
+/// Local mode: `db.key`, the locator the mirror writes the database with.
+fn follow_new_factor(ctx: &Ctx, old: &DbLocator, new: &DbLocator) -> Result<()> {
+    if ctx.remote
+        && let Some(path) = &ctx.nodes_file
+    {
+        let (file, _) = config::load_stick(path, &old.node_file_key(), config::PRIVATE_NODE_FILE_AAD)
+            .with_context(|| format!("cannot open the node file {} with the old factor", path.display()))?;
+        config::save_stick(path, &new.node_file_key(), config::PRIVATE_NODE_FILE_AAD, &file)
+            .with_context(|| format!("cannot seal the node file {} with the new factor", path.display()))?;
+        if !ctx.quiet && !ctx.json {
+            eprintln!("the node file {} now opens with the new factor", path.display());
+        }
+    }
+    if ctx.mirror_on() && ctx.mirror_path().exists() {
+        let generation = ctx.mirror_generation()?;
+        crate::mirror::save(&ctx.mirror_path(), &*ctx.keys()?, &crate::mirror::Mirror { root: new.root().clone(), generation })
+            .context("cannot keep the new factor's locator in db.key")?;
+    }
+    Ok(())
 }

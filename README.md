@@ -781,6 +781,10 @@ mistarcs db yubikey restore      # program a replacement key from the backup sec
 - Switching finds the database with the current factor, writes the same
   version with the new one, checks that it can be found, then deletes the old
   one; `[db] factor` in config.toml records the choice.
+- What else opens with password + factor follows before the old version goes:
+  the encrypted node file in remote mode (`--nodes-file`), and `db.key` in
+  local mode, so the mirror writes with the new factor from then on. If that
+  fails, the new copy is removed again and nothing changes.
 - The challenge sent to the key is derived from the master password: a stolen
   key alone gives nothing, every password guess would need a touch.
 - The backup secret (40 hex digits) replaces the key: when the key is missing
