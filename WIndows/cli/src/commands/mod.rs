@@ -89,10 +89,10 @@ pub(crate) async fn exec(cli: Cli, ctx: &Ctx, home: PathBuf, config_path: PathBu
         }
         cmd @ (Cmd::Init { .. } | Cmd::Unlock | Cmd::Vault(_)) => vault::run(cmd, ctx, home, config_path).await,
         // privacy mode with a stick: the database lives on the stick
-        cmd @ Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Status | DbCmd::Copy { .. } | DbCmd::Config { .. }) if ctx.stick() => {
+        cmd @ Cmd::Db(DbCmd::New { .. } | DbCmd::Store | DbCmd::Fetch | DbCmd::Status | DbCmd::Copy { .. } | DbCmd::Config { .. }) if ctx.stick() => {
             stick::run(cmd, ctx).await
         }
-        Cmd::Db(DbCmd::New | DbCmd::Store | DbCmd::Fetch | DbCmd::Copy { .. } | DbCmd::Config { .. }) => {
+        Cmd::Db(DbCmd::New { .. } | DbCmd::Store | DbCmd::Fetch | DbCmd::Copy { .. } | DbCmd::Config { .. }) => {
             bail!("db new, store, fetch, copy and config are for privacy mode with a stick file (--nodes-file)")
         }
         Cmd::Db(DbCmd::Push { .. } | DbCmd::Pull { .. }) if ctx.stick() => {

@@ -113,11 +113,11 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         Some((code, auto)) => (code, auto),
                         None => ("-".into(), false),
                     };
-                    json!({ "name": name, "kind": kind, "class": class, "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error, "size": size, "size_missing": ctx.lacks_size(name) })
+                    json!({ "name": name, "kind": kind, "class": class, "provider": set.provider(name), "jurisdiction": juris, "jurisdiction_guessed": juris_auto, "files": u.files, "fragments": u.fragments, "bytes": u.bytes, "quota": quota, "space": space_text, "space_error": space_error, "size": size, "size_missing": ctx.lacks_size(name) })
                 })
                 .collect();
             ctx.out(json!(rows), || {
-                let mut s = format!("{:<16} {:<10} {:<13} {:<7} {:>6} {:>10} {:>12}  {}", "NODE", "KIND", "CLASS", "JURIS", "FILES", "FRAGMENTS", "SIZE", "SPACE");
+                let mut s = format!("{:<16} {:<10} {:<14} {:<13} {:<7} {:>6} {:>10} {:>12}  {}", "NODE", "KIND", "PROVIDER", "CLASS", "JURIS", "FILES", "FRAGMENTS", "SIZE", "SPACE");
                 for r in &rows {
                     // a guessed jurisdiction is shown with a trailing "?"
                     let juris = match (r["jurisdiction"].as_str().unwrap_or("-"), r["jurisdiction_guessed"].as_bool().unwrap_or(false)) {
@@ -125,9 +125,10 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         (j, false) => j.to_string(),
                     };
                     s.push_str(&format!(
-                        "\n{:<16} {:<10} {:<13} {:<7} {:>6} {:>10} {:>12}  {}",
+                        "\n{:<16} {:<10} {:<14} {:<13} {:<7} {:>6} {:>10} {:>12}  {}",
                         r["name"].as_str().unwrap_or(""),
                         r["kind"].as_str().unwrap_or(""),
+                        r["provider"].as_str().unwrap_or("-"),
                         r["class"].as_str().unwrap_or(""),
                         juris,
                         r["files"].as_u64().unwrap_or(0),
@@ -135,6 +136,9 @@ pub(crate) async fn run(cmd: Cmd, ctx: &Ctx) -> Result<u8> {
                         human(r["bytes"].as_u64().unwrap_or(0)),
                         r["space"].as_str().unwrap_or("-")
                     ));
+                }
+                if let Err(e) = ctx.require_providers() {
+                    s.push_str(&format!("\nnot ready to store files: {e:#}"));
                 }
                 let mut unknown = Vec::new();
                 let mut no_size = Vec::new();

@@ -6,6 +6,7 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 `idea` (raised, not yet decided).
 
 ## Done (today)
+- **Database mirrored on the storages, four providers** (`feat/db-mirror`, decided 2027-01-01): local mode writes the database (master key + catalog) to the storages after every change; `init` asks for the second factor (codeword or YubiKey) and keeps the locator sealed in `db.key`, so changes need no second factor; a newer generation from another computer is never overwritten. A new computer: `init --restore`, add the accounts, `db pull` (accounts stay local and are typed in again). Files are stored only with storages at four different providers (guessed offline from kind and host, `provider=` overrides; `node list` shows them). Privacy mode: `db new` asks, without a default, whether the database stays on the stick (dead man's switch) or on the storages between sessions (`db.keep`)
 - Erasure coding (Reed-Solomon k-of-n), segmenting, self-healing `repair`, `move-fragments`
 - Dynamic download scheduler: speed test, speed chart, hedging (k+1), RAM window, skip slow nodes
 - Encryption: per-file XChaCha20-Poly1305; Argon2id vault; key slots; encrypted catalog; encrypted fragment headers; **maintenance key vs. content key split**

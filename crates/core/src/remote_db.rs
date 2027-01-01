@@ -67,6 +67,17 @@ pub enum SecondFactor<'a> {
 }
 
 impl DbLocator {
+    /// The derived root, to keep it sealed on this computer (local mode:
+    /// the database mirror is written without asking the second factor).
+    pub fn root(&self) -> &SecretKey {
+        &self.root
+    }
+
+    /// A locator from a root kept with [`DbLocator::root`].
+    pub fn from_root(root: SecretKey) -> Self {
+        Self { root }
+    }
+
     /// Password + codeword.
     pub fn derive(password: &[u8], codeword: &str) -> Result<Self> {
         Self::derive_with(password, SecondFactor::Codeword(codeword))
