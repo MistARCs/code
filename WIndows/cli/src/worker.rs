@@ -2,7 +2,8 @@
 //! the work on file plaintext in a locked arena (see ARCHITECTURE.md,
 //! "Plaintext only in locked worker arenas"). The main process talks to a
 //! worker over its stdin/stdout: length-prefixed messages, a version
-//! handshake first, one job at a time.
+//! handshake first, one job at a time. The fragments of a segment (only
+//! ciphertext) go through a shared memory region instead, when it fits.
 
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,12 +14,17 @@ use anyhow::{Context, Result, bail, ensure};
 use mistarcs_core::plain::{DecodeJob, EncodeJob, Plan, PlainWork, work};
 use zeroize::Zeroizing;
 
+use crate::shm::Region;
+
 /// Size of every worker's locked arena: a whole segment of plaintext fits,
 /// and it stays within the usual limit of 8 MB locked memory per process.
 pub(crate) const ARENA: usize = 6 * 1024 * 1024;
 /// The protocol; worker and main process are the same program, but a worker
 /// of another build is refused.
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
+/// Shared memory per worker for the fragments of one segment: a 4 MiB
+/// segment at k = 3 of 5 needs about 7 MiB; larger jobs use the pipe.
+const SHARED: usize = 32 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"MSTW";
 /// Largest message (fragments of a segment and their framing).
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
@@ -28,6 +34,7 @@ const PLAN: u8 = 2;
 const ENCODE: u8 = 3;
 const DECODE: u8 = 4;
 const HASH: u8 = 5;
+const PLAN_PART: u8 = 6;
 const OK: u8 = 0;
 const FAILED: u8 = 1;
 
@@ -143,20 +150,45 @@ fn read_encode_job(i: &mut In) -> Result<EncodeJob> {
     })
 }
 
-fn decode_job(j: &DecodeJob, slots: &[Option<Vec<u8>>]) -> Out {
+/// A decode job; the fragments go into `region` when they fit (the message
+/// then carries only their lengths), otherwise into the message.
+fn decode_job(j: &DecodeJob, slots: &[Option<Vec<u8>>], region: Option<&mut Region>) -> Out {
     let mut o = Out::new(DECODE);
     o.path(&j.out).u64(j.offset).u32(j.ct_len as u32).u32(j.k as u32).u32(j.n as u32).raw(j.dek.as_ref()).raw(j.file_id.as_bytes());
     o.u32(j.index).u32(j.count).u64(j.size).u32(slots.len() as u32);
-    for s in slots {
-        match s {
-            Some(b) => o.u8(1).bytes(b),
-            None => o.u8(0),
-        };
+    let total: usize = slots.iter().flatten().map(Vec::len).sum();
+    match region {
+        Some(r) if total <= r.len() => {
+            o.u8(1);
+            let mem = r.bytes_mut();
+            let mut at = 0;
+            for s in slots {
+                match s {
+                    Some(b) => {
+                        mem[at..at + b.len()].copy_from_slice(b);
+                        at += b.len();
+                        o.u8(1).u32(b.len() as u32);
+                    }
+                    None => {
+                        o.u8(0);
+                    }
+                }
+            }
+        }
+        _ => {
+            o.u8(0);
+            for s in slots {
+                match s {
+                    Some(b) => o.u8(1).bytes(b),
+                    None => o.u8(0),
+                };
+            }
+        }
     }
     o
 }
 
-fn read_decode_job(i: &mut In) -> Result<(DecodeJob, Vec<Option<Vec<u8>>>)> {
+fn read_decode_job(i: &mut In, region: Option<&Region>) -> Result<(DecodeJob, Vec<Option<Vec<u8>>>)> {
     let job = DecodeJob {
         out: i.path()?,
         offset: i.u64()?,
@@ -170,9 +202,25 @@ fn read_decode_job(i: &mut In) -> Result<(DecodeJob, Vec<Option<Vec<u8>>>)> {
         size: i.u64()?,
     };
     let count = i.u32()? as usize;
+    let shared = i.u8()? == 1;
+    let mem = match (shared, region) {
+        (true, Some(r)) => r.bytes(),
+        (true, None) => bail!("fragments in shared memory, but none is mapped"),
+        (false, _) => &[][..],
+    };
     let mut slots = Vec::with_capacity(count);
+    let mut at = 0usize;
     for _ in 0..count {
-        slots.push(if i.u8()? == 1 { Some(i.bytes()?.to_vec()) } else { None });
+        slots.push(match (i.u8()?, shared) {
+            (1, true) => {
+                let len = i.u32()? as usize;
+                let b = mem.get(at..at + len).context("fragment outside the shared memory")?;
+                at += len;
+                Some(b.to_vec())
+            }
+            (1, false) => Some(i.bytes()?.to_vec()),
+            _ => None,
+        });
     }
     Ok((job, slots))
 }
@@ -184,13 +232,14 @@ pub(crate) fn serve() -> u8 {
     crate::memguard::harden_process();
     let mut arena = Zeroizing::new(vec![0u8; ARENA]);
     let locked = crate::memguard::lock_arena(arena.as_ptr(), arena.len());
+    let mut region: Option<Region> = None;
     let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
     loop {
         let msg = match receive(&mut input) {
             Ok(m) => m,
             Err(_) => return 0, // the main process is gone or done
         };
-        let reply = match handle(&msg, &mut arena, locked) {
+        let reply = match handle(&msg, &mut arena, locked, &mut region) {
             Ok(o) => o,
             Err(e) => {
                 let mut o = Out::new(FAILED);
@@ -204,14 +253,17 @@ pub(crate) fn serve() -> u8 {
     }
 }
 
-fn handle(msg: &[u8], arena: &mut [u8], locked: bool) -> Result<Out> {
+fn handle(msg: &[u8], arena: &mut [u8], locked: bool, region: &mut Option<Region>) -> Result<Out> {
     let mut i = In(msg);
     let mut o = Out::new(OK);
     match i.u8()? {
         HELLO => {
             ensure!(i.take(4)? == MAGIC, "not a MistARCs main process");
             ensure!(i.u32()? == VERSION, "another version of MistARCs");
-            o.raw(MAGIC).u32(VERSION).u32(arena.len() as u32).u8(locked as u8);
+            let (name, len) = (i.string()?, i.u64()? as usize);
+            // without it the fragments go through the pipe
+            *region = if name.is_empty() { None } else { Region::open(&name, len).ok() };
+            o.raw(MAGIC).u32(VERSION).u32(arena.len() as u32).u8(locked as u8).u8(region.is_some() as u8);
         }
         PLAN => {
             let path = i.path()?;
@@ -223,18 +275,42 @@ fn handle(msg: &[u8], arena: &mut [u8], locked: bool) -> Result<Out> {
         }
         ENCODE => {
             let shards = work::encode(&read_encode_job(&mut i)?, arena)?;
-            o.u32(shards.len() as u32);
-            for s in &shards {
-                o.bytes(s);
+            let total: usize = shards.iter().map(Vec::len).sum();
+            match region.as_mut() {
+                Some(r) if total <= r.len() => {
+                    o.u8(1).u32(shards.len() as u32);
+                    let mem = r.bytes_mut();
+                    let mut at = 0;
+                    for s in &shards {
+                        mem[at..at + s.len()].copy_from_slice(s);
+                        at += s.len();
+                        o.u32(s.len() as u32);
+                    }
+                }
+                _ => {
+                    o.u8(0).u32(shards.len() as u32);
+                    for s in &shards {
+                        o.bytes(s);
+                    }
+                }
             }
         }
         DECODE => {
-            let (job, slots) = read_decode_job(&mut i)?;
-            work::decode_to(&job, &slots, arena)?;
+            let (job, slots) = read_decode_job(&mut i, region.as_ref())?;
+            o.raw(&work::decode_to(&job, &slots, arena)?);
         }
         HASH => {
             let hash = work::hash_file(&i.path()?, arena)?;
             o.bytes(hash.as_bytes());
+        }
+        PLAN_PART => {
+            let path = i.path()?;
+            let (segment_size, first, count) = (i.u32()? as usize, i.u32()?, i.u32()?);
+            let (size, part) = work::plan_part(&path, segment_size, first, count, arena)?;
+            o.u64(size).u32(part.len() as u32);
+            for (h, p) in &part {
+                o.raw(h).raw(p);
+            }
         }
         t => bail!("unknown worker job {t}"),
     }
@@ -247,6 +323,8 @@ struct Worker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// shared with the worker for fragments; None: they go through the pipe
+    region: Option<Region>,
 }
 
 impl Worker {
@@ -262,14 +340,26 @@ impl Worker {
         let mut child = cmd.spawn().with_context(|| format!("cannot start a worker ({})", exe.display()))?;
         let stdin = child.stdin.take().context("no worker stdin")?;
         let stdout = BufReader::new(child.stdout.take().context("no worker stdout")?);
-        let mut w = Self { child, stdin, stdout };
+        let region = Region::create(SHARED).ok();
         let mut hello = Out::new(HELLO);
         hello.raw(MAGIC).u32(VERSION);
+        match &region {
+            Some(r) => hello.bytes(r.name().as_bytes()).u64(r.len() as u64),
+            None => hello.bytes(b"").u64(0),
+        };
+        let mut w = Self { child, stdin, stdout, region };
         let reply = w.call(&hello.0)?;
         let mut i = In(&reply);
         ensure!(i.take(4)? == MAGIC && i.u32()? == VERSION, "the worker is another version of MistARCs");
         let _arena = i.u32()?;
         let locked = i.u8()? == 1;
+        let mapped = i.u8()? == 1;
+        if let Some(r) = &w.region {
+            r.unlink();
+        }
+        if !mapped {
+            w.region = None;
+        }
         Ok((w, locked))
     }
 
@@ -297,6 +387,11 @@ impl Drop for Worker {
         let _ = self.child.wait();
     }
 }
+
+/// Writes a job's message; may put fragments into the worker's shared memory.
+type JobFn<'a> = dyn FnMut(Option<&mut Region>) -> Out + 'a;
+/// Reads a job's answer: the payload, and the worker's shared memory.
+type DoneFn<'a, T> = dyn FnMut(&[u8], Option<&Region>) -> Result<T> + 'a;
 
 /// The workers of one run, started when the first job comes.
 pub(crate) struct WorkerPool {
@@ -371,26 +466,28 @@ impl WorkerPool {
         self.free.notify_one();
     }
 
-    /// Runs a job on a free worker. A worker that dies is replaced and the
-    /// job tried once more; an error the worker reports is the job's error.
-    fn run(&self, msg: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    /// Runs a job on a free worker: `job` writes the message (and may put
+    /// fragments into the worker's shared memory), `done` reads the answer's
+    /// payload (and the shared memory) while the worker is still held. A
+    /// worker that dies is replaced and the job tried once more; an error the
+    /// worker reports is the job's error.
+    fn with<T>(&self, job: &mut JobFn<'_>, done: &mut DoneFn<'_, T>) -> Result<T> {
         for attempt in 0..2 {
             let mut w = self.take()?;
-            send(&mut w.stdin, msg).ok();
+            let msg = job(w.region.as_mut());
+            send(&mut w.stdin, &msg.0).ok();
             match receive(&mut w.stdout) {
-                Ok(mut reply) => {
-                    self.give_back(w);
-                    return match reply.first() {
-                        Some(&OK) => {
-                            reply.remove(0);
-                            Ok(reply)
-                        }
+                Ok(reply) => {
+                    let result = match reply.first() {
+                        Some(&OK) => done(&reply[1..], w.region.as_ref()),
                         Some(&FAILED) => {
                             let mut i = In(&reply[1..]);
-                            bail!("{}", i.string().unwrap_or_else(|_| "the worker failed".into()))
+                            Err(anyhow::anyhow!("{}", i.string().unwrap_or_else(|_| "the worker failed".into())))
                         }
-                        _ => bail!("a worker answered nonsense"),
+                        _ => Err(anyhow::anyhow!("a worker answered nonsense")),
                     };
+                    self.give_back(w);
+                    return result;
                 }
                 Err(e) => {
                     drop(w);
@@ -402,6 +499,11 @@ impl WorkerPool {
             }
         }
         unreachable!("the loop returns")
+    }
+
+    /// A job whose answer is read from the message alone.
+    fn run(&self, msg: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        self.with(&mut |_| Out(Zeroizing::new(msg.to_vec())), &mut |payload, _| Ok(Zeroizing::new(payload.to_vec())))
     }
 }
 
@@ -422,14 +524,40 @@ impl PlainWork for WorkerPool {
     }
 
     fn encode(&self, job: &EncodeJob) -> Result<Vec<Vec<u8>>> {
-        let reply = self.run(&encode_job(job).0)?;
-        let mut i = In(&reply);
-        let count = i.u32()? as usize;
-        (0..count).map(|_| Ok(i.bytes()?.to_vec())).collect()
+        let msg = encode_job(job);
+        self.with(&mut |_| Out(Zeroizing::new(msg.0.to_vec())), &mut |payload, region| {
+            let mut i = In(payload);
+            let shared = i.u8()? == 1;
+            let count = i.u32()? as usize;
+            if !shared {
+                return (0..count).map(|_| Ok(i.bytes()?.to_vec())).collect();
+            }
+            let mem = region.context("fragments in shared memory, but none is mapped")?.bytes();
+            let mut at = 0usize;
+            (0..count)
+                .map(|_| {
+                    let len = i.u32()? as usize;
+                    let s = mem.get(at..at + len).context("fragment outside the shared memory")?;
+                    at += len;
+                    Ok(s.to_vec())
+                })
+                .collect()
+        })
     }
 
-    fn decode_to(&self, job: &DecodeJob, slots: Vec<Option<Vec<u8>>>) -> Result<()> {
-        self.run(&decode_job(job, &slots).0).map(|_| ())
+    fn decode_to(&self, job: &DecodeJob, slots: Vec<Option<Vec<u8>>>) -> Result<[u8; 32]> {
+        self.with(&mut |region| decode_job(job, &slots, region), &mut |payload, _| In(payload).array())
+    }
+
+    fn plan_part(&self, path: &Path, segment_size: usize, first: u32, count: u32) -> Result<mistarcs_core::plain::PlanPart> {
+        let mut o = Out::new(PLAN_PART);
+        o.path(path).u32(segment_size as u32).u32(first).u32(count);
+        let reply = self.run(&o.0)?;
+        let mut i = In(&reply);
+        let size = i.u64()?;
+        let n = i.u32()? as usize;
+        let part = (0..n).map(|_| Ok((i.array()?, i.array()?))).collect::<Result<Vec<_>>>()?;
+        Ok((size, part))
     }
 
     fn hash_file(&self, path: &Path) -> Result<String> {
@@ -441,6 +569,10 @@ impl PlainWork for WorkerPool {
 
     fn max_segment(&self) -> usize {
         ARENA
+    }
+
+    fn lanes(&self) -> usize {
+        self.size
     }
 }
 
@@ -478,23 +610,33 @@ mod tests {
 
         let dec = DecodeJob { out: PathBuf::from("out.part"), offset: 42, ct_len: 100, k: 2, n: 3, dek: key([1; 32]), file_id: enc.file_id, index: 0, count: 1, size: 84 };
         let slots = vec![Some(vec![1, 2, 3]), None, Some(vec![])];
-        let o = decode_job(&dec, &slots);
-        let (back, back_slots) = read_decode_job(&mut In(&o.0[1..])).unwrap();
-        assert_eq!((back.out, back.offset, back.ct_len, back.k, back.n), (dec.out, 42, 100, 2, 3));
+        let o = decode_job(&dec, &slots, None);
+        let (back, back_slots) = read_decode_job(&mut In(&o.0[1..]), None).unwrap();
+        assert_eq!((back.out.clone(), back.offset, back.ct_len, back.k, back.n), (dec.out.clone(), 42, 100, 2, 3));
         assert_eq!(back_slots, slots);
         // truncated messages are refused, not read past the end
-        assert!(read_decode_job(&mut In(&o.0[1..o.0.len() - 1])).is_err());
+        assert!(read_decode_job(&mut In(&o.0[1..o.0.len() - 1]), None).is_err());
+        // through shared memory: the same fragments
+        let mut main = Region::create(1 << 16).unwrap();
+        let worker = Region::open(main.name(), main.len()).unwrap();
+        main.unlink();
+        let o = decode_job(&dec, &slots, Some(&mut main));
+        assert!(o.0.len() < 200, "the fragments are not in the message");
+        let (_, back_slots) = read_decode_job(&mut In(&o.0[1..]), Some(&worker)).unwrap();
+        assert_eq!(back_slots, slots);
+        assert!(read_decode_job(&mut In(&o.0[1..]), None).is_err());
     }
 
     #[test]
     fn a_worker_refuses_another_version() {
         let mut arena = vec![0u8; 1024];
+        let mut region = None;
         let mut hello = Out::new(HELLO);
-        hello.raw(MAGIC).u32(VERSION + 1);
-        assert!(handle(&hello.0, &mut arena, true).is_err());
+        hello.raw(MAGIC).u32(VERSION + 1).bytes(b"").u64(0);
+        assert!(handle(&hello.0, &mut arena, true, &mut region).is_err());
         let mut hello = Out::new(HELLO);
-        hello.raw(MAGIC).u32(VERSION);
-        assert!(handle(&hello.0, &mut arena, true).is_ok());
+        hello.raw(MAGIC).u32(VERSION).bytes(b"").u64(0);
+        assert!(handle(&hello.0, &mut arena, true, &mut region).is_ok());
     }
 
     /// The real program next to the test binary (cargo builds it for the
@@ -570,39 +712,59 @@ mod tests {
     }
 
     /// Speed with and without workers: `cargo test --release -p mistarcs
-    /// workers_speed -- --ignored --nocapture`.
+    /// workers_speed -- --ignored --nocapture`. Environment:
+    /// `MISTARCS_SPEED_WORKERS="0,4,8"` the counts, `MISTARCS_SPEED_MB` the
+    /// file size (256), `MISTARCS_SPEED_DIR` where the file lies (temp).
+    /// Every count runs twice with the same workers; the second run counts
+    /// (the first starts the workers).
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "measurement"]
     async fn workers_speed() {
         use mistarcs_core::crypto::{Keys, random_key};
         use mistarcs_core::{Catalog, Engine, EngineOptions};
-        let (path, _) = temp_file("speed", 256 * 1024 * 1024);
+        let env = |k: &str| std::env::var(k).ok();
+        let mb: usize = env("MISTARCS_SPEED_MB").and_then(|v| v.parse().ok()).unwrap_or(256);
+        let dir = env("MISTARCS_SPEED_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path = dir.join(format!("mistarcs-worker-speed-{}", uuid::Uuid::new_v4()));
+        let mut data = vec![0u8; 1024 * 1024];
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            for i in 0..mb {
+                for (j, b) in data.iter_mut().enumerate() {
+                    *b = (i * 31 + j * 7 + j / 251) as u8;
+                }
+                f.write_all(&data).unwrap();
+            }
+        }
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        // MISTARCS_SPEED_WORKERS="0,4,8" picks the counts to measure
-        let counts: Vec<usize> = std::env::var("MISTARCS_SPEED_WORKERS")
-            .ok()
+        let counts: Vec<usize> = env("MISTARCS_SPEED_WORKERS")
             .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
             .unwrap_or_else(|| vec![0, 1, 2, 3, 4]);
         for workers in counts {
-            let nodes: Vec<(String, std::sync::Arc<dyn mistarcs_core::Backend>)> =
-                (0..5).map(|i| (format!("n{i}"), std::sync::Arc::new(Store::default()) as std::sync::Arc<dyn mistarcs_core::Backend>)).collect();
-            let options = EngineOptions { segment_size: 1024 * 1024, probe_min_segments: 100_000, ..Default::default() };
-            let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
-            e.set_keys(std::sync::Arc::new(Keys::from_master(random_key())));
-            if workers > 0 {
-                e.set_plain_work(std::sync::Arc::new(pool(workers)));
+            let pool: Option<std::sync::Arc<WorkerPool>> = (workers > 0).then(|| std::sync::Arc::new(pool(workers)));
+            for round in 0..2 {
+                let nodes: Vec<(String, std::sync::Arc<dyn mistarcs_core::Backend>)> =
+                    (0..5).map(|i| (format!("n{i}"), std::sync::Arc::new(Store::default()) as std::sync::Arc<dyn mistarcs_core::Backend>)).collect();
+                let options = EngineOptions { probe_min_segments: 100_000, ..Default::default() };
+                let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+                e.set_keys(std::sync::Arc::new(Keys::from_master(random_key())));
+                if let Some(p) = &pool {
+                    e.set_plain_work(p.clone());
+                }
+                let names: Vec<String> = (0..5).map(|i| format!("n{i}")).collect();
+                let t = std::time::Instant::now();
+                e.put_file(&path, "/speed", &names, 3, false).await.unwrap();
+                let up = t.elapsed();
+                let out = dir.join(format!("mistarcs-worker-speed-out-{}", uuid::Uuid::new_v4()));
+                let t = std::time::Instant::now();
+                e.get_file("/speed", &out).await.unwrap();
+                let down = t.elapsed();
+                let _ = std::fs::remove_file(&out);
+                if round == 1 {
+                    let mbs = |d: std::time::Duration| mb as f64 / d.as_secs_f64();
+                    println!("{cores} cores, {workers} workers: up {:.0} MiB/s, down {:.0} MiB/s", mbs(up), mbs(down));
+                }
             }
-            let names: Vec<String> = (0..5).map(|i| format!("n{i}")).collect();
-            let t = std::time::Instant::now();
-            e.put_file(&path, "/speed", &names, 3, false).await.unwrap();
-            let up = t.elapsed();
-            let out = std::env::temp_dir().join(format!("mistarcs-worker-speed-out-{}", uuid::Uuid::new_v4()));
-            let t = std::time::Instant::now();
-            e.get_file("/speed", &out).await.unwrap();
-            let down = t.elapsed();
-            let _ = std::fs::remove_file(&out);
-            let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
-            println!("{cores} cores, {workers} workers: up {:.0} MiB/s, down {:.0} MiB/s", mbs(up), mbs(down));
         }
         let _ = std::fs::remove_file(&path);
     }
