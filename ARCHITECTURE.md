@@ -438,8 +438,13 @@ Y").
 - Should `db store` remove the database from the stick by default, or ask?
 - Migration: a privacy database that exists only on the storages today is
   moved with `db fetch` on first start.
-- Container size: 2 MiB instead of 4 MiB as the default (halves the cost of
-  small files and of `db store`; the engine already shrinks segments to fit).
+- ~~Container size: 2 MiB instead of 4 MiB~~: decided and done
+  (`feat/containers-2mib`): 2 MiB plus 4 KiB for the fragments' headers and
+  tags, so the fragments of power-of-two segments fit exactly; a segment the
+  engine shrinks to fit a storage is rounded down to a power of two, so its
+  file hash still comes from segment pieces. Halves small files and database
+  writes in privacy mode. Containers of 4 MiB written before stay readable;
+  only those whose live part fits into the new size are filled up.
 
 ## Privacy mode: the decoy vault
 

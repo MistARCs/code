@@ -29,7 +29,7 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 
 ### Privacy mode: database on the stick (decided 2026-12-30)
 - **Database on the stick, in one place at a time** — done (`feat/privacy-stick-db`; `db new`, `db store`, `db fetch`, `db status`, `db copy`; tested over Tor in Tails: `db fetch` of an older wandering database, uploads without any database traffic, `db store`), design in ARCHITECTURE.md ("Privacy mode: the database on the stick"): while working the database is in RAM and written to an encrypted stick file after every change; `db store` moves it to the storages once, `db fetch` back; the nodes travel inside the database, so a lost node file is rebuilt from the database; losing the stick while it holds the database is the intended dead man's switch. Reason: today every change rewrites the whole wandering database (measured ~1.5 KB per file + ~1.1 KB per 4 MiB segment, tens to hundreds of MB), unusable over Tor
-- **Container size 2 MiB** — planned (open question in the design): halves small files and database writes; segments already shrink to fit
+- **Container size 2 MiB** — done (`feat/containers-2mib`): 2 MiB + 4 KiB (headroom for fragment headers, so power-of-two segments fit exactly); shrunk segments are rounded down to a power of two; old 4 MiB containers stay readable
 - **Tree-shaped database** (copy-on-write objects per directory and per file manifest) — idea, only to make `db store` and remote mode cheaper
 
 ### Live-test findings (2026-12-30, Tails over Tor)
@@ -38,7 +38,7 @@ nothing falls through the cracks. Status: `planned` (agreed direction) or
 - **Database write and one failing storage** — fixed (`fix/db-write-spare-node`): a refused fragment goes to another released storage
 - **Half-empty containers on storages with one connection** — fixed (`fix/container-fill-single-stream`)
 - **defrag silent and one storage after the other** — fixed (`fix/defrag-parallel-progress`)
-- **Shell start without a database** — fixed with the stick (`feat/privacy-stick-db`): when the stick holds no database the shell starts unlocked and says `db fetch` / `db new`; without a stick (remote mode) still to do
+- **Shell start without a database** — fixed with the stick (`feat/privacy-stick-db`): when the stick holds no database the shell starts unlocked and says `db fetch` / `db new`; remote mode with a node file since `fix/remote-without-db`
 - **IMAP over an onion service is the bottleneck** — to do: one connection (~85 KiB/s); more connections or weighting by measured speed
 
 ### Network / Tor
@@ -226,6 +226,7 @@ encryption + erasure + distribution centrally.
 - **Own CA and key pinning per account** (`ca=<file>`, `pin=sha256:…`, the fingerprint shown by `node test` / `account add` to adopt on first use, a changed pin refused until confirmed): only if users ask for it, e.g. a Tails user with an own server whose CA would otherwise be forgotten at every restart. Until then: publicly valid certificates or the own CA in the system trust store (decided 2027-01-01)
 
 ## Decisions (this round)
+- **Containers on slow storages stay** (decided 2027-01-02): no automatic skipping of slow storages when containers are filled or written in privacy mode, also not in Tails. Which storages a file goes to is the user's decision (`put --nodes`, `[defaults] nodes`, placement settings); downloads use the fastest storages anyway.
 - **Compression:** optional, user-controlled; zstd in-core before encryption; exposed as a VFS folder/file setting; trade-off surfaced (see above).
 - **Mobile for Team/Enterprise:** yes, against the server; plus MDM deployment (esp. Enterprise).
 - **One client, editions unlock more:** same core everywhere; Team/Enterprise add the server connection. Enterprise's heavy work runs server-side; users get a network drive.

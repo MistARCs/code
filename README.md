@@ -486,7 +486,9 @@ Everything is encrypted on the client; nodes only ever see random looking
 blobs named by GUIDs.
 
 **Containers (privacy mode).** In privacy mode a storage keeps only objects of
-one size: containers of 4 MiB (smaller if the storage demands it), filled
+one size: containers of 2 MiB plus 4 KiB (smaller if the storage demands
+it; the 4 KiB hold the fragments' headers, so a segment's fragments fit
+exactly), filled
 with the fragments stored within a short time and padded with random bytes.
 A storage sees neither file sizes nor where one fragment ends; a fragment is
 `<container>@<offset>+<length>` in the catalog. Storing returns only once the
@@ -504,7 +506,7 @@ before containers stays readable.
   always known. A storage cannot extend an object, so filling reads the
   container, puts its live pieces first (pieces of removed files drop out on
   the way), adds the new fragments and writes the whole under a new name (at
-  most 4 MiB down and up per storage); the catalog then points to the new
+  most one container down and up per storage); the catalog then points to the new
   places and the old container goes.
 - **Fill level and `defrag`:** `health` shows per storage how many
   containers there are and how full they are. When packing would save at

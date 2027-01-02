@@ -852,6 +852,12 @@ impl Engine {
                 seg = seg.min((shard_max * k).saturating_sub(TAG_LEN));
             }
         }
+        // a shrunk segment is rounded down to a power of two: then the file
+        // hash is put together from segment pieces (plan read in parallel,
+        // no second pass over a restored file, `get -o -` through a worker)
+        if seg < self.options.segment_size && seg > 0 {
+            seg = 1 << (usize::BITS - 1 - seg.leading_zeros());
+        }
         seg.max(MIN_SEGMENT_SIZE)
     }
 
@@ -2860,6 +2866,34 @@ mod tests {
         let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
         e.get_file("/m.bin", &out).await.unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn segments_in_default_containers_stay_a_power_of_two() {
+        use crate::container::{ContainerBackend, DEFAULT_CAPACITY};
+        for (k, n, expected) in [(1usize, 2usize, 2 * 1024 * 1024u64), (2, 4, 4 * 1024 * 1024), (4, 6, 4 * 1024 * 1024)] {
+            let stores: Vec<Arc<Store>> = (0..n).map(|_| Store::new(0, 4)).collect();
+            let nodes: Vec<(String, Arc<dyn Backend>)> = stores
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("n{i}"), Arc::new(ContainerBackend::new(s.clone() as Arc<dyn Backend>, DEFAULT_CAPACITY)) as Arc<dyn Backend>))
+                .collect();
+            let options = EngineOptions { probe_min_segments: 1000, keys_only_in_catalog: true, ..Default::default() };
+            let mut e = Engine::new(nodes, Catalog::memory(random_key(), Default::default()), options);
+            e.set_keys(Arc::new(Keys::from_master(random_key())));
+            let names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+            let (p, data) = temp_file("pow2", 9 * 1024 * 1024 + 123);
+            e.put_file(&p, "/f", &names, k, false).await.unwrap();
+            let m = e.catalog.get("/f").unwrap();
+            assert_eq!(m.segments[0].len as u64, expected, "k = {k}");
+            assert!(crate::download::segments_fit(&m), "k = {k}: the file hash comes from pieces");
+            let out = std::env::temp_dir().join(format!("mistarcs-test-out-{}", Uuid::new_v4()));
+            e.get_file("/f", &out).await.unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), data);
+            let _ = std::fs::remove_file(&out);
+            // every container is written at full size
+            assert!(stores[0].data.lock().unwrap().values().all(|d| d.len() == DEFAULT_CAPACITY));
+        }
     }
 
     #[tokio::test]

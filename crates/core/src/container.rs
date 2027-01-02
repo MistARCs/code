@@ -39,8 +39,11 @@ use tokio::sync::oneshot;
 
 use crate::backend::{Backend, Capabilities, Stored, Target};
 
-/// Size of every container (unless a storage demands smaller objects).
-pub const DEFAULT_CAPACITY: usize = 4 * 1024 * 1024;
+/// Size of every container (unless a storage demands smaller objects): 2 MiB
+/// of fragment data plus 4 KiB for the fragments' headers and tags, so the
+/// fragments of power-of-two segments fit exactly (k = 1: a 2 MiB segment per
+/// container; k = 2: half of a 4 MiB one; k = 4: two quarters).
+pub const DEFAULT_CAPACITY: usize = 2 * 1024 * 1024 + 4096;
 /// How long an open container waits for more fragments before it is written.
 pub const LINGER: Duration = Duration::from_millis(100);
 /// Privacy mode: a container is written after a random wait of up to this.
