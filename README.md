@@ -158,7 +158,11 @@ never goes to GitHub. Then commit and push the checkout: GitHub Pages serves
 it at `https://mistarcs.github.io/apt`. From Windows, with the key in WSL's
 root account, `packaging\deb\publish-windows.ps1 [-Build]` does all of it: builds
 (with `-Build`), signs (gpg asks for the passphrase in that window), commits
-and pushes; `-DryRun` shows the steps, `-NoPush` stops before pushing. How to add the source:
+and pushes; `-DryRun` shows the steps, `-NoPush` stops before pushing.
+`-CredentialTarget <entry>` takes the passphrase from that entry of the Windows
+Credential Manager (module CredentialManager) and hands it to gpg through stdin
+(`publish.sh --passphrase-stdin`); any program under your Windows account can
+read such an entry. How to add the source:
 [MistARCs/apt](https://github.com/MistARCs/apt).
 
 In Tails the source must be a real entry under `/etc/apt/sources.list.d`:
