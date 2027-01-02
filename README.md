@@ -230,6 +230,61 @@ system default (`%APPDATA%\MistARCs`, `~/.config/mistarcs`). The shell shows
 which one it uses; without a vault, the error names the home and where it came
 from.
 
+### Quick start in Tails
+
+In Tails MistARCs runs in privacy mode by itself: it goes through Tor (one
+circuit per storage), keeps nothing on the computer and needs no
+`config.toml` when the second factor is a codeword. Everything it keeps lies
+in one encrypted **stick file** on a USB stick of your choice.
+
+1. **Start Tails** with an administration password and connect to Tor.
+2. **Install MistARCs** from the APT repository, as described in
+   [MistARCs/apt](https://github.com/MistARCs/apt) (section "Tails"; compare
+   the key's fingerprint). Tails forgets the installation at shutdown unless
+   its Persistent Storage keeps it ("Additional Software"; not yet tested
+   with MistARCs).
+3. **Work as the desktop user `amnesia`**, not as root: in Tails only
+   amnesia may use Tor, as root every storage fails with "proxy unreachable".
+4. **Open a shell on the stick file.** It is created by the first account;
+   the master password and the codeword you give then open it from then on:
+
+   ```sh
+   mistarcs --nodes-file /media/amnesia/STICK/nodes.mistarcs shell
+   ```
+
+5. **Add storages at four providers at least** (in the shell, without
+   `mistarcs` in front; the names a1 to a4 are examples, without `--name`
+   the assistant asks), then name the ones that may hold the database:
+
+   ```text
+   account add s3 --name a1
+   account add imap --name a2
+   account add webdav --name a3
+   account add sftp --name a4
+   node list
+   db config db.nodes=a1,a2,a3,a4
+   ```
+
+6. **Create the database** and choose where it stays between sessions
+   (asked, no default; see [the stick](#privacy-mode-the-database-on-the-stick)):
+   only on the stick (a dead man's switch: without the stick nothing can be
+   restored) or on your storages (`db store` at the end, `db fetch` next
+   time). `db new` also offers a decoy database.
+
+   ```text
+   db new
+   put /home/amnesia/report.pdf /report.pdf
+   ls -l
+   get /report.pdf -o /home/amnesia/report-back.pdf
+   ```
+
+7. **Finish:** with "storages" chosen, `db store`, then `exit`. Keep a second
+   copy of the stick file (`db copy <path>`), above all with "stick" chosen.
+
+Downloads use the fastest storages. Tor makes every storage slower than
+usual. A server of your own can be an onion service; SFTP to one was tested in
+Tails.
+
 ## Commands
 
 | Command | Purpose |
