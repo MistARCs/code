@@ -6,7 +6,8 @@
     Runs the Linux steps in WSL as root, where the APT signing key lives:
       1. with -Build: packaging/deb/build-deb.sh (builds HEAD from a fresh clone)
       2. packaging/deb/publish.sh: puts the newest package into the APT checkout
-         and signs it; gpg asks for the key's passphrase in this window
+         and signs it; gpg asks for the key's passphrase in this window, or
+         with -CredentialTarget it comes from the Windows Credential Manager
       3. commits the APT checkout and pushes it (GitHub Pages serves it about a
          minute later)
     Nothing is committed or pushed when signing fails.
@@ -20,6 +21,13 @@
 .PARAMETER NoPush
     Commit, but do not push.
 
+.PARAMETER CredentialTarget
+    Take the signing key's passphrase from this entry of the Windows Credential
+    Manager (its password) instead of asking. Needs the PowerShell module
+    CredentialManager (Install-Module CredentialManager -Scope CurrentUser).
+    The passphrase reaches gpg through stdin, not the command line. Any program
+    running under your Windows account can read such an entry.
+
 .PARAMETER DryRun
     Only show what would be done: package, paths, commands. Signs nothing.
 
@@ -28,6 +36,9 @@
 
 .EXAMPLE
     .\packaging\deb\publish-windows.ps1 -Build
+
+.EXAMPLE
+    .\packaging\deb\publish-windows.ps1 -Build -CredentialTarget Mistarcs
 #>
 [CmdletBinding()]
 param(
@@ -35,6 +46,7 @@ param(
     [switch]$Build,
     [switch]$NoPush,
     [switch]$DryRun,
+    [string]$CredentialTarget,
     [string]$Distro
 )
 $ErrorActionPreference = 'Stop'
@@ -42,9 +54,15 @@ $ErrorActionPreference = 'Stop'
 $wslBase = @('-u', 'root')
 if ($Distro) { $wslBase = @('-d', $Distro) + $wslBase }
 
-function Invoke-WslStep([string]$Script) {
-    if ($DryRun) { Write-Host "  [dry run] wsl bash -lc: $Script"; return }
-    & wsl.exe @wslBase -- bash -lc $Script
+function Invoke-WslStep([string]$Script, [string]$StdIn) {
+    if ($DryRun) { Write-Host "  [dry run] wsl bash -lc: $Script$(if ($StdIn) { '   (passphrase on stdin)' })"; return }
+    if ($StdIn) {
+        # UTF-8 without BOM, also in Windows PowerShell 5.1
+        $OutputEncoding = New-Object System.Text.UTF8Encoding $false
+        $StdIn | & wsl.exe @wslBase -- bash -lc $Script
+    } else {
+        & wsl.exe @wslBase -- bash -lc $Script
+    }
     if ($LASTEXITCODE -ne 0) { throw "WSL step failed (exit $LASTEXITCODE): $Script" }
 }
 
@@ -91,8 +109,31 @@ Write-Host "package:  $name"
 Write-Host "== bringing the APT checkout up to date"
 Invoke-Git @('-C', $apt, 'pull', '--ff-only', '--quiet')
 
-Write-Host "== signing (gpg asks for the passphrase of the APT signing key in this window)"
-Invoke-WslStep "cd '$repoWsl' && packaging/deb/publish.sh '$aptWsl' '$deb'"
+if ($CredentialTarget -and $DryRun) {
+    # a dry run does not read the Credential Manager
+    Write-Host "== signing (passphrase from the Credential Manager entry '$CredentialTarget')"
+    Invoke-WslStep "cd '$repoWsl' && packaging/deb/publish.sh '$aptWsl' '$deb' --passphrase-stdin" 'x'
+} elseif ($CredentialTarget) {
+    if (-not (Get-Command Get-StoredCredential -ErrorAction SilentlyContinue)) {
+        Import-Module CredentialManager -ErrorAction SilentlyContinue
+    }
+    if (-not (Get-Command Get-StoredCredential -ErrorAction SilentlyContinue)) {
+        throw 'the PowerShell module CredentialManager is missing: Install-Module CredentialManager -Scope CurrentUser'
+    }
+    $cred = Get-StoredCredential -Target $CredentialTarget
+    if (-not $cred) { throw "no entry '$CredentialTarget' in the Windows Credential Manager" }
+    Write-Host "== signing (passphrase from the Credential Manager entry '$CredentialTarget')"
+    $passphrase = $cred.GetNetworkCredential().Password
+    try {
+        Invoke-WslStep "cd '$repoWsl' && packaging/deb/publish.sh '$aptWsl' '$deb' --passphrase-stdin" $passphrase
+    } finally {
+        $passphrase = $null
+        $cred = $null
+    }
+} else {
+    Write-Host "== signing (gpg asks for the passphrase of the APT signing key in this window)"
+    Invoke-WslStep "cd '$repoWsl' && packaging/deb/publish.sh '$aptWsl' '$deb'"
+}
 
 Write-Host "== committing"
 Invoke-Git @('-C', $apt, 'add', '-A')
