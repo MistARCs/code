@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-backends"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-dropbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "serde",
@@ -1984,14 +1984,14 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-ftp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
 ]
 
 [[package]]
 name = "mistarcs-plugin-gdrive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "serde",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-imap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "serde",
@@ -2031,14 +2031,14 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-local"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
 ]
 
 [[package]]
 name = "mistarcs-plugin-onedrive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "serde",
@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-s3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hmac 0.12.1",
  "mistarcs-plugin-sdk",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-sftp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "russh",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-smb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-telegram"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "serde",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-tpm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
  "serde_json",
@@ -2106,14 +2106,14 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-plugin-webdav"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mistarcs-plugin-sdk",
 ]
 
 [[package]]
 name = "mistarcs-plugin-yubikey"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hmac 0.12.1",
  "mistarcs-plugin-sdk",
@@ -2124,11 +2124,11 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-transform"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "mistarcs-transform-tool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "md-5 0.11.0",
  "mistarcs-transform",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "mistarcs-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "reqwest",
