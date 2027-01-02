@@ -155,7 +155,10 @@ uncommitted changes are left out (and named).
 package into the repository, writes the index and signs it (`InRelease`,
 `Release.gpg`) with the repository's key on this machine; the private key
 never goes to GitHub. Then commit and push the checkout: GitHub Pages serves
-it at `https://mistarcs.github.io/apt`. How to add the source:
+it at `https://mistarcs.github.io/apt`. From Windows, with the key in WSL's
+root account, `packaging\deb\publish-windows.ps1 [-Build]` does all of it: builds
+(with `-Build`), signs (gpg asks for the passphrase in that window), commits
+and pushes; `-DryRun` shows the steps, `-NoPush` stops before pushing. How to add the source:
 [MistARCs/apt](https://github.com/MistARCs/apt).
 
 In Tails the source must be a real entry under `/etc/apt/sources.list.d`:
