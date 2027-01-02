@@ -17,13 +17,19 @@ TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 # matches its commit exactly (no "+dirty" in `mistarcs version`, also when a
 # Windows checkout is built from WSL and its line endings look changed).
 # Uncommitted changes are not in the package; real ones are named here.
-if [ -n "$(git -C "$ROOT" -c core.autocrlf=true status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+# A checkout owned by another user (e.g. /mnt/c seen from WSL as root) is
+# trusted for these git calls only.
+TRUST=(-c safe.directory="$ROOT" -c safe.directory="$ROOT/.git")
+if [ -n "$(git "${TRUST[@]}" -C "$ROOT" -c core.autocrlf=true status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     echo "warning: uncommitted changes in $ROOT are not in the package (it is built from HEAD)" >&2
 fi
 SRC=$(mktemp -d)
 trap 'rm -rf "$SRC"' EXIT
-git clone --quiet --no-hardlinks "$ROOT" "$SRC/src"
-git -C "$SRC/src" checkout --quiet --detach "$(git -C "$ROOT" rev-parse HEAD)"
+# (the upload-pack the clone starts must trust the checkout too)
+git "${TRUST[@]}" clone --quiet --no-hardlinks \
+    --upload-pack="git -c safe.directory=$ROOT -c safe.directory=$ROOT/.git upload-pack" "$ROOT" "$SRC/src"
+# the same commit under the same branch name, for `mistarcs version`
+git -C "$SRC/src" checkout --quiet -B "$(git "${TRUST[@]}" -C "$ROOT" rev-parse --abbrev-ref HEAD)" "$(git "${TRUST[@]}" -C "$ROOT" rev-parse HEAD)"
 cd "$SRC/src"
 
 PLUGINS_WASM=(local ftp webdav s3 imap telegram onedrive gdrive dropbox smb)
