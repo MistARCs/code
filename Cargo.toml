@@ -5,7 +5,7 @@ exclude = ["vendor"]
 members = ["crates/core", "crates/transport", "crates/plugin-sdk", "crates/backends", "crates/plugin-host", "plugins/storage-local", "plugins/storage-ftp", "plugins/storage-webdav", "plugins/storage-s3", "plugins/storage-imap", "plugins/storage-telegram", "plugins/storage-sftp", "plugins/storage-dropbox", "plugins/storage-onedrive", "plugins/storage-gdrive", "plugins/storage-smb", "plugins/factor-yubikey", "plugins/factor-tpm", "crates/transform", "tools/mistarcs-transform", "WIndows/cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
