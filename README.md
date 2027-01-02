@@ -147,7 +147,9 @@ static program (`/usr/bin/mistarcs`, runs on Debian, Ubuntu and Tails) and
 the official plugins as WASM (`/usr/lib/mistarcs/plugins/`, an official
 plugin folder the program already searches). Needs Rust with the targets
 `x86_64-unknown-linux-musl`, `wasm32-unknown-unknown` and `wasm32-wasip1`,
-`musl-tools`, `clang` (for the SFTP plugin) and `dpkg-deb`.
+`musl-tools`, `clang` (for the SFTP plugin) and `dpkg-deb`. It builds the last
+commit (HEAD) from a fresh clone, so the package matches its commit exactly;
+uncommitted changes are left out (and named).
 
 `packaging/deb/publish.sh <checkout of MistARCs/apt> <package.deb>` puts the
 package into the repository, writes the index and signs it (`InRelease`,
