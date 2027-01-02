@@ -5,13 +5,26 @@
 #   packaging/deb/build-deb.sh [output directory]      (default: target/deb)
 #
 # Needs: Rust with the targets x86_64-unknown-linux-musl, wasm32-unknown-unknown
-# and wasm32-wasip1, musl-tools, dpkg-deb. Run from anywhere in the repository.
+# and wasm32-wasip1, musl-tools, dpkg-deb. Run from anywhere in the repository;
+# it builds the last commit (HEAD) from a fresh clone.
 set -euo pipefail
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/../.." && pwd))
 OUT=${1:-$ROOT/target/deb}
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
-cd "$ROOT"
+
+# Only the committed state is built: a fresh clone of HEAD, so the package
+# matches its commit exactly (no "+dirty" in `mistarcs version`, also when a
+# Windows checkout is built from WSL and its line endings look changed).
+# Uncommitted changes are not in the package; real ones are named here.
+if [ -n "$(git -C "$ROOT" -c core.autocrlf=true status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    echo "warning: uncommitted changes in $ROOT are not in the package (it is built from HEAD)" >&2
+fi
+SRC=$(mktemp -d)
+trap 'rm -rf "$SRC"' EXIT
+git clone --quiet --no-hardlinks "$ROOT" "$SRC/src"
+git -C "$SRC/src" checkout --quiet --detach "$(git -C "$ROOT" rev-parse HEAD)"
+cd "$SRC/src"
 
 PLUGINS_WASM=(local ftp webdav s3 imap telegram onedrive gdrive dropbox smb)
 FACTORS_WASM=(yubikey)
@@ -34,7 +47,7 @@ commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 version="${crate_version}~alpha.$(date -u +%Y%m%d%H%M)+g${commit}"
 
 STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE" "$SRC"' EXIT
 install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/lib/mistarcs/plugins" "$STAGE/usr/share/doc/mistarcs"
 install -m 0755 "$BIN" "$STAGE/usr/bin/mistarcs"
 for p in "${PLUGINS_WASM[@]}"; do install -m 0644 "$WASM/storage_$p.wasm" "$STAGE/usr/lib/mistarcs/plugins/"; done
